@@ -201,18 +201,32 @@ impl Client {
   }
 
   async fn views(&self, token: &str, wid: &str) -> Result<Vec<(Value, String)>> {
-    let mut pending = vec![(wid.to_owned(), String::new(), None, String::new())];
+    // Cloud returns up to ten levels. Re-fetch only roots at the depth limit,
+    // where an empty children array can mean the subtree was truncated.
+    const MAX_FOLDER_DEPTH: u32 = 10;
+    let mut pending = vec![(
+      json!({"view_id": wid}),
+      String::new(),
+      None,
+      String::new(),
+      0,
+    )];
     let mut visited = HashSet::new();
     let mut views = Vec::new();
-    while let Some((oid, parent, parent_private, parent_space)) = pending.pop() {
+    while let Some((mut node, parent, parent_private, parent_space, mut depth_left)) = pending.pop()
+    {
+      let oid = text(&node, "view_id")?.to_owned();
       ensure!(visited.insert(oid.clone()), "cyclic folder");
-      let mut node = self
-        .cloud(
-          token,
-          &format!("workspace/{wid}/folder?depth=1&root_view_id={oid}"),
-        )
-        .await?;
-      ensure!(text(&node, "view_id")? == oid, "folder root mismatch");
+      if depth_left == 0 {
+        node = self
+          .cloud(
+            token,
+            &format!("workspace/{wid}/folder?depth={MAX_FOLDER_DEPTH}&root_view_id={oid}"),
+          )
+          .await?;
+        ensure!(text(&node, "view_id")? == oid, "folder root mismatch");
+        depth_left = MAX_FOLDER_DEPTH;
+      }
       let path = format!(
         "{parent}{}{}",
         if parent.is_empty() { "" } else { " / " },
@@ -233,10 +247,18 @@ impl Client {
         node["is_private"] = json!(is_private);
       }
       node["space_name"] = json!(space_name);
-      for child in array(&node["children"])? {
-        let id = text(child, "view_id")?;
-        Uuid::parse_str(id)?;
-        pending.push((id.to_owned(), path.clone(), is_private, space_name.clone()));
+      let children = node["children"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("invalid folder children"))?;
+      for child in children.drain(..) {
+        Uuid::parse_str(text(&child, "view_id")?)?;
+        pending.push((
+          child,
+          path.clone(),
+          is_private,
+          space_name.clone(),
+          depth_left - 1,
+        ));
       }
       views.push((node, path));
     }

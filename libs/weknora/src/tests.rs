@@ -31,7 +31,7 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
   }});
   let (client, task, requests) = mock_recorded(vec![
     (
-      format!("GET /api/workspace/{other}/folder?depth=1&root_view_id={other} "),
+      format!("GET /api/workspace/{other}/folder?depth=10&root_view_id={other} "),
       200,
       json!({"data":{"view_id":other,"name":"胡迪","children":[]}}),
     ),
@@ -160,7 +160,7 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
     &foreign:{"id":foreign,"workspace_id":Uuid::new_v4(),"name":"Other workspace","owner_uuid":uid,"visibility":"shared","ready":true}
   }});
   let folder = (
-    format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid} "),
+    format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
     200,
     json!({"data":{"view_id":wid,"name":"Workspace","children":[]}}),
   );
@@ -825,7 +825,7 @@ async fn web_import_v2_preserves_explicit_choices_and_rejects_untrusted_settings
 }
 
 #[tokio::test]
-async fn note_reference_catalog_preserves_space_visibility_across_subtree_requests() {
+async fn note_reference_catalog_preserves_space_visibility_across_folder_batches() {
   for (private, expected) in [
     (Some(true), Some("private")),
     (Some(false), Some("shared")),
@@ -836,6 +836,11 @@ async fn note_reference_catalog_preserves_space_visibility_across_subtree_reques
     let space = Uuid::new_v4();
     let folder = Uuid::new_v4();
     let note = Uuid::new_v4();
+    // At depth 10 the folder appears, but its note only appears after re-fetching it.
+    let nested = (0..8).fold(
+      json!({"view_id":folder,"name":"项目","children":[]}),
+      |child, _| json!({"view_id":Uuid::new_v4(),"name":"目录","layout":1,"children":[child]}),
+    );
     let account = json!({"email":"test@example.test","password":"test-password","user_id":"user","tenant_id":7,"workspaces":{}});
     let (client, task) = mock(vec![
       ("GET /gotrue/user".into(), 200, json!({"id":uid})),
@@ -845,25 +850,19 @@ async fn note_reference_catalog_preserves_space_visibility_across_subtree_reques
         json!({"data":[{"workspace_id":wid}]}),
       ),
       (
-        format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid}"),
+        format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
         200,
-        json!({"data":{"view_id":wid,"name":"工作区","children":[{"view_id":space}]}}),
+        json!({"data":{"view_id":wid,"name":"工作区","children":[{
+          "view_id":space,"name":"资料 / 空间","is_space":true,
+          "is_private":private,"layout":0,"children":[nested]
+        }]}}),
       ),
       (
-        format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={space}"),
-        200,
-        json!({"data":{"view_id":space,"name":"资料 / 空间","is_space":true,"is_private":private,"layout":0,"children":[{"view_id":folder}]}}),
-      ),
-      (
-        format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={folder}"),
+        format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={folder}"),
         200,
         // Cloud starts a standalone non-space root with false, even under a private space.
-        json!({"data":{"view_id":folder,"name":"项目","is_private":private.map(|_|false),"layout":1,"children":[{"view_id":note}]}}),
-      ),
-      (
-        format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={note}"),
-        200,
-        json!({"data":{"view_id":note,"name":"私有协作笔记","layout":0,"children":[]}}),
+        json!({"data":{"view_id":folder,"name":"项目","is_private":private.map(|_|false),
+          "layout":1,"children":[{"view_id":note,"name":"私有协作笔记","layout":0,"children":[]}]}}),
       ),
       (
         "POST /api/v1/auth/login".into(),
@@ -889,7 +888,7 @@ async fn note_reference_catalog_preserves_space_visibility_across_subtree_reques
     assert_eq!(item["space_name"], "资料 / 空间");
     assert_eq!(
       item["subtitle"],
-      "工作区 / 资料 / 空间 / 项目 / 私有协作笔记"
+      format!("工作区 / 资料 / 空间 / {}项目 / 私有协作笔记", "目录 / ".repeat(8))
     );
     assert!(catalog
       .resolve(
@@ -960,7 +959,7 @@ async fn independent_conversation_needs_workspace_access_but_no_note_document() 
       json!({"data":[{"workspace_id":wid}]}),
     ),
     (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid}"),
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
       200,
       json!({"data":{"view_id":wid,"name":"root","children":[]}}),
     ),
@@ -1051,14 +1050,11 @@ async fn agent_login_binds_identity_and_limits_knowledge_to_visible_pages() {
       json!({"data":[{"workspace_id":wid}]}),
     ),
     (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid}"),
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
       200,
-      json!({"data":{"view_id":wid,"name":"root","children":[{"view_id":page}]}}),
-    ),
-    (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={page}"),
-      200,
-      json!({"data":{"view_id":page,"name":"note","children":[]}}),
+      json!({"data":{"view_id":wid,"name":"root","children":[
+        {"view_id":page,"name":"note","children":[]}
+      ]}}),
     ),
     (
       "POST /api/v1/auth/login".into(),
@@ -1463,14 +1459,9 @@ async fn current_visibility_filters_stale_private_pages_and_deduplicates() {
       json!({"data":[{"workspace_id":wid}]}),
     ),
     (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid}"),
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
       200,
-      folder(wid, json!([{"view_id":own}])),
-    ),
-    (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={own}"),
-      200,
-      folder(own, json!([])),
+      folder(wid, json!([folder(own, json!([]))["data"]])),
     ),
     (
       "GET /api/v1/knowledge-bases/kb-a ".into(),
@@ -1559,23 +1550,31 @@ async fn failed_write_cannot_delete_existing_notes_and_lost_create_recovers() {
 #[tokio::test]
 async fn source_failure_stops_scan_before_reconcile() {
   let wid = Uuid::new_v4();
-  let page = Uuid::new_v4();
+  let boundary = Uuid::new_v4();
+  let subtree = (0..9).fold(
+    json!({"view_id":boundary,"name":"boundary","children":[]}),
+    |child, _| json!({"view_id":Uuid::new_v4(),"name":"folder","children":[child]}),
+  );
   let (client, task) = mock(vec![
     (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={wid}"),
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
       200,
-      json!({"data":{"view_id":wid,"name":"root","children":[{"view_id":page}]}}),
+      json!({"data":{"view_id":wid,"name":"root","children":[subtree]}}),
     ),
     (
-      format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={page}"),
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={boundary} "),
       503,
       json!({}),
     ),
   ]);
-  assert!(client
+  let error = client
     .scan("token", &wid.to_string(), "owner")
     .await
-    .is_err());
+    .unwrap_err();
+  assert_eq!(
+    error.downcast_ref::<crate::UpstreamStatus>().unwrap().0,
+    reqwest::StatusCode::SERVICE_UNAVAILABLE
+  );
   task.join().unwrap();
 }
 
@@ -1584,13 +1583,21 @@ async fn scan_handles_deep_folders_and_quick_note_pagination() {
   let ids = (0..15).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
   let wid = ids[0];
   let mut responses = Vec::new();
-  for (index, id) in ids.iter().enumerate() {
-    let children = ids
-      .get(index + 1)
-      .map(|id| json!([{"view_id":id}]))
-      .unwrap_or(json!([]));
-    responses.push((format!("GET /api/workspace/{wid}/folder?depth=1&root_view_id={id}"),200,
-      json!({"data":{"view_id":id,"name":"nested","children":children,"is_space":index<14,"layout":0}})));
+  for (start, end) in [(0, 10), (10, 14)] {
+    let mut children = vec![];
+    for index in (start..=end).rev() {
+      children = vec![json!({
+        "view_id":ids[index],"name":"nested","children":children,"is_space":index<14,"layout":0
+      })];
+    }
+    responses.push((
+      format!(
+        "GET /api/workspace/{wid}/folder?depth=10&root_view_id={}",
+        ids[start]
+      ),
+      200,
+      json!({"data":children.pop().unwrap()}),
+    ));
   }
   responses.push((format!("GET /api/workspace/v1/{wid}/collab/{}/json",ids[14]),200,
     json!({"data":{"collab":{"document":{"page_id":"root","blocks":{"root":{"ty":"paragraph","external_id":"t"}},"meta":{"text_map":{"t":"Document"},"children_map":{}}}}}})));
