@@ -305,6 +305,84 @@ async fn create_conversation(
   )
 }
 
+async fn delete_conversation(
+  auth: Authorization,
+  path: Document,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  let (workspace, document) = *path;
+  let uid = workspace_user(&auth, workspace, &state).await?;
+  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
+  // Serialize deletion with message submission, including the first send.
+  let locked: bool =
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind(format!("weknora-agent:{uid}:{workspace}:{document}"))
+      .fetch_one(&mut *tx)
+      .await
+      .map_err(unavailable)?;
+  if !locked {
+    return Err(error::ErrorConflict("对话正在提交问题，请稍后重试"));
+  }
+  let record = conversations::remove(&mut tx, uid, workspace, document)
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| error::ErrorNotFound("对话不存在或无权删除"))?;
+  let sessions: Vec<_> = record["previous_sessions"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .chain(std::iter::once(&record["session_id"]))
+    .filter_map(Value::as_str)
+    .map(Uuid::parse_str)
+    .collect::<Result<_, _>>()
+    .map_err(unavailable)?;
+  if !sessions.is_empty() {
+    let account = knowledge_account(&auth, &state).await?;
+    let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
+      .await
+      .map_err(unavailable)?;
+    let scope = client
+      .agent_scope(&account, &session, &auth.token, workspace, None)
+      .await
+      .map_err(unavailable)?;
+    if let Some(id) = record["session_id"].as_str() {
+      match client.agent_history(&scope.token, id).await {
+        Ok(messages) if active_message(&messages).is_some() => {
+          return Err(error::ErrorConflict("回答生成中，请先停止回答再删除对话"));
+        },
+        Err(e) if library::status(&e) != 404 => return Err(unavailable(e)),
+        _ => {},
+      }
+    }
+    super::note_tools::cancel(
+      &state,
+      record["active_uid"].as_i64().unwrap_or(uid),
+      workspace,
+      document,
+    )
+    .await?;
+    for session in sessions {
+      if let Err(e) = client
+        .agent_request(
+          &scope.token,
+          &format!("sessions/{session}"),
+          Method::DELETE,
+          None,
+        )
+        .await
+      {
+        // The upstream deletion may already have succeeded on an earlier attempt.
+        if library::status(&e) != 404 {
+          return Err(unavailable(e));
+        }
+      }
+    }
+  }
+  tx.commit().await.map_err(unavailable)?;
+  Ok(HttpResponse::NoContent().finish())
+}
+
 pub(super) async fn independent_access(
   state: &AppState,
   workspace: Uuid,
@@ -375,6 +453,7 @@ pub fn scope() -> Scope {
   web::scope("/conversations/{workspace_id}/{document_id}")
     .app_data(web::JsonConfig::default().limit(30 * 1024 * 1024))
     .route("", web::get().to(history))
+    .route("", web::delete().to(delete_conversation))
     .route("/messages", web::post().to(send))
     .route("/stop", web::post().to(stop))
     .route("/steer", web::post().to(steer))
@@ -1289,8 +1368,6 @@ async fn send(
   } else {
     None
   };
-  sqlx::query("INSERT INTO af_weknora_agent_sessions(uid,workspace_id,document_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-    .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).execute(&state.pg_pool).await.map_err(unavailable)?;
   let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
   // Closing releases the session lock even if this request is cancelled mid-await.
   connection.close_on_drop();
@@ -1305,6 +1382,15 @@ async fn send(
   if !locked {
     return Err(error::ErrorConflict("此对话正在提交问题，请稍后重试"));
   }
+  if ctx.independent {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3)")
+      .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_one(&mut *connection).await.map_err(unavailable)?;
+    if !exists {
+      return Err(error::ErrorNotFound("对话已删除"));
+    }
+  }
+  sqlx::query("INSERT INTO af_weknora_agent_sessions(uid,workspace_id,document_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+    .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).execute(&mut *connection).await.map_err(unavailable)?;
   let mut record:Value=sqlx::query("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
     .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_one(&mut *connection).await.map_err(unavailable)?.get("state");
   let mut retained: Vec<Reference> = serde_json::from_value(

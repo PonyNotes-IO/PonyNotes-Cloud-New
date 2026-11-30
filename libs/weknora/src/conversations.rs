@@ -35,7 +35,7 @@ impl Access {
 }
 
 pub async fn list(pool: &PgPool, uid: i64, workspace: Uuid, offset: u32) -> Result<Vec<Value>> {
-  Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'title',c.title,'visibility',c.visibility,'creator_name',u.name,'creator_id',u.uuid,'created_at',c.created_at,'updated_at',c.updated_at) FROM af_agent_conversations c JOIN af_user u ON u.uid=c.uid WHERE c.workspace_id=$2 AND (c.uid=$1 OR c.visibility='shared') AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$1 AND m.workspace_id=$2) ORDER BY c.updated_at DESC,c.conversation_id LIMIT 100 OFFSET $3")
+  Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'title',c.title,'visibility',c.visibility,'creator_name',u.name,'creator_id',u.uuid,'can_delete',c.uid=$1,'created_at',c.created_at,'updated_at',c.updated_at) FROM af_agent_conversations c JOIN af_user u ON u.uid=c.uid WHERE c.workspace_id=$2 AND (c.uid=$1 OR c.visibility='shared') AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$1 AND m.workspace_id=$2) ORDER BY c.updated_at DESC,c.conversation_id LIMIT 100 OFFSET $3")
     .bind(uid).bind(workspace).bind(i64::from(offset)).fetch_all(pool).await?)
 }
 
@@ -50,8 +50,25 @@ pub async fn create(
   sqlx::query("INSERT INTO af_agent_conversations(conversation_id,uid,workspace_id,title,visibility) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$2 AND m.workspace_id=$3) ON CONFLICT DO NOTHING")
     .bind(id).bind(uid).bind(workspace).bind(title).bind(visibility.as_str()).execute(pool).await?;
   // Retries cannot change an existing conversation's creator, workspace or scope.
-  Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'title',c.title,'visibility',c.visibility,'creator_name',u.name,'creator_id',u.uuid,'created_at',c.created_at,'updated_at',c.updated_at) FROM af_agent_conversations c JOIN af_user u ON u.uid=c.uid WHERE c.conversation_id=$1 AND c.uid=$2 AND c.workspace_id=$3 AND c.visibility=$4 AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$2 AND m.workspace_id=$3)")
+  Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'title',c.title,'visibility',c.visibility,'creator_name',u.name,'creator_id',u.uuid,'can_delete',true,'created_at',c.created_at,'updated_at',c.updated_at) FROM af_agent_conversations c JOIN af_user u ON u.uid=c.uid WHERE c.conversation_id=$1 AND c.uid=$2 AND c.workspace_id=$3 AND c.visibility=$4 AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$2 AND m.workspace_id=$3)")
     .bind(id).bind(uid).bind(workspace).bind(visibility.as_str()).fetch_optional(pool).await?)
+}
+
+/// The caller commits only after the engine has removed the linked sessions.
+pub async fn remove(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  uid: i64,
+  workspace: Uuid,
+  id: Uuid,
+) -> Result<Option<Value>> {
+  let removed = sqlx::query("DELETE FROM af_agent_conversations c WHERE c.uid=$1 AND c.workspace_id=$2 AND c.conversation_id=$3 AND EXISTS (SELECT 1 FROM af_workspace_member m WHERE m.uid=c.uid AND m.workspace_id=c.workspace_id)")
+    .bind(uid).bind(workspace).bind(id).execute(&mut **tx).await?;
+  if removed.rows_affected() == 0 {
+    return Ok(None);
+  }
+  let record: Option<Value> = sqlx::query_scalar("DELETE FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3 RETURNING state")
+    .bind(uid).bind(workspace).bind(id).fetch_optional(&mut **tx).await?;
+  Ok(Some(record.unwrap_or_default()))
 }
 
 pub async fn access(pool: &PgPool, workspace: Uuid, id: Uuid, uid: i64) -> Result<Option<Access>> {
@@ -108,6 +125,12 @@ mod tests {
     .unwrap();
     sqlx::raw_sql(include_str!(
       "../../../migrations/20261112000000_agent_conversations.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+      "../../../migrations/20261111000000_weknora_agent_sessions.sql"
     ))
     .execute(&pool)
     .await
@@ -214,6 +237,38 @@ mod tests {
       "共同讨论"
     );
     assert_eq!(list(&pool, 1, workspace, 1).await.unwrap().len(), 1);
+    let for_member = list(&pool, 2, workspace, 0).await.unwrap();
+    assert_eq!(
+      for_member
+        .iter()
+        .find(|v| v["id"] == shared.to_string())
+        .unwrap()["can_delete"],
+      false
+    );
+    sqlx::query("INSERT INTO af_weknora_agent_sessions(uid,workspace_id,document_id,state) VALUES(1,$1,$2,jsonb_build_object('active_uid',2))")
+      .bind(workspace).bind(shared).execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(remove(&mut tx, 2, workspace, shared)
+      .await
+      .unwrap()
+      .is_none());
+    assert!(remove(&mut tx, 1, other, shared).await.unwrap().is_none());
+    assert_eq!(
+      remove(&mut tx, 1, workspace, shared)
+        .await
+        .unwrap()
+        .unwrap()["active_uid"],
+      2
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(remove(&mut tx, 1, workspace, shared)
+      .await
+      .unwrap()
+      .is_some());
+    tx.commit().await.unwrap();
+    assert!(access(&pool, workspace, shared, 2).await.unwrap().is_none());
+    assert_eq!(list(&pool, 1, workspace, 0).await.unwrap().len(), 1);
     // Losing membership removes both list and direct access immediately.
     sqlx::query("DELETE FROM af_workspace_member WHERE uid=2 AND workspace_id=$1")
       .bind(workspace)
