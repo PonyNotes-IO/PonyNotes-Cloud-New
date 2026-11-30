@@ -95,6 +95,8 @@ struct Model {
   api_key: String,
   #[serde(default)]
   supports_reasoning: bool,
+  #[serde(default)]
+  custom_model_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Default)]
@@ -229,6 +231,29 @@ async fn configure_model(
   config: &Model,
   existing: Option<&str>,
 ) -> actix_web::Result<String> {
+  let resolved;
+  let config = if let Some(id) = config.custom_model_id {
+    if config.is_internal {
+      return Err(error::ErrorBadRequest("运行模型配置冲突"));
+    }
+    let (stored, key) = super::custom_models::resolve(state, ctx.uid, ctx.workspace, id).await?;
+    resolved = Model {
+      model_name: stored["name"].as_str().unwrap_or_default().to_owned(),
+      base_url: stored["parameters"]["base_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned(),
+      api_key: key,
+      supports_reasoning: stored["parameters"]["spec"]["reasoning"]
+        .as_bool()
+        .unwrap_or(false),
+      ..Model::default()
+    };
+    &resolved
+  } else {
+    config
+  };
+  check_model(config)?;
   let (base, credential) = if config.is_internal {
     super::builtin_model(state, &config.model_name)?;
     let token: Secret<String> = gateway(state)?.automation_token(ctx.uid)?;
@@ -347,7 +372,6 @@ async fn create(
     .model
     .as_ref()
     .ok_or_else(|| error::ErrorBadRequest("请选择模型"))?;
-  check_model(model)?;
   let mut body = editable(&payload)?;
   let model_id = configure_model(&client, &ctx, &state, model, None).await?;
   body["model_id"] = json!(model_id);
@@ -414,10 +438,7 @@ async fn update(
   // Re-sending the whole record lets a bare pause/enable toggle avoid repeating
   // model credentials the client never sees.
   let model_id = match payload.model.as_ref() {
-    Some(model) => {
-      check_model(model)?;
-      configure_model(&client, &ctx, &state, model, existing.as_deref()).await?
-    },
+    Some(model) => configure_model(&client, &ctx, &state, model, existing.as_deref()).await?,
     None => existing
       .clone()
       .ok_or_else(|| error::ErrorBadRequest("请重新选择模型后再保存自动化任务"))?,
