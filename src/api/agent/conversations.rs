@@ -1081,6 +1081,45 @@ fn validate(payload: &Send) -> actix_web::Result<()> {
   Ok(())
 }
 
+fn validate_model_scope(ctx: &Context, model: &Model, shared_agent: bool) -> actix_web::Result<()> {
+  if ctx.independent && shared_agent {
+    return Err(error::ErrorForbidden(
+      "私有和协作对话不能使用自带模型的共享智能体",
+    ));
+  }
+  if ctx.shared && !model.is_internal && model.custom_model_id.is_none() {
+    return Err(error::ErrorForbidden(
+      "协作对话仅可使用平台模型或工作区主人共享的模型",
+    ));
+  }
+  Ok(())
+}
+
+async fn check_active_model(
+  ctx: &Context,
+  state: &AppState,
+  record: &Value,
+) -> actix_web::Result<()> {
+  if !ctx.independent {
+    return Ok(());
+  }
+  if let Some(id) = record["active_model"]["custom_id"]
+    .as_str()
+    .and_then(|id| Uuid::parse_str(id).ok())
+  {
+    return super::custom_models::check_access(state, ctx.uid, ctx.workspace, id, !ctx.shared)
+      .await;
+  }
+  if record["active_model"]["internal"] == true
+    || (!ctx.shared && record["active_model"]["personal_inline"] == true)
+  {
+    return Ok(());
+  }
+  Err(error::ErrorConflict(
+    "此轮模型已无法验证，请停止后重新选择模型并提问",
+  ))
+}
+
 async fn send(
   auth: Authorization,
   path: Document,
@@ -1095,6 +1134,8 @@ async fn send(
     id: format!("builtin-{}", payload.mode),
     source_tenant_id: None,
   });
+  let shared_agent = selection.source_tenant_id.is_some();
+  validate_model_scope(&ctx, &payload.model, shared_agent)?;
   let preset = client
     .selected_agent(&ctx.scope.token, &selection)
     .await
@@ -1103,10 +1144,10 @@ async fn send(
   if selected_agent["mode"] != payload.mode {
     return Err(error::ErrorBadRequest("智能体模式已变化，请重新选择"));
   }
-  let shared_agent = selection.source_tenant_id.is_some();
   let mut custom_config = None;
   if let Some(id) = payload.model.custom_model_id.filter(|_| !shared_agent) {
-    let (config, key) = super::custom_models::resolve(&state, ctx.uid, ctx.workspace, id).await?;
+    let (config, key) =
+      super::custom_models::resolve(&state, ctx.uid, ctx.workspace, id, !ctx.shared).await?;
     payload.model.model_name = config["name"].as_str().unwrap_or("").to_owned();
     payload.model.base_url = config["parameters"]["base_url"]
       .as_str()
@@ -1556,6 +1597,11 @@ async fn send(
   }
   record["scope_ids"] = scope_ids(&ctx);
   record["active_uid"] = json!(ctx.uid);
+  record["active_model"] = json!({
+    "custom_id":payload.model.custom_model_id,
+    "internal":payload.model.is_internal && !shared_agent,
+    "personal_inline":!shared_agent && !payload.model.is_internal && payload.model.custom_model_id.is_none()
+  });
   let session = session_id(&record)?.to_owned();
   save(&ctx, &record, &mut connection).await?;
   record["mode"] = json!(payload.mode);
@@ -1733,6 +1779,7 @@ async fn steer(
     return Err(error::ErrorConflict("笔记授权范围已变化，请停止后重新提问"));
   }
   require_active_speaker(&ctx, &record)?;
+  check_active_model(&ctx, &state, &record).await?;
   let body=client.agent_request(&ctx.scope.token,&format!("sessions/{}/steer",session_id(&record)?),Method::POST,Some(&json!({"query":payload.query,"delivery":payload.delivery,"expected_assistant_message_id":payload.expected_assistant_message_id}))).await.map_err(unavailable)?;
   Ok(HttpResponse::Ok().json(body))
 }
@@ -1780,6 +1827,7 @@ async fn resolve_prompt(
     return Err(error::ErrorConflict("资料权限已变化，请重新打开对话"));
   }
   require_active_speaker(&ctx, &record)?;
+  check_active_model(&ctx, &state, &record).await?;
   let messages = client
     .agent_history(&ctx.scope.token, session_id(&record)?)
     .await
@@ -1837,6 +1885,7 @@ async fn resume(
   }
   if query.resume_pending_id.is_some() {
     require_active_speaker(&ctx, &record)?;
+    check_active_model(&ctx, &state, &record).await?;
   }
   let upstream = client
     .agent_stream(
@@ -1881,6 +1930,26 @@ mod tests {
       },
       catalog: None,
     };
+    let mut model = Model {
+      model_name: "custom".into(),
+      custom_model_id: None,
+      is_internal: false,
+      base_url: "https://model.example/v1".into(),
+      api_key: "personal-key".into(),
+      supports_reasoning: false,
+    };
+    assert!(validate_model_scope(&ctx, &model, false).is_err());
+    model.custom_model_id = Some(Uuid::new_v4());
+    assert!(validate_model_scope(&ctx, &model, false).is_ok());
+    assert!(validate_model_scope(&ctx, &model, true).is_err());
+    model.custom_model_id = None;
+    model.is_internal = true;
+    assert!(validate_model_scope(&ctx, &model, false).is_ok());
+    ctx.shared = false;
+    model.is_internal = false;
+    assert!(validate_model_scope(&ctx, &model, false).is_ok());
+    assert!(validate_model_scope(&ctx, &model, true).is_err());
+    ctx.shared = true;
     let mut record = json!({"active_uid":1,"scope_ids":["previous-speakers-note"]});
     assert!(scope_matches(&ctx, &record));
     assert!(require_active_speaker(&ctx, &record).is_err());

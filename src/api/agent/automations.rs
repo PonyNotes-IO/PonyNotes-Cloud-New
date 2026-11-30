@@ -236,7 +236,8 @@ async fn configure_model(
     if config.is_internal {
       return Err(error::ErrorBadRequest("运行模型配置冲突"));
     }
-    let (stored, key) = super::custom_models::resolve(state, ctx.uid, ctx.workspace, id).await?;
+    let (stored, key) =
+      super::custom_models::resolve(state, ctx.uid, ctx.workspace, id, true).await?;
     resolved = Model {
       model_name: stored["name"].as_str().unwrap_or_default().to_owned(),
       base_url: stored["parameters"]["base_url"]

@@ -1,4 +1,4 @@
-//! User-owned model credentials shared only with their original workspace.
+//! Personal model credentials, optionally shared by the current workspace owner.
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
 use aes_gcm::{
@@ -28,24 +28,34 @@ fn unavailable(_: impl std::fmt::Display) -> actix_web::Error {
   error::ErrorServiceUnavailable("自定义模型配置暂不可用，请稍后重试")
 }
 
-async fn can_manage(
-  auth: &Authorization,
+// Keep discovery and credential resolution on the same rule. Ownership of the
+// conversation itself never grants permission to use or manage a model.
+const MODEL_SCOPE: &str = "(($3 AND m.creator_uid=$2) OR (NOT $3 AND m.workspace_id=$1 AND m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL))";
+
+async fn is_workspace_owner(
   state: &AppState,
   workspace: Uuid,
+  uid: i64,
 ) -> actix_web::Result<bool> {
-  let uid = super::conversations::workspace_user(auth, workspace, state).await?;
-  let owner: bool =
-    sqlx::query_scalar("SELECT owner_uid=$2 OR EXISTS(SELECT 1 FROM af_workspace_member WHERE workspace_id=$1 AND uid=$2 AND role_id=1) FROM af_workspace WHERE workspace_id=$1")
-      .bind(workspace)
-      .bind(uid)
-      .fetch_one(&state.pg_pool)
-      .await
-      .map_err(unavailable)?;
-  Ok(owner || auth.claims.role == "supabase_admin")
+  sqlx::query_scalar(
+    "SELECT owner_uid=$2 FROM af_workspace WHERE workspace_id=$1 AND deleted_at IS NULL",
+  )
+  .bind(workspace)
+  .bind(uid)
+  .fetch_one(&state.pg_pool)
+  .await
+  .map_err(unavailable)
 }
 
-fn allowed(creator: i64, user: i64, origin: Uuid, workspace: Uuid) -> bool {
-  creator == user || origin == workspace
+fn share_setting(input: &Value) -> actix_web::Result<Option<bool>> {
+  input
+    .get("share_with_workspace")
+    .map(|value| {
+      value
+        .as_bool()
+        .ok_or_else(|| error::ErrorBadRequest("模型共享设置无效"))
+    })
+    .transpose()
 }
 
 fn can_reuse_credential(previous: &Value, config: &Value) -> bool {
@@ -175,29 +185,35 @@ async fn list(
 ) -> actix_web::Result<HttpResponse> {
   let workspace = *path;
   let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
-  let manage = can_manage(&auth, &state, workspace).await?;
-  let rows = sqlx::query("SELECT m.id,m.workspace_id,m.creator_uid,m.config,u.name AS creator_name FROM af_agent_custom_models m JOIN af_user u ON u.uid=m.creator_uid WHERE m.workspace_id=$1 OR ($3 AND m.creator_uid=$2) ORDER BY m.created_at,m.id")
+  let can_share = is_workspace_owner(&state, workspace, uid).await?;
+  let rows = sqlx::query(&format!("SELECT m.id,m.workspace_id,m.creator_uid,m.config,u.name AS creator_name,COALESCE(m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL,FALSE) AS shared FROM af_agent_custom_models m JOIN af_user u ON u.uid=m.creator_uid LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {MODEL_SCOPE} ORDER BY m.created_at,m.id"))
     .bind(workspace).bind(uid).bind(query.personal).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
   let models: Vec<Value> = rows
     .iter()
     .map(|row| {
       let id: Uuid = row.get("id");
-      let origin: Uuid = row.get("workspace_id");
       let creator: i64 = row.get("creator_uid");
       let mut model: Value = row.get("config");
       model["id"] = json!(format!("custom:{id}"));
-      model["workspace_id"] = json!(origin);
+      model["workspace_id"] = json!(row.get::<Option<Uuid>, _>("workspace_id"));
       model["creator_name"] = json!(row.get::<String, _>("creator_name"));
-      model["show_creator"] = json!(!manage && creator != uid);
+      model["show_creator"] = json!(creator != uid);
       model["is_builtin"] = json!(false);
-      model["can_edit"] = json!(manage && origin == workspace);
+      model["can_edit"] = json!(creator == uid);
+      model["share_with_workspace"] = json!(row.get::<bool, _>("shared"));
+      if creator != uid {
+        model["parameters"]
+          .as_object_mut()
+          .unwrap()
+          .remove("base_url");
+      }
       model
     })
     .collect();
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
-      .json(json!({"models":models,"can_manage":manage})),
+      .json(json!({"models":models,"can_manage":true,"can_share":can_share})),
   )
 }
 
@@ -208,23 +224,20 @@ async fn create(
   input: web::Json<Value>,
 ) -> actix_web::Result<HttpResponse> {
   let workspace = *path;
-  if !can_manage(&auth, &state, workspace).await? {
-    return Err(error::ErrorForbidden("仅管理员或工作区拥有者可以配置模型"));
+  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let shared = share_setting(&input)?.unwrap_or(false);
+  if shared && !is_workspace_owner(&state, workspace, uid).await? {
+    return Err(error::ErrorForbidden("只有工作区主人可以共享模型"));
   }
   let config = validate(&input)?;
   let key = input["parameters"]["api_key"].as_str().unwrap_or("").trim();
   if key.is_empty() {
     return Err(error::ErrorBadRequest("请输入 API Key"));
   }
-  let uid = state
-    .user_cache
-    .get_user_uid(&auth.uuid()?)
-    .await
-    .map_err(unavailable)?;
   let id = Uuid::new_v4();
   let credential = encrypt(state.config.gotrue.jwt_secret.expose_secret(), id, key)?;
-  sqlx::query("INSERT INTO af_agent_custom_models(id,workspace_id,creator_uid,config,credential) VALUES($1,$2,$3,$4,$5)")
-    .bind(id).bind(workspace).bind(uid).bind(config).bind(credential).execute(&state.pg_pool).await.map_err(unavailable)?;
+  sqlx::query("INSERT INTO af_agent_custom_models(id,workspace_id,creator_uid,config,credential,share_with_workspace) VALUES($1,$2,$3,$4,$5,$6)")
+    .bind(id).bind(workspace).bind(uid).bind(config).bind(credential).bind(shared).execute(&state.pg_pool).await.map_err(unavailable)?;
   Ok(HttpResponse::Created().json(json!({"id":format!("custom:{id}")})))
 }
 
@@ -235,21 +248,23 @@ async fn update(
   input: web::Json<Value>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  if !can_manage(&auth, &state, workspace).await? {
-    return Err(error::ErrorForbidden("仅管理员或工作区拥有者可以配置模型"));
+  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let shared = share_setting(&input)?;
+  if shared == Some(true) && !is_workspace_owner(&state, workspace, uid).await? {
+    return Err(error::ErrorForbidden("只有工作区主人可以共享模型"));
   }
   let config = validate(&input)?;
   let key = input["parameters"]["api_key"].as_str().unwrap_or("").trim();
+  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
+  let (previous, origin): (Value, Option<Uuid>) = sqlx::query_as(
+    "SELECT config,workspace_id FROM af_agent_custom_models WHERE creator_uid=$1 AND id=$2 FOR UPDATE",
+  )
+  .bind(uid).bind(id).fetch_optional(&mut *tx).await.map_err(unavailable)?
+  .ok_or_else(|| error::ErrorNotFound("模型不存在"))?;
+  if shared == Some(true) && origin != Some(workspace) {
+    return Err(error::ErrorForbidden("请在模型所属工作区开启共享"));
+  }
   let credential = if key.is_empty() {
-    let previous: Value = sqlx::query_scalar(
-      "SELECT config FROM af_agent_custom_models WHERE workspace_id=$1 AND id=$2",
-    )
-    .bind(workspace)
-    .bind(id)
-    .fetch_optional(&state.pg_pool)
-    .await
-    .map_err(unavailable)?
-    .ok_or_else(|| error::ErrorNotFound("模型不存在"))?;
     if !can_reuse_credential(&previous, &config) {
       return Err(error::ErrorConflict(
         "修改接口地址或服务商时请重新填写 API Key",
@@ -263,11 +278,9 @@ async fn update(
       key,
     )?)
   };
-  let result = sqlx::query("UPDATE af_agent_custom_models SET config=$3,credential=COALESCE($4,credential) WHERE workspace_id=$1 AND id=$2")
-    .bind(workspace).bind(id).bind(config).bind(credential).execute(&state.pg_pool).await.map_err(unavailable)?;
-  if result.rows_affected() == 0 {
-    return Err(error::ErrorNotFound("模型不存在"));
-  }
+  sqlx::query("UPDATE af_agent_custom_models SET config=$3,credential=COALESCE($4,credential),share_with_workspace=COALESCE($5,share_with_workspace) WHERE creator_uid=$1 AND id=$2")
+    .bind(uid).bind(id).bind(config).bind(credential).bind(shared).execute(&mut *tx).await.map_err(unavailable)?;
+  tx.commit().await.map_err(unavailable)?;
   Ok(HttpResponse::Ok().json(json!({"id":format!("custom:{id}")})))
 }
 
@@ -277,11 +290,9 @@ async fn delete(
   state: web::Data<AppState>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  if !can_manage(&auth, &state, workspace).await? {
-    return Err(error::ErrorForbidden("仅管理员或工作区拥有者可以删除模型"));
-  }
-  let result = sqlx::query("DELETE FROM af_agent_custom_models WHERE workspace_id=$1 AND id=$2")
-    .bind(workspace)
+  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let result = sqlx::query("DELETE FROM af_agent_custom_models WHERE creator_uid=$1 AND id=$2")
+    .bind(uid)
     .bind(id)
     .execute(&state.pg_pool)
     .await
@@ -303,7 +314,7 @@ async fn test_connection(
   }
   let (workspace, id) = path.into_inner();
   let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
-  let (model, key) = resolve(&state, uid, workspace, id).await?;
+  let (model, key) = resolve(&state, uid, workspace, id, true).await?;
   let available = client.test_shared_chat(&model, &key).await.map_err(|err| {
     if ponynotes_weknora::library::status(&err) == 400 {
       error::ErrorBadRequest("模型配置无法测试，请检查接口地址")
@@ -318,30 +329,28 @@ async fn test_connection(
   )
 }
 
+async fn scoped_model(
+  state: &AppState,
+  uid: i64,
+  workspace: Uuid,
+  id: Uuid,
+  personal: bool,
+  columns: &str,
+) -> actix_web::Result<sqlx::postgres::PgRow> {
+  sqlx::query(&format!("SELECT {columns} FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE m.id=$4 AND {MODEL_SCOPE}"))
+    .bind(workspace).bind(uid).bind(personal).bind(id).fetch_optional(&state.pg_pool).await
+    .map_err(unavailable)?
+    .ok_or_else(|| error::ErrorForbidden("模型已删除、取消共享或不适用于当前对话，请重新选择"))
+}
+
 pub(super) async fn resolve(
   state: &AppState,
   uid: i64,
   workspace: Uuid,
   id: Uuid,
+  personal: bool,
 ) -> actix_web::Result<(Value, String)> {
-  let row = sqlx::query(
-    "SELECT creator_uid,workspace_id,config,credential FROM af_agent_custom_models WHERE id=$1",
-  )
-  .bind(id)
-  .fetch_optional(&state.pg_pool)
-  .await
-  .map_err(unavailable)?
-  .ok_or_else(|| error::ErrorForbidden("模型已删除或无权使用"))?;
-  if !allowed(
-    row.get("creator_uid"),
-    uid,
-    row.get("workspace_id"),
-    workspace,
-  ) {
-    return Err(error::ErrorForbidden(
-      "此模型仅原工作区成员及配置者本人可使用",
-    ));
-  }
+  let row = scoped_model(state, uid, workspace, id, personal, "m.config,m.credential").await?;
   let key = decrypt(
     state.config.gotrue.jwt_secret.expose_secret(),
     id,
@@ -350,18 +359,90 @@ pub(super) async fn resolve(
   Ok((row.get("config"), key))
 }
 
+pub(super) async fn check_access(
+  state: &AppState,
+  uid: i64,
+  workspace: Uuid,
+  id: Uuid,
+  personal: bool,
+) -> actix_web::Result<()> {
+  scoped_model(state, uid, workspace, id, personal, "m.id").await?;
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
-  #[test]
-  fn model_permissions_follow_creator_and_original_workspace() {
+  #[sqlx::test(migrations = false)]
+  async fn model_scope_matches_workspace_sharing_and_live_ownership(pool: sqlx::PgPool) {
+    sqlx::raw_sql("CREATE TABLE af_user(uid BIGINT PRIMARY KEY); CREATE TABLE af_workspace(workspace_id UUID PRIMARY KEY, owner_uid BIGINT NOT NULL, deleted_at TIMESTAMPTZ); INSERT INTO af_user VALUES (1), (2), (3);")
+      .execute(&pool).await.unwrap();
+    sqlx::raw_sql(include_str!(
+      "../../../migrations/20261118000000_agent_custom_models.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let home = Uuid::new_v4();
     let other = Uuid::new_v4();
-    assert!(allowed(1, 1, home, home));
-    assert!(allowed(1, 2, home, home));
-    assert!(allowed(1, 1, home, other));
-    assert!(!allowed(1, 2, home, other));
+    sqlx::query("INSERT INTO af_workspace(workspace_id,owner_uid) VALUES ($1,1), ($2,3)")
+      .bind(home)
+      .bind(other)
+      .execute(&pool)
+      .await
+      .unwrap();
+    let owner_model = Uuid::new_v4();
+    let personal = Uuid::new_v4();
+    let owner_private = Uuid::new_v4();
+    sqlx::query("INSERT INTO af_agent_custom_models(id,workspace_id,creator_uid,config,credential) VALUES ($1,$3,1,'{}',''), ($2,$3,2,'{}','')")
+      .bind(owner_model).bind(personal).bind(home)
+      .execute(&pool).await.unwrap();
+    sqlx::raw_sql(include_str!(
+      "../../../migrations/20261130000000_agent_custom_model_scope.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO af_agent_custom_models(id,workspace_id,creator_uid,config,credential) VALUES ($1,$2,1,'{}','')")
+      .bind(owner_private).bind(home).execute(&pool).await.unwrap();
+
+    let visible = |uid, workspace, personal| {
+      let pool = pool.clone();
+      async move {
+        sqlx::query_scalar::<_, Uuid>(&format!("SELECT m.id FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {MODEL_SCOPE}"))
+          .bind(workspace).bind(uid).bind(personal).fetch_all(&pool).await.unwrap()
+      }
+    };
+    assert_eq!(visible(2_i64, home, true).await, vec![personal]);
+    assert_eq!(visible(2, other, true).await, vec![personal]);
+    assert_eq!(visible(2, home, false).await, vec![owner_model]);
+    assert_eq!(visible(1, home, false).await, vec![owner_model]);
+    assert!(visible(2, other, false).await.is_empty());
+    sqlx::query("UPDATE af_agent_custom_models SET share_with_workspace=false WHERE id=$1")
+      .bind(owner_model)
+      .execute(&pool)
+      .await
+      .unwrap();
+    assert!(visible(2, home, false).await.is_empty());
+    sqlx::query("UPDATE af_agent_custom_models SET share_with_workspace=true WHERE id=$1")
+      .bind(owner_model)
+      .execute(&pool)
+      .await
+      .unwrap();
+    sqlx::query("UPDATE af_workspace SET owner_uid=2 WHERE workspace_id=$1")
+      .bind(home)
+      .execute(&pool)
+      .await
+      .unwrap();
+    assert!(visible(2, home, false).await.is_empty());
+    sqlx::query("DELETE FROM af_workspace WHERE workspace_id=$1")
+      .bind(home)
+      .execute(&pool)
+      .await
+      .unwrap();
+    assert_eq!(visible(2, other, true).await, vec![personal]);
   }
+
   #[test]
   fn credentials_are_bound_to_model_and_key() {
     let id = Uuid::new_v4();
