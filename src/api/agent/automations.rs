@@ -4,7 +4,7 @@ use super::conversations::{knowledge_account, unavailable, workspace_user};
 use super::gateway;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
-use ponynotes_weknora::Client;
+use ponynotes_weknora::{library, Client};
 use reqwest::Method;
 use secrecy::{ExposeSecret, Secret};
 use serde::Deserialize;
@@ -48,8 +48,11 @@ async fn context(
   }
   let uid = workspace_user(auth, workspace, state).await?;
   let account = knowledge_account(auth, state).await?;
+  let session = library::Session::authenticate(client, auth.uuid()?, uid, &auth.token)
+    .await
+    .map_err(unavailable)?;
   let scope = client
-    .conversation_scope(&account, auth.uuid()?, &auth.token, workspace)
+    .agent_scope(&account, &session, &auth.token, workspace, None)
     .await
     .map_err(unavailable)?;
   Ok(Context {

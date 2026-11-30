@@ -1,5 +1,5 @@
 //! WeKnora conversations use only current, Cloud-authorized note copies.
-use crate::{array, managed, source_url, text, Client};
+use crate::{array, library::Session, managed, source_url, text, Client};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -37,6 +37,10 @@ pub fn visible_documents(
     );
   }
   Ok(documents)
+}
+
+fn is_note_view(view: &Value, wid: &str) -> bool {
+  view["layout"] == 0 && view["is_space"] != true && view["view_id"] != wid
 }
 
 impl Client {
@@ -156,85 +160,23 @@ impl Client {
     Ok(cfg)
   }
 
+  /// Cloud authorizes the conversation. A document-backed conversation also requires a visible document.
   pub async fn agent_scope(
     &self,
     account: &Value,
-    uid: Uuid,
-    cloud_token: &str,
-    wid: Uuid,
-    document_id: Uuid,
-  ) -> Result<Scope> {
-    self
-      .authorized_agent_scope(account, uid, cloud_token, wid, Some(document_id))
-      .await
-  }
-
-  /// Cloud has already verified ownership of the independent conversation.
-  pub async fn conversation_scope(
-    &self,
-    account: &Value,
-    uid: Uuid,
-    cloud_token: &str,
-    wid: Uuid,
-  ) -> Result<Scope> {
-    self
-      .authorized_agent_scope(account, uid, cloud_token, wid, None)
-      .await
-  }
-
-  async fn authorized_agent_scope(
-    &self,
-    account: &Value,
-    uid: Uuid,
+    session: &Session,
     cloud_token: &str,
     wid: Uuid,
     document_id: Option<Uuid>,
   ) -> Result<Scope> {
-    let identity = self
-      .request(
-        &format!("{}/gotrue/user", self.cloud),
-        Method::GET,
-        Some(("Authorization", &format!("Bearer {cloud_token}"))),
-        None,
-      )
-      .await?;
-    ensure!(
-      text(&identity, "id")? == uid.to_string(),
-      "login identity mismatch"
-    );
-    let workspaces = self.cloud(cloud_token, "workspace").await?;
     let wid = wid.to_string();
-    ensure!(
-      array(&workspaces)?.iter().any(|w| w["workspace_id"] == wid),
-      "workspace access denied"
-    );
-    let views = self.views(cloud_token, &wid).await?;
+    session.workspace(&wid)?;
+    let views = self.agent_views(cloud_token, &wid, document_id).await?;
     let visible = views
       .iter()
       .map(|(node, _)| text(node, "view_id").map(str::to_owned))
       .collect::<Result<HashSet<_>>>()?;
-    if let Some(document_id) = document_id {
-      ensure!(
-        visible.contains(&document_id.to_string()),
-        "document access denied"
-      );
-    }
-    let login = self
-      .request(
-        &(self.base.clone() + "auth/login"),
-        Method::POST,
-        None,
-        Some(&json!({"email":text(account,"email")?,"password":text(account,"password")?})),
-      )
-      .await?;
-    ensure!(
-      login["user"]["id"] == account["user_id"]
-        && !account["user_id"].is_null()
-        && login["active_tenant"]["id"] == account["tenant_id"]
-        && !account["tenant_id"].is_null(),
-      "knowledge identity mismatch"
-    );
-    let token = text(&login, "token")?.to_owned();
+    let token = self.agent_login(account).await?;
     // Keep legacy note IDs for existing history authorization; library retrieval uses Cloud.
     let kb = account["workspaces"][&wid]["id"].as_str();
     let documents = if let Some(kb) = kb {
@@ -249,7 +191,7 @@ impl Client {
     };
     let notes = views
       .iter()
-      .filter(|(view, _)| view["layout"] == 0 && view["is_space"] != true && view["view_id"] != wid)
+      .filter(|(view, _)| is_note_view(view, &wid))
       .map(|(view, path)| {
         let id = text(view, "view_id")?;
         let visibility =
@@ -276,6 +218,88 @@ impl Client {
       notes,
       workspace_name,
     })
+  }
+
+  pub async fn agent_login(&self, account: &Value) -> Result<String> {
+    let login = self
+      .request(
+        &(self.base.clone() + "auth/login"),
+        Method::POST,
+        None,
+        Some(&json!({"email":text(account,"email")?,"password":text(account,"password")?})),
+      )
+      .await?;
+    ensure!(
+      login["user"]["id"] == account["user_id"]
+        && !account["user_id"].is_null()
+        && login["active_tenant"]["id"] == account["tenant_id"]
+        && !account["tenant_id"].is_null(),
+      "knowledge identity mismatch"
+    );
+    Ok(text(&login, "token")?.to_owned())
+  }
+
+  pub async fn agent_history_note_sources(
+    &self,
+    account: &Value,
+    cloud_token: &str,
+    workspace: Uuid,
+    document: Option<Uuid>,
+    knowledge_ids: &[&str],
+    note_ids: &HashSet<&str>,
+  ) -> Result<BTreeMap<String, Value>> {
+    let wid = workspace.to_string();
+    let kb = account["workspaces"][&wid]["id"].as_str();
+    let entries = match kb {
+      Some(kb) if !knowledge_ids.is_empty() => self
+        .knowledge_batch(text(account, "api_key")?, knowledge_ids)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+          entry["knowledge_base_id"] == kb && managed(entry["channel"].as_str().unwrap_or(""))
+        })
+        .collect::<Vec<_>>(),
+      _ => Vec::new(),
+    };
+    if document.is_none() && note_ids.is_empty() && entries.is_empty() {
+      return Ok(BTreeMap::new());
+    }
+    let views = self.agent_views(cloud_token, &wid, document).await?;
+    let mut sources = BTreeMap::new();
+    if let Some(kb) = kb.filter(|_| !entries.is_empty()) {
+      let visible = views
+        .iter()
+        .map(|(node, _)| text(node, "view_id").map(str::to_owned))
+        .collect::<Result<HashSet<_>>>()?;
+      sources = visible_documents(&entries, kb, &wid, &visible)?;
+    }
+    for (view, _) in views {
+      let id = text(&view, "view_id")?;
+      if note_ids.contains(id) && is_note_view(&view, &wid) {
+        sources.insert(
+          format!("note:{id}"),
+          json!({"title":view["name"],"url":format!("ponynotes://open?viewId={id}&workspaceId={wid}")}),
+        );
+      }
+    }
+    Ok(sources)
+  }
+
+  async fn agent_views(
+    &self,
+    cloud_token: &str,
+    wid: &str,
+    document: Option<Uuid>,
+  ) -> Result<Vec<(Value, String)>> {
+    let views = self.views(cloud_token, wid).await?;
+    if let Some(document) = document {
+      let document = document.to_string();
+      ensure!(
+        views.iter().any(|(view, _)| view["view_id"] == document),
+        "document access denied"
+      );
+    }
+    Ok(views)
   }
 
   /// Drop a staged upload that a failed submission will never reference.

@@ -1,10 +1,10 @@
 //! Ask AI reads business libraries through Cloud, never through the user's engine tenant.
-use crate::{library, optional_array, references::Catalog, text, Client};
+use crate::{library, managed, optional_array, references::Catalog, text, Client};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub fn tools() -> Vec<Value> {
@@ -46,12 +46,12 @@ pub(crate) async fn catalog_with_state(
   config: &Value,
 ) -> Result<Catalog> {
   session.workspace(&wid.to_string())?;
-  let bases = library::read(client, session, token, "bases", &json!({}), state, config).await?;
+  let bases = library::bases(session, state, config)?;
   let mut catalog = Catalog {
     items: vec![],
     sources: BTreeMap::new(),
   };
-  for info in optional_array(&bases["bases"])? {
+  for info in &bases {
     let bid = text(info, "id")?;
     let wid = text(info, "workspace_id")?;
     let response = library::read(
@@ -73,13 +73,7 @@ pub(crate) async fn catalog_with_state(
       if doc["is_note"] == true || doc["status"] != "completed" {
         continue;
       }
-      let mut source = doc.clone();
-      source["base_id"] = json!(bid);
-      source["library_id"] = json!(bid);
-      source["workspace_id"] = json!(wid);
-      if source["url"].as_str().unwrap_or("").is_empty() {
-        source["url"] = json!(format!("ponynotes://knowledge-file?id={id}"));
-      }
+      let source = library_source(doc.clone(), id, wid, bid);
       ensure!(
         catalog
           .sources
@@ -99,6 +93,93 @@ pub(crate) async fn catalog_with_state(
     );
   }
   Ok(catalog)
+}
+
+fn library_source(mut source: Value, id: &str, wid: &str, bid: &str) -> Value {
+  source["base_id"] = json!(bid);
+  source["library_id"] = json!(bid);
+  source["workspace_id"] = json!(wid);
+  if source["url"].as_str().unwrap_or("").is_empty() {
+    source["url"] = json!(format!("ponynotes://knowledge-file?id={id}"));
+  }
+  source
+}
+
+/// Resolve transcript sources without listing the contents of each accessible library.
+pub async fn history_sources(
+  pool: &PgPool,
+  client: &Client,
+  session: &library::Session,
+  wid: Uuid,
+  shared: bool,
+  ids: &[&str],
+) -> Result<BTreeMap<String, Value>> {
+  if ids.is_empty() {
+    return Ok(BTreeMap::new());
+  }
+  let (state, config) = library::load(&mut *pool.acquire().await?, false).await?;
+  history_sources_with_state(client, session, wid, shared, ids, &state, &config).await
+}
+
+pub(crate) async fn history_sources_with_state(
+  client: &Client,
+  session: &library::Session,
+  wid: Uuid,
+  shared: bool,
+  ids: &[&str],
+  state: &Value,
+  config: &Value,
+) -> Result<BTreeMap<String, Value>> {
+  let wid = wid.to_string();
+  session.workspace(&wid)?;
+  let bases = library::bases(session, state, config)?;
+  let mut eligible = BTreeMap::new();
+  for base in &bases {
+    let workspace = text(base, "workspace_id")?;
+    if base["ready"] != true || (shared && (workspace != wid || base["visibility"] != "shared")) {
+      continue;
+    }
+    let bid = text(base, "id")?;
+    let mapping = if bid == workspace {
+      &state["workspaces"][workspace]
+    } else {
+      &config["bases"][bid]
+    };
+    let kb = text(mapping, "id")?;
+    ensure!(
+      eligible.insert(kb, (workspace, bid)).is_none(),
+      "duplicate library binding"
+    );
+  }
+  let mut sources = BTreeMap::new();
+  if eligible.is_empty() || ids.is_empty() {
+    return Ok(sources);
+  }
+
+  let key = text(&state["service"], "api_key")?;
+  let no_notes = HashSet::new();
+  for entry in client.knowledge_batch(key, ids).await? {
+    let id = text(&entry, "id")?;
+    let kb = text(&entry, "knowledge_base_id")?;
+    let Some(&(workspace, bid)) = eligible.get(kb) else {
+      continue;
+    };
+    if entry["parse_status"] != "completed" || managed(entry["channel"].as_str().unwrap_or("")) {
+      continue;
+    }
+    if let Some(mut source) = library::entry_source(&entry, kb, workspace, "", &no_notes) {
+      source["id"] = json!(id);
+      source["is_note"] = json!(false);
+      source["status"] = entry["parse_status"].clone();
+      ensure!(
+        sources
+          .insert(id.to_owned(), library_source(source, id, workspace, bid))
+          .is_none(),
+        "duplicate library source"
+      );
+    }
+  }
+  Ok(sources)
 }
 
 /// Restrict shared conversations to shared business libraries in this workspace.

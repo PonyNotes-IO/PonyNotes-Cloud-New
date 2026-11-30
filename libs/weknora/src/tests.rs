@@ -136,6 +136,134 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
 }
 
 #[tokio::test]
+async fn history_batches_only_requested_documents_and_rechecks_library_access() {
+  let uid = Uuid::new_v4();
+  let wid = Uuid::new_v4();
+  let other = Uuid::new_v4();
+  let private = Uuid::new_v4();
+  let local_kb = Uuid::new_v4();
+  let other_kb = Uuid::new_v4();
+  let first = Uuid::new_v4().to_string();
+  let second = Uuid::new_v4().to_string();
+  let revoked = Uuid::new_v4().to_string();
+  let pending = Uuid::new_v4().to_string();
+  let note = Uuid::new_v4().to_string();
+  let unrelated = Uuid::new_v4().to_string();
+  let session = library::Session {
+    uid,
+    user_id: 2,
+    workspaces: vec![json!({"workspace_id":wid}), json!({"workspace_id":other})],
+  };
+  let state = json!({"service":{"api_key":"service-key"},"workspaces":{
+    wid.to_string():{"ready":true,"id":local_kb},
+    other.to_string():{"ready":true,"id":other_kb}
+  }});
+  let config = json!({"bases":{
+    private.to_string():{"workspace_id":wid,"visibility":"private","owner_uuid":Uuid::new_v4(),
+      "ready":true,"id":private}
+  }});
+  let entry = |id: &str, kb: Uuid, status: &str| json!({"id":id,"knowledge_base_id":kb,"title":"Imported","type":"url","parse_status":status});
+  let mut old_note = entry(&note, local_kb, "completed");
+  old_note["channel"] = json!(format!("pn:{}", "a".repeat(40)));
+  let ids = [&first, &second, &revoked, &pending, &note]
+    .into_iter()
+    .map(String::as_str)
+    .collect::<std::collections::BTreeSet<_>>()
+    .into_iter()
+    .collect::<Vec<_>>();
+  let query = ids
+    .iter()
+    .map(|id| format!("ids={id}"))
+    .collect::<Vec<_>>()
+    .join("&");
+  let response = (
+    format!("GET /api/v1/knowledge/batch?{query} "),
+    200,
+    json!({"data":[entry(&first,local_kb,"completed"),entry(&second,other_kb,"completed"),
+      entry(&revoked,private,"completed"),entry(&pending,local_kb,"processing"),
+      entry(&unrelated,local_kb,"completed"),old_note]}),
+  );
+
+  let (client, task) = mock(vec![response.clone(), response]);
+  for shared in [false, true] {
+    let sources = agent_library::history_sources_with_state(
+      &client, &session, wid, shared, &ids, &state, &config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sources.len(), if shared { 1 } else { 2 });
+    assert_eq!(sources.contains_key(&second), !shared);
+    assert_eq!(sources[&first]["library_id"], wid.to_string());
+    assert_eq!(
+      sources[&first]["url"],
+      format!("ponynotes://knowledge-file?id={first}")
+    );
+  }
+  task.join().unwrap();
+}
+
+#[tokio::test]
+async fn history_checks_only_saved_note_sources() {
+  let workspace = Uuid::new_v4();
+  let kb = Uuid::new_v4();
+  let visible = Uuid::new_v4();
+  let hidden = Uuid::new_v4();
+  let visible_copy = Uuid::new_v4().to_string();
+  let hidden_copy = Uuid::new_v4().to_string();
+  let account = json!({"api_key":"personal-key","workspaces":{
+    workspace.to_string():{"id":kb}
+  }});
+  let entry = |id: &str, view: Uuid| {
+    json!({"id":id,"knowledge_base_id":kb,"title":"Synced note",
+      "channel":format!("pn:{}", "a".repeat(40)),
+      "metadata":{"content":format!("ponynotes://open?viewId={view}&workspaceId={workspace}")}})
+  };
+  let (client, task) = mock(vec![
+    (
+      format!("GET /api/v1/knowledge/batch?ids={visible_copy}&ids={hidden_copy} "),
+      200,
+      json!({"data":[entry(&visible_copy,visible),entry(&hidden_copy,hidden)]}),
+    ),
+    (
+      format!("GET /api/workspace/{workspace}/folder?depth=10&root_view_id={workspace} "),
+      200,
+      json!({"data":{"view_id":workspace,"name":"Workspace","children":[
+        {"view_id":visible,"name":"Note","layout":0,"children":[]}
+      ]}}),
+    ),
+  ]);
+  assert!(client
+    .agent_history_note_sources(
+      &account,
+      "cloud-token",
+      workspace,
+      None,
+      &[],
+      &HashSet::new()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+  let visible_id = visible.to_string();
+  let hidden_id = hidden.to_string();
+  let sources = client
+    .agent_history_note_sources(
+      &account,
+      "cloud-token",
+      workspace,
+      Some(visible),
+      &[&visible_copy, &hidden_copy],
+      &HashSet::from([visible_id.as_str(), hidden_id.as_str()]),
+    )
+    .await
+    .unwrap();
+  assert_eq!(sources.len(), 2);
+  assert_eq!(sources[&visible_copy]["title"], "Synced note");
+  assert_eq!(sources[&format!("note:{visible}")]["title"], "Note");
+  task.join().unwrap();
+}
+
+#[tokio::test]
 async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions() {
   let uid = Uuid::new_v4();
   let wid = Uuid::new_v4();
@@ -845,7 +973,7 @@ async fn note_reference_catalog_preserves_space_visibility_across_folder_batches
     let (client, task) = mock(vec![
       ("GET /gotrue/user".into(), 200, json!({"id":uid})),
       (
-        "GET /api/workspace ".into(),
+        "GET /api/workspace?include_role=true ".into(),
         200,
         json!({"data":[{"workspace_id":wid}]}),
       ),
@@ -870,8 +998,11 @@ async fn note_reference_catalog_preserves_space_visibility_across_folder_batches
         json!({"token":"agent-token","user":{"id":"user"},"active_tenant":{"id":7}}),
       ),
     ]);
+    let session = library::Session::authenticate(&client, uid, 1, "cloud-token")
+      .await
+      .unwrap();
     let scope = client
-      .conversation_scope(&account, uid, "cloud-token", wid)
+      .agent_scope(&account, &session, "cloud-token", wid, None)
       .await
       .unwrap();
     assert_eq!(scope.notes.len(), 1);
@@ -954,7 +1085,7 @@ async fn independent_conversation_needs_workspace_access_but_no_note_document() 
   let (client, task) = mock(vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace ".into(),
+      "GET /api/workspace?include_role=true ".into(),
       200,
       json!({"data":[{"workspace_id":wid}]}),
     ),
@@ -969,12 +1100,27 @@ async fn independent_conversation_needs_workspace_access_but_no_note_document() 
       json!({"token":"independent-token","user":{"id":"user"},"active_tenant":{"id":7}}),
     ),
   ]);
+  let session = library::Session::authenticate(&client, uid, 1, "cloud-token")
+    .await
+    .unwrap();
   let scope = client
-    .conversation_scope(&account, uid, "cloud-token", wid)
+    .agent_scope(&account, &session, "cloud-token", wid, None)
     .await
     .unwrap();
   assert_eq!(scope.token, "independent-token");
   assert!(scope.documents.is_empty());
+  let catalog = agent_library::catalog_with_state(
+    &client,
+    &session,
+    "cloud-token",
+    wid,
+    &json!({}),
+    &json!({}),
+  )
+  .await
+  .unwrap();
+  assert_eq!(catalog.items.len(), 1);
+  assert_eq!(catalog.items[0]["id"], wid.to_string());
   task.join().unwrap();
 }
 
@@ -1045,7 +1191,7 @@ async fn agent_login_binds_identity_and_limits_knowledge_to_visible_pages() {
   let (client, task) = mock(vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace ".into(),
+      "GET /api/workspace?include_role=true ".into(),
       200,
       json!({"data":[{"workspace_id":wid}]}),
     ),
@@ -1067,8 +1213,11 @@ async fn agent_login_binds_identity_and_limits_knowledge_to_visible_pages() {
       json!({"data":[entry(page),entry(hidden)],"total":2}),
     ),
   ]);
+  let session = library::Session::authenticate(&client, uid, 1, "cloud-token")
+    .await
+    .unwrap();
   let scope = client
-    .agent_scope(&account, uid, "cloud-token", wid, page)
+    .agent_scope(&account, &session, "cloud-token", wid, Some(page))
     .await
     .unwrap();
   assert_eq!(scope.token, "agent-token");
@@ -1690,6 +1839,10 @@ async fn forged_identity_and_foreign_workspace_cannot_reach_weknora() {
   let session = library::Session::authenticate(&client, uid, 1, "token")
     .await
     .unwrap();
+  let scope = client
+    .agent_scope(&json!({}), &session, "token", wid, None)
+    .await;
+  assert_eq!(library::status(&scope.err().unwrap()), 403);
   let result = library::read(
     &client,
     &session,

@@ -185,6 +185,26 @@ impl Client {
       .await
   }
 
+  pub(crate) async fn knowledge_batch(&self, key: &str, ids: &[&str]) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    // Keep each query below common proxy URL size limits.
+    for batch in ids.chunks(100) {
+      let mut url = reqwest::Url::parse(&(self.base.clone() + "knowledge/batch"))?;
+      url
+        .query_pairs_mut()
+        .extend_pairs(batch.iter().map(|id| ("ids", id)));
+      let response = self
+        .request(url.as_str(), Method::GET, Some(("X-API-Key", key)), None)
+        .await?;
+      for entry in optional_array(&response["data"])? {
+        if batch.contains(&text(entry, "id")?) {
+          entries.push(entry.clone());
+        }
+      }
+    }
+    Ok(entries)
+  }
+
   async fn cloud(&self, token: &str, path: &str) -> Result<Value> {
     let result = self
       .request(

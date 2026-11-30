@@ -69,7 +69,7 @@ pub struct Session {
   pub(crate) workspaces: Vec<Value>,
 }
 impl Session {
-  pub async fn authenticate(client: &Client, uid: Uuid, user_id: i64, token: &str) -> Result<Self> {
+  pub async fn verify_identity(client: &Client, uid: Uuid, token: &str) -> Result<()> {
     require(!token.is_empty() && token.len() <= 16384, 401)?;
     // JWT verification is done by Cloud; GoTrue also rejects deleted/banned sessions.
     let user = client
@@ -90,7 +90,21 @@ impl Session {
           error
         }
       })?;
-    require(user["id"] == uid.to_string(), 401)?;
+    require(user["id"] == uid.to_string(), 401)
+  }
+
+  pub async fn authenticate(client: &Client, uid: Uuid, user_id: i64, token: &str) -> Result<Self> {
+    Self::verify_identity(client, uid, token).await?;
+    Self::load_workspaces(client, uid, user_id, token).await
+  }
+
+  /// Load workspace roles after the caller has verified the Cloud identity.
+  pub async fn load_workspaces(
+    client: &Client,
+    uid: Uuid,
+    user_id: i64,
+    token: &str,
+  ) -> Result<Self> {
     let workspaces = client.cloud(token, "workspace?include_role=true").await?;
     Ok(Self {
       uid,
@@ -334,6 +348,24 @@ async fn create(
   Ok(json!({"base":info}))
 }
 
+pub(crate) fn bases(session: &Session, state: &Value, config: &Value) -> Result<Vec<Value>> {
+  let mut bases = Vec::new();
+  for workspace in &session.workspaces {
+    let wid = text(workspace, "workspace_id")?;
+    for bid in std::iter::once(wid).chain(
+      config["bases"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys().map(String::as_str)),
+    ) {
+      if let Some(info) = session.base_info(workspace, bid, config, state) {
+        bases.push(info);
+      }
+    }
+  }
+  Ok(bases)
+}
+
 pub(crate) async fn read(
   client: &Client,
   session: &Session,
@@ -344,21 +376,7 @@ pub(crate) async fn read(
   config: &Value,
 ) -> Result<Value> {
   if action == "bases" {
-    let mut bases = Vec::new();
-    for workspace in &session.workspaces {
-      let wid = text(workspace, "workspace_id")?;
-      for bid in std::iter::once(wid).chain(
-        config["bases"]
-          .as_object()
-          .into_iter()
-          .flat_map(|m| m.keys().map(String::as_str)),
-      ) {
-        if let Some(info) = session.base_info(workspace, bid, config, state) {
-          bases.push(info);
-        }
-      }
-    }
-    return Ok(json!({"bases":bases}));
+    return Ok(json!({"bases":bases(session, state, config)?}));
   }
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;

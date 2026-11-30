@@ -19,6 +19,27 @@ impl Reference {
   }
 }
 
+/// Resolve the same native evidence shapes used to render desktop citations.
+pub fn cited_knowledge_ids(messages: &[Value]) -> impl Iterator<Item = &str> {
+  messages.iter().flat_map(|message| {
+    let references = message["knowledge_references"]
+      .as_array()
+      .into_iter()
+      .flatten();
+    let tools = message["agent_steps"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .flat_map(|step| step["tool_calls"].as_array().into_iter().flatten())
+      .map(|call| &call["result"]["data"]);
+    references.chain(tools).flat_map(|evidence| {
+      std::iter::once(evidence)
+        .chain(evidence["results"].as_array().into_iter().flatten())
+        .filter_map(|item| item["knowledge_id"].as_str())
+    })
+  })
+}
+
 /// Restore the original input only for a context marker created by this Cloud session.
 pub fn restore_reference_input(message: &mut Value, record: &Value) {
   if message["role"] != "user" {
@@ -117,6 +138,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn history_finds_native_citations_and_nested_tool_results() {
+    let messages = json!([
+      {"knowledge_references":[{"knowledge_id":"native"},{"results":[{"knowledge_id":"nested"}]}]},
+      {"agent_steps":[{"tool_calls":[{"result":{"data":{"knowledge_id":"tool","results":[
+        {"knowledge_id":"tool-result"},{"knowledge_id":42}
+      ]}}}]}]},
+      {"content":"not metadata","knowledge_id":"ignored"}
+    ]);
+    assert_eq!(
+      cited_knowledge_ids(messages.as_array().unwrap()).collect::<Vec<_>>(),
+      ["native", "nested", "tool", "tool-result"]
+    );
+  }
+
   #[test]
   fn history_restores_only_cloud_generated_context_and_keeps_reference_labels() {
     let record = json!({"input_contexts":[{"id":"server-nonce","query":"总结笔记","mentioned_items":[{"name":"会议记录"}]}]});

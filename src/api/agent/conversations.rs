@@ -5,18 +5,21 @@ use access_control::act::Action;
 use actix_web::{error, web, FromRequest, HttpRequest, HttpResponse, Scope};
 use appflowy_collaborate::ws2::WorkspaceCollabInstanceCache;
 use base64::Engine;
+use database_entity::dto::AFRole;
 use futures_util::{stream, StreamExt};
 use ponynotes_weknora::agent_catalog::{metadata as agent_metadata, Selection};
 use ponynotes_weknora::conversations::{
   Access as ConversationAccess, Visibility as ConversationVisibility,
 };
-use ponynotes_weknora::references::{restore_reference_input, Catalog, Reference};
+use ponynotes_weknora::references::{
+  cited_knowledge_ids, restore_reference_input, Catalog, Reference,
+};
 use ponynotes_weknora::{agent, agent_library, conversations, library, Client};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
 pub(super) type Document = web::Path<(Uuid, Uuid)>;
@@ -47,16 +50,28 @@ pub(super) async fn reference_catalog(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  workspace_user(&auth, *workspace, &state).await?;
+  let uid = workspace_user(&auth, *workspace, &state).await?;
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
   let account = knowledge_account(&auth, &state).await?;
-  let scope = client
-    .conversation_scope(&account, auth.uuid()?, &auth.token, *workspace)
+  let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
     .await
     .map_err(unavailable)?;
-  let catalog = authorized_catalog(&auth, *workspace, &state, &client, &scope, false).await?;
+  let scope = client
+    .agent_scope(&account, &session, &auth.token, *workspace, None)
+    .await
+    .map_err(unavailable)?;
+  let catalog = authorized_catalog(
+    &session,
+    &auth.token,
+    *workspace,
+    &state,
+    &client,
+    &scope,
+    false,
+  )
+  .await?;
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -65,7 +80,8 @@ pub(super) async fn reference_catalog(
 }
 
 async fn authorized_catalog(
-  auth: &Authorization,
+  session: &library::Session,
+  token: &str,
   workspace: Uuid,
   state: &AppState,
   client: &Client,
@@ -73,15 +89,11 @@ async fn authorized_catalog(
   shared: bool,
 ) -> actix_web::Result<Catalog> {
   let mut catalog = Catalog::notes(scope);
-  let uid = state.user_cache.get_user_uid(&auth.uuid()?).await?;
-  let session = library::Session::authenticate(client, auth.uuid()?, uid, &auth.token)
-    .await
-    .map_err(unavailable)?;
   agent_library::extend_catalog(
     &state.pg_pool,
     client,
-    &session,
-    &auth.token,
+    session,
+    token,
     workspace,
     &mut catalog,
   )
@@ -144,8 +156,11 @@ pub(super) async fn agent_catalog(
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
   let account = knowledge_account(&auth, &state).await?;
+  let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
+    .await
+    .map_err(unavailable)?;
   let scope = client
-    .conversation_scope(&account, auth.uuid()?, &auth.token, *workspace)
+    .agent_scope(&account, &session, &auth.token, *workspace, None)
     .await
     .map_err(unavailable)?;
   let runtime_ids: Vec<String> = sqlx::query_scalar(
@@ -182,16 +197,28 @@ pub(super) async fn reference_file(
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
   let (workspace, id) = *path;
-  workspace_user(&auth, workspace, &state).await?;
+  let uid = workspace_user(&auth, workspace, &state).await?;
   if page.page == 0 || page.page > 100_000 {
     return Err(error::ErrorBadRequest("页码无效"));
   }
   let account = knowledge_account(&auth, &state).await?;
-  let scope = client
-    .conversation_scope(&account, auth.uuid()?, &auth.token, workspace)
+  let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
     .await
     .map_err(unavailable)?;
-  let catalog = authorized_catalog(&auth, workspace, &state, &client, &scope, false).await?;
+  let scope = client
+    .agent_scope(&account, &session, &auth.token, workspace, None)
+    .await
+    .map_err(unavailable)?;
+  let catalog = authorized_catalog(
+    &session,
+    &auth.token,
+    workspace,
+    &state,
+    &client,
+    &scope,
+    false,
+  )
+  .await?;
   library_file(&auth, workspace, id, page.page, &catalog, &state, &client).await
 }
 
@@ -385,6 +412,21 @@ struct Context {
   catalog: Option<Catalog>,
 }
 
+async fn conversation_account(
+  auth: &Authorization,
+  state: &AppState,
+  access: Option<ConversationAccess>,
+) -> actix_web::Result<Value> {
+  // Shared conversations retain one engine tenant/session.
+  if let Some(access) = access.filter(|access| access.shared) {
+    let value: Option<Value> = sqlx::query_scalar("SELECT s.state->'users'->u.uuid::text FROM af_user u CROSS JOIN af_weknora_sync_state s WHERE u.uid=$1 AND s.singleton")
+      .bind(access.owner_uid).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.flatten();
+    value.ok_or_else(|| error::ErrorServiceUnavailable("对话账户尚未同步，请稍后重试"))
+  } else {
+    knowledge_account(auth, state).await
+  }
+}
+
 async fn context(
   auth: &Authorization,
   path: &Document,
@@ -401,38 +443,21 @@ async fn context(
   let independent = access.is_some();
   let shared = access.is_some_and(|access| access.shared);
   let session_uid = access.map_or(uid, |access| access.owner_uid);
-  // Shared conversations retain one engine tenant/session. The current speaker's
-  // Cloud token still determines which workspace notes the engine may retrieve.
-  let account = if shared {
-    let value: Option<Value> = sqlx::query_scalar("SELECT s.state->'users'->u.uuid::text FROM af_user u CROSS JOIN af_weknora_sync_state s WHERE u.uid=$1 AND s.singleton")
-      .bind(session_uid).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.flatten();
-    value.ok_or_else(|| error::ErrorServiceUnavailable("对话账户尚未同步，请稍后重试"))?
-  } else {
-    knowledge_account(auth, state).await?
-  };
-  let mut scope = if independent {
-    client
-      .conversation_scope(&account, uuid, &auth.token, workspace)
-      .await
-  } else {
-    client
-      .agent_scope(&account, uuid, &auth.token, workspace, document)
-      .await
-  }
-  .map_err(unavailable)?;
-  let retained: Option<Value> = sqlx::query_scalar("SELECT state->'reference_items' FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
-    .bind(session_uid).bind(workspace).bind(document).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.flatten();
-  let retained: Vec<Reference> =
-    serde_json::from_value(retained.unwrap_or(json!([]))).map_err(unavailable)?;
-  let catalog = {
-    let catalog = authorized_catalog(auth, workspace, state, client, &scope, shared).await?;
-    scope.documents.extend(catalog.sources.clone());
-    scope
-      .documents
-      .extend(catalog.resolve(&retained, false).map_err(unavailable)?);
-    Some(catalog)
-  };
-  Ok(Context {
+  let account = conversation_account(auth, state, access).await?;
+  let session = library::Session::authenticate(client, uuid, uid, &auth.token)
+    .await
+    .map_err(unavailable)?;
+  let scope = client
+    .agent_scope(
+      &account,
+      &session,
+      &auth.token,
+      workspace,
+      (!independent).then_some(document),
+    )
+    .await
+    .map_err(unavailable)?;
+  let mut ctx = Context {
     uid,
     workspace,
     document,
@@ -440,8 +465,29 @@ async fn context(
     independent,
     shared,
     session_uid,
-    catalog,
-  })
+    catalog: None,
+  };
+  let retained: Option<Value> = sqlx::query_scalar("SELECT state->'reference_items' FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
+    .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.flatten();
+  let retained: Vec<Reference> =
+    serde_json::from_value(retained.unwrap_or(json!([]))).map_err(unavailable)?;
+  let catalog = authorized_catalog(
+    &session,
+    &auth.token,
+    ctx.workspace,
+    state,
+    client,
+    &ctx.scope,
+    ctx.shared,
+  )
+  .await?;
+  ctx.scope.documents.extend(catalog.sources.clone());
+  ctx
+    .scope
+    .documents
+    .extend(catalog.resolve(&retained, false).map_err(unavailable)?);
+  ctx.catalog = Some(catalog);
+  Ok(ctx)
 }
 
 async fn conversation_references(
@@ -541,8 +587,17 @@ async fn attachment_status(
 }
 
 async fn stored(ctx: &Context, state: &AppState) -> actix_web::Result<Value> {
+  stored_session(state, ctx.session_uid, ctx.workspace, ctx.document).await
+}
+
+async fn stored_session(
+  state: &AppState,
+  owner: i64,
+  workspace: Uuid,
+  document: Uuid,
+) -> actix_web::Result<Value> {
   Ok(sqlx::query_scalar("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
-    .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.unwrap_or(json!({})))
+    .bind(owner).bind(workspace).bind(document).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.unwrap_or(json!({})))
 }
 
 async fn save(
@@ -567,13 +622,15 @@ fn scope_ids(ctx: &Context) -> Value {
 fn scope_matches(ctx: &Context, record: &Value) -> bool {
   // A shared transcript is intentionally visible to all workspace members.
   // New retrieval/tool access is separately re-authorized for each speaker.
-  ctx.shared
-    || record["scope_ids"].as_array().is_some_and(|ids| {
-      ids.iter().all(|id| {
-        id.as_str()
-          .is_some_and(|id| ctx.scope.documents.contains_key(id))
-      })
-    })
+  ctx.shared || stored_scope_matches(&ctx.scope.documents, record)
+}
+
+fn stored_scope_matches(sources: &BTreeMap<String, Value>, record: &Value) -> bool {
+  record["scope_ids"].as_array().is_some_and(|ids| {
+    ids
+      .iter()
+      .all(|id| id.as_str().is_some_and(|id| sources.contains_key(id)))
+  })
 }
 fn require_active_speaker(ctx: &Context, record: &Value) -> actix_web::Result<()> {
   if ctx.shared && record["active_uid"].as_i64() != Some(ctx.uid) {
@@ -598,36 +655,114 @@ async fn history(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let mut ctx = context(&auth, &path, &state, &client).await?;
-  let record = stored(&ctx, &state).await?;
-  let artifacts: Value = if ctx.independent {
-    sqlx::query_scalar("SELECT artifacts FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
-      .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_one(&state.pg_pool).await.map_err(unavailable)?
-  } else {
-    json!({})
+  let started = std::time::Instant::now();
+  let (workspace, document) = *path;
+  if !ponynotes_weknora::enabled() {
+    return Err(error::ErrorServiceUnavailable("小马 Agent尚未启用"));
+  }
+  let uid = workspace_user(&auth, workspace, &state).await?;
+  state
+    .workspace_access_control
+    .enforce_role_weak(&uid, &workspace, AFRole::Member)
+    .await
+    .map_err(|_| error::ErrorForbidden("无权访问此工作区"))?;
+  let access = independent_access(&state, workspace, document, uid).await?;
+  let shared = access.is_some_and(|access| access.shared);
+  let owner = access.map_or(uid, |access| access.owner_uid);
+  let page = access.is_none().then_some(document);
+  let uuid = auth.uuid()?;
+  let verify_identity = async {
+    library::Session::verify_identity(&client, uuid, &auth.token)
+      .await
+      .map_err(unavailable)
   };
-  let changed = record["session_id"].is_string() && !scope_matches(&ctx, &record);
+  let load_artifacts = async {
+    if access.is_none() {
+      return Ok(json!({}));
+    }
+    sqlx::query_scalar("SELECT artifacts FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
+      .bind(owner).bind(workspace).bind(document).fetch_one(&state.pg_pool).await.map_err(unavailable)
+  };
+  let (record, artifacts, ()) = tokio::try_join!(
+    stored_session(&state, owner, workspace, document),
+    load_artifacts,
+    verify_identity,
+  )?;
+  let authorization_ms = started.elapsed().as_millis() as u64;
+  let mut messages = Vec::new();
+  let mut sources = BTreeMap::new();
+  let mut changed = false;
+  let mut fetch_ms = 0;
+  let mut source_ms = 0;
+  if let Some(id) = record["session_id"].as_str() {
+    let account = conversation_account(&auth, &state, access).await?;
+    let fetch = async {
+      let started = std::time::Instant::now();
+      let token = client.agent_login(&account).await.map_err(unavailable)?;
+      let messages = client
+        .agent_history(&token, id)
+        .await
+        .map_err(unavailable)?;
+      Ok::<_, actix_web::Error>((messages, started.elapsed().as_millis() as u64))
+    };
+    let load_sources = |ids, note_ids| {
+      history_sources(
+        &state, &client, &auth, uid, workspace, page, &account, shared, ids, note_ids,
+      )
+    };
+    // Private history keeps the saved authorization guard, including legacy scopes.
+    // Shared history follows workspace membership and only needs its cited sources.
+    if shared {
+      (messages, fetch_ms) = fetch.await?;
+      let ids = history_knowledge_ids(cited_knowledge_ids(&messages));
+      let note_ids = record["reference_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["kind"] == "note")
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+      (sources, source_ms) = load_sources(&ids, &note_ids).await?;
+    } else {
+      let saved_ids = record["scope_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+      let ids = history_knowledge_ids(saved_ids.clone());
+      let note_ids = saved_ids
+        .filter_map(|id| id.strip_prefix("note:"))
+        .collect();
+      let (fetched, loaded_sources) = tokio::join!(fetch, load_sources(&ids, &note_ids));
+      (sources, source_ms) = loaded_sources?;
+      changed = !stored_scope_matches(&sources, &record);
+      if !changed {
+        (messages, fetch_ms) = fetched?;
+      }
+    }
+  } else if page.is_some() {
+    // Note-backed sessions require access to the note even before their first message.
+    client
+      .agent_history_note_sources(
+        &Value::Null,
+        &auth.token,
+        workspace,
+        page,
+        &[],
+        &HashSet::new(),
+      )
+      .await
+      .map_err(unavailable)?;
+  }
   if !changed {
-    if let Some(sources) = record["note_sources"].as_object() {
-      ctx.scope.documents.extend(
-        sources
+    if let Some(saved) = record["note_sources"].as_object() {
+      sources.extend(
+        saved
           .iter()
           .map(|(id, source)| (id.clone(), source.clone())),
       );
     }
   }
-  let mut messages = if !changed {
-    if let Some(id) = record["session_id"].as_str() {
-      client
-        .agent_history(&ctx.scope.token, id)
-        .await
-        .map_err(unavailable)?
-    } else {
-      vec![]
-    }
-  } else {
-    vec![]
-  };
   for message in &mut messages {
     restore_reference_input(message, &record);
     ponynotes_weknora::attachments::restore_names(message, &record["attachment_names"]);
@@ -635,14 +770,67 @@ async fn history(
       *files = public_artifacts(files);
     }
   }
+  tracing::info!(
+    authorization_ms,
+    fetch_ms,
+    source_ms,
+    shared,
+    total_ms = started.elapsed().as_millis() as u64,
+    message_count = messages.len(),
+    "agent history read"
+  );
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
       .json(json!({
-    "messages":messages,"sources":ctx.scope.documents,"scope_changed":changed,"mode":record["mode"],"selected_agent":record["selected_agent"],"cloud_artifacts":artifacts,
-    "visibility":if ctx.shared {"shared"}else{"private"},"can_control_run":!ctx.shared || record["active_uid"].as_i64()==Some(ctx.uid),
+    "messages":messages,"sources":sources,"scope_changed":changed,"mode":record["mode"],"selected_agent":record["selected_agent"],"cloud_artifacts":artifacts,
+    "visibility":if shared {"shared"}else{"private"},"can_control_run":!shared || record["active_uid"].as_i64()==Some(uid),
     "active_message_id":active_message(&messages).and_then(|m|m["id"].as_str())})),
   )
+}
+
+fn history_knowledge_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+  ids
+    .filter(|id| Uuid::parse_str(id).is_ok())
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn history_sources(
+  state: &AppState,
+  client: &Client,
+  auth: &Authorization,
+  uid: i64,
+  workspace: Uuid,
+  page: Option<Uuid>,
+  account: &Value,
+  shared: bool,
+  ids: &[&str],
+  note_ids: &HashSet<&str>,
+) -> actix_web::Result<(BTreeMap<String, Value>, u64)> {
+  let started = std::time::Instant::now();
+  let library_sources = async {
+    if ids.is_empty() {
+      return Ok(BTreeMap::new());
+    }
+    let session = library::Session::load_workspaces(client, auth.uuid()?, uid, &auth.token)
+      .await
+      .map_err(unavailable)?;
+    agent_library::history_sources(&state.pg_pool, client, &session, workspace, shared, ids)
+      .await
+      .map_err(unavailable)
+  };
+  let note_sources = async {
+    client
+      .agent_history_note_sources(account, &auth.token, workspace, page, ids, note_ids)
+      .await
+      .map_err(unavailable)
+  };
+  let (mut sources, notes) = tokio::try_join!(library_sources, note_sources)?;
+  sources.extend(notes);
+  Ok((sources, started.elapsed().as_millis() as u64))
 }
 
 #[derive(Deserialize)]
