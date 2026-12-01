@@ -10,10 +10,18 @@ use collab::preclude::Collab;
 use tokio::task::spawn_blocking;
 
 use crate::yrs::updates::decoder::Decode;
-use crate::yrs::updates::encoder::{Encode, Encoder};
+use crate::yrs::updates::encoder::{Encode, Encoder, EncoderV1};
 use crate::yrs::{ReadTxn, StateVector, TransactionMut, Transact, Update};
 
 use crate::message::{CustomMessage, Message, RTProtocolError, SyncMessage, SyncMeta};
+
+/// Send the server diff (including its delete set), then request the client's diff.
+pub fn encode_sync_reply(txn: &impl ReadTxn, client_sv: &StateVector) -> Vec<u8> {
+  let mut encoder = EncoderV1::new();
+  Message::Sync(SyncMessage::SyncStep2(txn.encode_diff_v1(client_sv))).encode(&mut encoder);
+  Message::Sync(SyncMessage::SyncStep1(txn.state_vector())).encode(&mut encoder);
+  encoder.to_vec()
+}
 
 /// A implementation of [CollabSyncProtocol].
 #[derive(Clone)]
@@ -252,4 +260,82 @@ fn acquire_mut_txn<'a>(
     .doc()
     .try_transact_mut_with(origin.clone())
     .map_err(|err| RTProtocolError::YrsTransaction(format!("sync step2 transaction acquire: {}", err)))
+}
+
+#[cfg(test)]
+mod document_recovery_tests {
+  use super::*;
+  use crate::yrs::updates::decoder::DecoderV1;
+  use crate::yrs::{Doc, GetString, Map, Text};
+
+  fn deliver(doc: &Doc, bytes: &[u8]) {
+    doc
+      .transact_mut()
+      .apply_update(Update::decode_v1(bytes).unwrap())
+      .unwrap();
+  }
+
+  #[test]
+  fn reopened_offline_document_and_idle_reader_recover_deletes() {
+    let a = Doc::new();
+    let text = a.get_or_insert_text("text");
+    let blocks = a.get_or_insert_map("blocks");
+    text.push(&mut a.transact_mut(), "abc");
+    blocks.insert(&mut a.transact_mut(), "paragraph", "to delete");
+    let seed = a
+      .transact()
+      .encode_state_as_update_v1(&StateVector::default());
+    let server = Doc::new();
+    let b = Doc::new();
+    deliver(&server, &seed);
+    deliver(&b, &seed);
+
+    text.remove_range(&mut a.transact_mut(), 1, 1);
+    blocks.remove(&mut a.transact_mut(), "paragraph");
+    assert_eq!(
+      a.transact().state_vector(),
+      server.transact().state_vector()
+    );
+    let disk = a
+      .transact()
+      .encode_state_as_update_v1(&StateVector::default());
+    drop(a);
+    let reopened = Doc::new();
+    deliver(&reopened, &disk);
+
+    // B independently deletes a different character. Neither peer inserts new items.
+    let b_text = b.get_or_insert_text("text");
+    b_text.remove_range(&mut b.transact_mut(), 2, 1);
+    let server_sv = server.transact().state_vector();
+    deliver(&server, &b.transact().encode_diff_v1(&server_sv));
+    let reply = encode_sync_reply(&server.transact(), &reopened.transact().state_vector());
+    let mut decoder = DecoderV1::from(reply.as_slice());
+    let Message::Sync(SyncMessage::SyncStep2(download)) = Message::decode(&mut decoder).unwrap()
+    else {
+      panic!("expected download")
+    };
+    deliver(&reopened, &download);
+    let Message::Sync(SyncMessage::SyncStep1(server_sv)) = Message::decode(&mut decoder).unwrap()
+    else {
+      panic!("expected upload request")
+    };
+    let upload = reopened.transact().encode_diff_v1(&server_sv);
+    deliver(&server, &upload);
+    deliver(&server, &upload); // retry after a lost ACK
+    let repair = encode_sync_reply(&server.transact(), &b.transact().state_vector());
+    let mut decoder = DecoderV1::from(repair.as_slice());
+    let Message::Sync(SyncMessage::SyncStep2(download)) = Message::decode(&mut decoder).unwrap()
+    else {
+      panic!("expected reader repair")
+    };
+    deliver(&b, &download);
+
+    for doc in [&reopened, &server, &b] {
+      let text = doc.get_or_insert_text("text");
+      let blocks = doc.get_or_insert_map("blocks");
+      let txn = doc.transact();
+      assert_eq!(text.get_string(&txn), "a");
+      assert!(blocks.get(&txn, "paragraph").is_none());
+    }
+  }
 }

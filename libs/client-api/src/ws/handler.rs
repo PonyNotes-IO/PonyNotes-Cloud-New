@@ -66,7 +66,13 @@ where
     let mut recv = self.receiver.subscribe();
     let object_id = self.object_id.clone();
     tokio::spawn(async move {
-      while let Ok(msg) = recv.recv().await {
+      loop {
+        let msg = match recv.recv().await {
+          Ok(msg) => msg,
+          // Keep the subscription alive so the sequence check can recover missed updates.
+          Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+          Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
         if let Err(err) = tx.send(Ok(msg)) {
           trace!("Failed to send message to channel stream: {}", err);
           break;
