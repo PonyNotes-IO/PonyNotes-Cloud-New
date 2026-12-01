@@ -19,7 +19,9 @@ use tracing::{error, instrument, trace, warn};
 use uuid::Uuid;
 
 use client_api_entity::{validate_data_for_folder, CollabType};
-use collab_rt_entity::{AckCode, ClientCollabMessage, ServerCollabMessage, ServerInit, UpdateSync};
+use collab_rt_entity::{
+  AckCode, ClientCollabMessage, CollabStateCheck, ServerCollabMessage, ServerInit, UpdateSync,
+};
 use collab_rt_protocol::{
   ClientSyncProtocol, CollabSyncProtocol, Message, MessageReader, SyncMessage,
 };
@@ -78,7 +80,7 @@ where
         sink.clone(),
         cloned_weak_collab.clone(),
         interval,
-        object_id.to_string(),
+        arc_object.clone(),
       ));
     }
     tokio::spawn(ObserveCollab::<Sink, Stream>::observer_collab_message(
@@ -105,8 +107,9 @@ where
     weak_sink: Weak<CollabSink<Sink>>,
     weak_collab: CollabRef,
     interval: Duration,
-    object_id: String,
+    object: Arc<SyncObject>,
   ) {
+    let object_id = object.object_id.to_string();
     loop {
       tokio::time::sleep(interval).await;
       let sink = match weak_sink.upgrade() {
@@ -114,6 +117,17 @@ where
         None => break,
       };
 
+      if object.collab_type == CollabType::Document {
+        // Even a read-only, idle reader can discover a missed final broadcast.
+        sink.queue_msg(|msg_id| {
+          ClientCollabMessage::ClientCollabStateCheck(CollabStateCheck {
+            origin: origin.clone(),
+            object_id: object_id.clone(),
+            msg_id,
+          })
+        });
+        continue;
+      }
       let collab = match weak_collab.upgrade() {
         Some(collab) => collab,
         None => break,
@@ -184,6 +198,19 @@ where
             state_vector_v1,
             reason,
           } => {
+            if object.collab_type == CollabType::Document && state_vector_v1.is_none() {
+              // start_sync coalesces pending init messages. A burst of broadcasts
+              // must not keep postponing recovery by resetting the debounce timer.
+              Self::pull_missing_updates(
+                &origin,
+                &object,
+                &collab,
+                &sink,
+                SyncReason::ClientMissUpdates { reason },
+              )
+              .await;
+              continue;
+            }
             let new_cancel_token = Arc::new(CancellationToken::new());
             let old_cancel_token = cancel_token.swap(new_cancel_token.clone());
             old_cancel_token.cancel();
@@ -248,6 +275,9 @@ where
     }
 
     if let ServerCollabMessage::ClientAck(ack) = &msg {
+      if !sink.awaiting_ack(ack.msg_id) {
+        return Ok(());
+      }
       let ack_code = ack.get_code();
       // if the server can not apply the update, we start the init sync.
       if ack_code == AckCode::CannotApplyUpdate {
@@ -255,15 +285,15 @@ where
       }
 
       if ack_code == AckCode::MissUpdate {
-        // if the ack code is MissUpdate, it means the server has missed some updates. Client need to
-        // use the payload of the current message to calculate missing update. So any existing pending
-        // updates are no long needed.
-        sink.clear();
+        return Err(sink.handle_missing_update_ack(&ack.payload));
+      }
 
-        return Err(SyncError::MissUpdates {
-          state_vector_v1: Some(ack.payload.to_vec()),
-          reason: MissUpdateReason::ServerMissUpdates,
-        });
+      if matches!(
+        ack_code,
+        AckCode::Retry | AckCode::Internal | AckCode::EncodeStateAsUpdateFail
+      ) {
+        // Keep the update queued for the existing ACK timeout and retry.
+        return Ok(());
       }
 
       if ack_code == AckCode::PermissionDenied {
@@ -286,18 +316,18 @@ where
         sink.notify_next();
 
         if let ServerCollabMessage::ServerBroadcast(ref data) = msg {
-          seq_num_counter.check_broadcast_contiguous(&object.object_id, data.seq_num)?;
+          seq_num_counter.check_broadcast_contiguous(object, data.seq_num)?;
           seq_num_counter.store_broadcast_seq_num(data.seq_num);
         }
         Ok(())
       },
       Some(msg_id) => {
-        let is_valid = sink
-          .validate_response(msg_id, &msg, seq_num_counter)
-          .await?;
-
-        if is_valid {
+        if sink.awaiting_ack(msg_id) {
+          // Queue the reply containing local edits before the init ACK can publish Finished.
           Self::process_message_follow_protocol(object, &msg, collab, sink).await?;
+          sink
+            .validate_response(msg_id, &msg, seq_num_counter)
+            .await?;
         }
         sink.notify_next();
         Ok(())
@@ -463,11 +493,13 @@ impl SeqNumCounter {
   /// messages may have been missed, and an error is returned.
   pub fn check_broadcast_contiguous(
     &self,
-    _object_id: &Uuid,
+    object: &SyncObject,
     broadcast_seq_num: u32,
   ) -> Result<(), SyncError> {
     let current = self.broadcast_seq_counter.load(Ordering::SeqCst);
-    if current > 0 && broadcast_seq_num > current + 1 {
+    if (current > 0 || object.collab_type == CollabType::Document)
+      && broadcast_seq_num > current.saturating_add(1)
+    {
       return Err(SyncError::MissUpdates {
         state_vector_v1: None,
         reason: MissUpdateReason::BroadcastSeqNotContinuous {
@@ -477,6 +509,22 @@ impl SeqNumCounter {
       });
     }
 
+    Ok(())
+  }
+
+  // Zero is a valid baseline for an open document. A heartbeat can detect a
+  // lost first or final broadcast even if neither participant types again.
+  pub fn check_document_sequence(&self, server_seq: u32) -> Result<(), SyncError> {
+    let applied = self.broadcast_seq_counter.load(Ordering::SeqCst);
+    if server_seq != applied {
+      return Err(SyncError::MissUpdates {
+        state_vector_v1: None,
+        reason: MissUpdateReason::AckSeqAdvanceBroadcastSeq {
+          ack_seq: server_seq,
+          broadcast_seq: applied,
+        },
+      });
+    }
     Ok(())
   }
 
