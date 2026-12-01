@@ -12,6 +12,7 @@ use collab::core::collab_state::SyncState;
 use collab::core::origin::CollabOrigin;
 use collab::preclude::{Collab, CollabPlugin};
 use futures_util::SinkExt;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_retry::strategy::FixedInterval;
 use tokio_retry::{Action, Condition, RetryIf};
 use tokio_stream::StreamExt;
@@ -80,7 +81,12 @@ where
     let mut sync_state_stream = sync_queue.subscribe_sync_state();
     let sync_state_collab = collab.clone();
     tokio::spawn(async move {
-      while let Ok(sink_state) = sync_state_stream.recv().await {
+      loop {
+        let sink_state = match sync_state_stream.recv().await {
+          Ok(state) => state,
+          Err(RecvError::Lagged(_)) => continue,
+          Err(RecvError::Closed) => break,
+        };
         if let Some(collab) = sync_state_collab.upgrade() {
           let sync_state = match sink_state {
             CollabSyncState::Syncing => SyncState::Syncing,
@@ -98,7 +104,12 @@ where
     let weak_local_collab = collab.clone();
     let weak_sync_queue = Arc::downgrade(&sync_queue);
     tokio::spawn(async move {
-      while let Ok(connect_state) = ws_connect_state.recv().await {
+      loop {
+        let connect_state = match ws_connect_state.recv().await {
+          Ok(state) => state,
+          Err(RecvError::Lagged(_)) => continue,
+          Err(RecvError::Closed) => break,
+        };
         match connect_state {
           ConnectState::Connected => {
             // If the websocket is connected, initialize a new init sync
