@@ -497,6 +497,30 @@ async fn ask_ai_library_search_batches_document_filters_without_widening_the_tur
 }
 
 #[tokio::test]
+async fn agent_fork_uses_the_reply_id_and_returns_the_native_branch() {
+  let source = Uuid::new_v4();
+  let message = Uuid::new_v4();
+  let branch = Uuid::new_v4();
+  let (client, task, requests) = mock_recorded(vec![(
+    format!("POST /api/v1/sessions/{source}/fork "),
+    200,
+    json!({"success":true,"data":{"session_id":branch,"degraded":true}}),
+  )]);
+  assert_eq!(
+    client
+      .agent_fork("token", &source.to_string(), message, "Branch")
+      .await
+      .unwrap(),
+    (branch, true),
+  );
+  task.join().unwrap();
+  assert_eq!(
+    requests.lock().unwrap()[0].1,
+    json!({"message_id":message,"title":"Branch"})
+  );
+}
+
+#[tokio::test]
 async fn data_source_management_uses_library_ownership_and_workspace_write_access() {
   let uid = Uuid::new_v4();
   let wid = Uuid::new_v4().to_string();

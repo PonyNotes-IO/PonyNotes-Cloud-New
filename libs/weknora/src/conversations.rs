@@ -2,7 +2,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -47,11 +47,23 @@ pub async fn create(
   title: &str,
   visibility: Visibility,
 ) -> Result<Option<Value>> {
+  let mut connection = pool.acquire().await?;
+  create_on(&mut connection, uid, workspace, id, title, visibility).await
+}
+
+pub async fn create_on(
+  connection: &mut PgConnection,
+  uid: i64,
+  workspace: Uuid,
+  id: Uuid,
+  title: &str,
+  visibility: Visibility,
+) -> Result<Option<Value>> {
   sqlx::query("INSERT INTO af_agent_conversations(conversation_id,uid,workspace_id,title,visibility) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$2 AND m.workspace_id=$3) ON CONFLICT DO NOTHING")
-    .bind(id).bind(uid).bind(workspace).bind(title).bind(visibility.as_str()).execute(pool).await?;
+    .bind(id).bind(uid).bind(workspace).bind(title).bind(visibility.as_str()).execute(&mut *connection).await?;
   // Retries cannot change an existing conversation's creator, workspace or scope.
   Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'title',c.title,'visibility',c.visibility,'creator_name',u.name,'creator_id',u.uuid,'can_delete',true,'created_at',c.created_at,'updated_at',c.updated_at) FROM af_agent_conversations c JOIN af_user u ON u.uid=c.uid WHERE c.conversation_id=$1 AND c.uid=$2 AND c.workspace_id=$3 AND c.visibility=$4 AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$2 AND m.workspace_id=$3)")
-    .bind(id).bind(uid).bind(workspace).bind(visibility.as_str()).fetch_optional(pool).await?)
+    .bind(id).bind(uid).bind(workspace).bind(visibility.as_str()).fetch_optional(connection).await?)
 }
 
 /// The caller commits only after the engine has removed the linked sessions.

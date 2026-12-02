@@ -336,6 +336,29 @@ impl Client {
     Ok(array(&documents["data"])?.to_vec())
   }
 
+  pub async fn agent_fork(
+    &self,
+    token: &str,
+    session: &str,
+    message_id: Uuid,
+    title: &str,
+  ) -> Result<(Uuid, bool)> {
+    Uuid::parse_str(session)?;
+    let result = self
+      .agent_request(
+        token,
+        &format!("sessions/{session}/fork"),
+        Method::POST,
+        Some(&json!({"message_id":message_id,"title":title})),
+      )
+      .await?;
+    let data = &result["data"];
+    Ok((
+      Uuid::parse_str(text(data, "session_id")?)?,
+      data["degraded"] == true,
+    ))
+  }
+
   pub async fn agent_history(&self, token: &str, session: &str) -> Result<Vec<Value>> {
     Uuid::parse_str(session)?;
     let mut messages = Vec::new();

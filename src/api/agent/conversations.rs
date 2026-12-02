@@ -455,6 +455,7 @@ pub fn scope() -> Scope {
     .route("", web::get().to(history))
     .route("", web::delete().to(delete_conversation))
     .route("/messages", web::post().to(send))
+    .route("/fork", web::post().to(fork))
     .route("/stop", web::post().to(stop))
     .route("/steer", web::post().to(steer))
     .route("/stream", web::get().to(resume))
@@ -726,6 +727,122 @@ fn active_message(messages: &[Value]) -> Option<&Value> {
     .rev()
     .find(|m| m["role"] == "assistant")
     .filter(|m| m["is_completed"] == false)
+}
+
+#[derive(Deserialize)]
+struct ForkConversation {
+  id: Uuid,
+  message_id: Uuid,
+  title: String,
+}
+
+async fn fork(
+  auth: Authorization,
+  path: Document,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+  body: web::Json<ForkConversation>,
+) -> actix_web::Result<HttpResponse> {
+  let ctx = context(&auth, &path, &state, &client).await?;
+  if !ctx.independent || ctx.shared || body.id == ctx.document {
+    return Err(error::ErrorForbidden("只可为自己的私有对话创建分支"));
+  }
+  state
+    .workspace_access_control
+    .enforce_role_weak(&ctx.uid, &ctx.workspace, AFRole::Member)
+    .await
+    .map_err(|_| error::ErrorForbidden("无权在此工作区创建对话"))?;
+  let title = clean_title(&body.title)?;
+  let mut transaction = state.pg_pool.begin().await.map_err(unavailable)?;
+  let locked: bool =
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind(format!(
+        "weknora-agent:{}:{}:{}",
+        ctx.uid, ctx.workspace, ctx.document
+      ))
+      .fetch_one(&mut *transaction)
+      .await
+      .map_err(unavailable)?;
+  if !locked {
+    return Err(error::ErrorConflict("此对话正在提交问题，请稍后重试"));
+  }
+  let source: Option<Value> = sqlx::query_scalar("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
+    .bind(ctx.uid).bind(ctx.workspace).bind(ctx.document).fetch_optional(&mut *transaction).await.map_err(unavailable)?;
+  let source = source.ok_or_else(|| error::ErrorNotFound("此对话还没有可分支的回复"))?;
+  if !scope_matches(&ctx, &source) {
+    return Err(error::ErrorForbidden("对话引用范围已变化，请刷新后重试"));
+  }
+  let source_session = session_id(&source)?;
+  let branch = conversations::create_on(
+    &mut transaction,
+    ctx.uid,
+    ctx.workspace,
+    body.id,
+    &title,
+    ConversationVisibility::Private,
+  )
+  .await
+  .map_err(unavailable)?
+  .ok_or_else(|| error::ErrorConflict("分支标识已使用，请重试"))?;
+  let origin = json!({"conversation_id":ctx.document,"message_id":body.message_id});
+  let existing: Option<Value> = sqlx::query_scalar("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
+    .bind(ctx.uid).bind(ctx.workspace).bind(body.id).fetch_optional(&mut *transaction).await.map_err(unavailable)?;
+  if let Some(existing) = existing {
+    if existing["fork_origin"] != origin {
+      return Err(error::ErrorConflict("分支标识已使用，请重试"));
+    }
+    transaction.commit().await.map_err(unavailable)?;
+    return Ok(
+      HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(json!({"id":branch["id"],"degraded":existing["fork_degraded"]})),
+    );
+  }
+  let (fork_id, degraded) = client
+    .agent_fork(&ctx.scope.token, source_session, body.message_id, &title)
+    .await
+    .map_err(|err| {
+      match err
+        .downcast_ref::<ponynotes_weknora::UpstreamStatus>()
+        .map(|status| status.0.as_u16())
+      {
+        Some(404) => error::ErrorNotFound("原回复或分支接口不可用，请刷新后重试"),
+        Some(409) => error::ErrorConflict("请等当前回复结束后再创建分支"),
+        _ => unavailable(err),
+      }
+    })?;
+  let mut branch_state = json!({
+    "session_id":fork_id,"fork_origin":origin,"fork_degraded":degraded
+  });
+  for key in [
+    "scope_ids",
+    "mode",
+    "selected_agent",
+    "reference_items",
+    "input_contexts",
+    "note_sources",
+    "attachment_names",
+  ] {
+    if let Some(value) = source.get(key) {
+      branch_state[key] = value.clone();
+    }
+  }
+  sqlx::query(
+    "INSERT INTO af_weknora_agent_sessions(uid,workspace_id,document_id,state) VALUES($1,$2,$3,$4)",
+  )
+  .bind(ctx.uid)
+  .bind(ctx.workspace)
+  .bind(body.id)
+  .bind(branch_state)
+  .execute(&mut *transaction)
+  .await
+  .map_err(unavailable)?;
+  transaction.commit().await.map_err(unavailable)?;
+  Ok(
+    HttpResponse::Ok()
+      .insert_header(("Cache-Control", "no-store"))
+      .json(json!({"id":branch["id"],"degraded":degraded})),
+  )
 }
 
 async fn history(
