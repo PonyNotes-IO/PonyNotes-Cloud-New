@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub const ACTIONS: &[&str] = &[
   "bases",
   "create",
+  "save_answer",
   "visibility",
   "favorite",
   "documents",
@@ -381,10 +382,13 @@ pub(crate) async fn read(
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
   let info = session.accessible(&wid, &bid, config, state)?;
-  if matches!(action, "web_import_options" | "import_url" | "data_source") {
+  if matches!(
+    action,
+    "web_import_options" | "import_url" | "data_source" | "save_answer"
+  ) {
     session.can_write(&wid)?;
   }
-  if action == "data_source" {
+  if matches!(action, "data_source" | "save_answer") {
     require(info["can_manage"] == true, 403)?;
   }
   if action == "search" {
@@ -400,7 +404,10 @@ pub(crate) async fn read(
   };
   if mapping["ready"] != true {
     require(
-      !matches!(action, "web_import_options" | "import_url" | "data_source"),
+      !matches!(
+        action,
+        "web_import_options" | "import_url" | "data_source" | "save_answer"
+      ),
       503,
     )?;
     if action == "search" {
@@ -410,6 +417,24 @@ pub(crate) async fn read(
   }
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
+  if action == "save_answer" {
+    let title = payload["title"].as_str().unwrap_or_default().trim();
+    let content = payload["content"].as_str().unwrap_or_default().trim();
+    require(
+      (1..=100).contains(&title.chars().count()) && !title.chars().any(char::is_control),
+      400,
+    )?;
+    require((1..=256 * 1024).contains(&content.len()), 400)?;
+    let entry = client
+      .weknora(
+        key,
+        &format!("knowledge-bases/{kb}/knowledge/manual"),
+        Method::POST,
+        Some(&json!({"title":title,"content":content,"status":"publish"})),
+      )
+      .await?;
+    return Ok(json!({"id":text(&entry["data"], "id")?}));
+  }
   if action == "data_source" {
     return crate::data_source::execute(client, key, kb, payload).await;
   }

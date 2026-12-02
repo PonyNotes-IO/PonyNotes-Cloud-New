@@ -521,6 +521,67 @@ async fn agent_fork_uses_the_reply_id_and_returns_the_native_branch() {
 }
 
 #[tokio::test]
+async fn save_answer_publishes_markdown_only_to_an_owned_library() {
+  let uid = Uuid::new_v4();
+  let workspace = Uuid::new_v4();
+  let base = Uuid::new_v4();
+  let engine = Uuid::new_v4();
+  let entry = Uuid::new_v4();
+  let mut session = library::Session {
+    uid,
+    user_id: 2,
+    workspaces: vec![json!({
+      "workspace_id":workspace,"workspace_name":"Library","owner_uid":1,"role":"Member"
+    })],
+  };
+  let state = json!({"service":{"api_key":"server-only-key"}});
+  let config = json!({"bases":{base.to_string():{
+    "id":engine,"workspace_id":workspace,"owner_uuid":uid,"visibility":"private","ready":true
+  }}});
+  let payload = json!({
+    "workspace_id":workspace,"base_id":base,"title":"Agent answer","content":"**Markdown**"
+  });
+  let (client, task, requests) = mock_recorded(vec![(
+    format!("POST /api/v1/knowledge-bases/{engine}/knowledge/manual "),
+    200,
+    json!({"success":true,"data":{"id":entry}}),
+  )]);
+  session.workspaces[0]["role"] = json!("Guest");
+  let error = library::read(
+    &client,
+    &session,
+    "token",
+    "save_answer",
+    &payload,
+    &state,
+    &config,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(library::status(&error), 403);
+  session.workspaces[0]["role"] = json!("Member");
+  let saved = library::read(
+    &client,
+    &session,
+    "token",
+    "save_answer",
+    &payload,
+    &state,
+    &config,
+  )
+  .await
+  .unwrap();
+  assert_eq!(saved, json!({"id":entry}));
+  task.join().unwrap();
+  let requests = requests.lock().unwrap();
+  assert_eq!(requests.len(), 1);
+  assert_eq!(
+    requests[0].1,
+    json!({"title":"Agent answer","content":"**Markdown**","status":"publish"})
+  );
+}
+
+#[tokio::test]
 async fn data_source_management_uses_library_ownership_and_workspace_write_access() {
   let uid = Uuid::new_v4();
   let wid = Uuid::new_v4().to_string();

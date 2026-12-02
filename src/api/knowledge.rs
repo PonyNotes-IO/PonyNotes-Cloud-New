@@ -13,6 +13,11 @@ use uuid::Uuid;
 pub fn knowledge_scope() -> Scope {
   web::scope("/api/knowledge")
     .app_data(web::JsonConfig::default().limit(16384))
+    .service(
+      web::resource("/{action:save_answer}")
+        .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
+        .route(web::post().to(knowledge)),
+    )
     .route("/{action}", web::post().to(knowledge))
 }
 
@@ -61,6 +66,7 @@ async fn knowledge(
     let permission = if matches!(
       action.as_str(),
       "create"
+        | "save_answer"
         | "import_url"
         | "web_import_options"
         | "data_source"
