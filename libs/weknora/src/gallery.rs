@@ -29,8 +29,12 @@ pub(crate) async fn list(
   };
   let batch = number("batch", 0, 0)? as usize;
   let page = number("page", 1, 1)? as usize;
+  let document = payload
+    .get("document_id")
+    .map(|_| uuid(payload, "document_id").map(|id| id.to_string()))
+    .transpose()?;
   let documents = client.entries(key, kb).await?;
-  let allowed: BTreeMap<_, _> = documents
+  let mut allowed: BTreeMap<_, _> = documents
     .iter()
     .filter_map(|entry| {
       let id = entry["id"].as_str()?;
@@ -38,6 +42,11 @@ pub(crate) async fn list(
       Some((id, source["title"].as_str().unwrap_or_default().to_owned()))
     })
     .collect();
+  if let Some(id) = &document {
+    require(batch == 0, 400)?;
+    require(allowed.contains_key(id.as_str()), 403)?;
+    allowed.retain(|entry_id, _| *entry_id == id.as_str());
+  }
   let offset = batch * DOCUMENTS_PER_BATCH;
   let ids: Vec<_> = allowed
     .keys()
@@ -82,7 +91,11 @@ pub(crate) async fn list(
   } else {
     Value::Null
   };
-  Ok(json!({"images":images,"next":next,"status":"ready"}))
+  let mut result = json!({"images":images,"next":next,"status":"ready"});
+  if let Some(id) = document {
+    result["document_id"] = json!(id);
+  }
+  Ok(result)
 }
 
 pub(crate) async fn image(
@@ -253,6 +266,46 @@ mod tests {
         "next":{"batch":0,"page":2},"status":"ready"
       })
     );
+  }
+
+  #[tokio::test]
+  async fn file_gallery_only_requests_images_from_the_selected_document() {
+    let doc = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let (client, task, requests) = mock_recorded(vec![
+      (
+        "GET /api/v1/knowledge-bases/kb/knowledge?page=1&page_size=100 ".into(),
+        200,
+        json!({"total":2,"data":[
+          {"id":doc,"knowledge_base_id":"kb","type":"file","title":"Guide"},
+          {"id":other,"knowledge_base_id":"kb","type":"file","title":"Other"}
+        ]}),
+      ),
+      (
+        "POST /api/v1/knowledge-bases/kb/images ".into(),
+        200,
+        json!({"total":2,"data":[
+          {"id":"asset","knowledge_id":doc,"url":"resource://guide-image"},
+          {"id":"other","knowledge_id":other,"url":"resource://other-image"}
+        ]}),
+      ),
+    ]);
+    let result = list(
+      &client,
+      "key",
+      "kb",
+      "workspace",
+      "user",
+      &HashSet::new(),
+      &json!({"document_id":doc}),
+    )
+    .await
+    .unwrap();
+    task.join().unwrap();
+    assert_eq!(requests.lock().unwrap()[1].1["knowledge_ids"], json!([doc]));
+    assert_eq!(result["document_id"], json!(doc));
+    assert_eq!(result["images"].as_array().unwrap().len(), 1);
+    assert_eq!(result["images"][0]["id"], "asset");
   }
 
   #[tokio::test]

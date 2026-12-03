@@ -929,17 +929,20 @@ async fn search(
   Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}))
 }
 
+fn wiki_source_id(reference: &Value) -> Option<&str> {
+  let reference = reference.as_str()?;
+  Some(reference.split_once('|').map_or(reference, |(id, _)| id))
+}
+
 pub(crate) fn wiki_readable(page: &Value, kb: &str, allowed: &HashSet<String>) -> bool {
   page["knowledge_base_id"] == kb
     && page["page_type"] != "index"
     && page["status"] == "published"
     && page["source_refs"].as_array().is_some_and(|refs| {
       !refs.is_empty()
-        && refs.iter().all(|reference| {
-          reference.as_str().is_some_and(|reference| {
-            allowed.contains(reference.split_once('|').map_or(reference, |(id, _)| id))
-          })
-        })
+        && refs
+          .iter()
+          .all(|reference| wiki_source_id(reference).is_some_and(|id| allowed.contains(id)))
     })
 }
 
@@ -1021,6 +1024,16 @@ async fn wiki(
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
+  let document = payload
+    .get("document_id")
+    .map(|_| uuid(payload, "document_id").map(|id| id.to_string()))
+    .transpose()?;
+  let with_document = |mut result: Value| {
+    if let Some(id) = &document {
+      result["document_id"] = json!(id);
+    }
+    result
+  };
   let base = client
     .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
     .await?;
@@ -1036,7 +1049,7 @@ async fn wiki(
   };
   if !enabled {
     require(action != "wiki_page", 404)?;
-    return Ok(json!({"pages":[],"status":status}));
+    return Ok(with_document(json!({"pages":[],"status":status})));
   }
   let allowed = client
     .entries(key, kb)
@@ -1045,6 +1058,19 @@ async fn wiki(
     .filter(|e| entry_source(e, kb, wid, uid, visible).is_some())
     .map(|e| text(e, "id").map(str::to_owned))
     .collect::<Result<HashSet<_>>>()?;
+  if let Some(id) = &document {
+    require(allowed.contains(id), 403)?;
+  }
+  let readable = |page: &Value| {
+    wiki_readable(page, kb, &allowed)
+      && document.as_deref().is_none_or(|id| {
+        page["source_refs"]
+          .as_array()
+          .into_iter()
+          .flatten()
+          .any(|reference| wiki_source_id(reference) == Some(id))
+      })
+  };
   if action == "wiki_page" {
     let slug = payload["slug"]
       .as_str()
@@ -1064,11 +1090,11 @@ async fn wiki(
     let page = client
       .weknora(key, url.path().trim_start_matches('/'), Method::GET, None)
       .await?;
-    require(wiki_readable(&page, kb, &allowed), 403)?;
+    require(readable(&page), 403)?;
     let content = page["content"].as_str().unwrap_or("");
-    return Ok(
+    return Ok(with_document(
       json!({"title":page["title"],"content":content.chars().take(200000).collect::<String>(),"truncated":content.chars().count()>200000}),
-    );
+    ));
   }
   let mut pages = Vec::new();
   let mut seen = HashSet::new();
@@ -1100,7 +1126,7 @@ async fn wiki(
       "incomplete wiki listing"
     );
   }
-  pages.retain(|p| wiki_readable(p, kb, &allowed));
+  pages.retain(readable);
   let slugs = pages
     .iter()
     .map(|p| text(p, "slug").map(str::to_owned))
@@ -1108,5 +1134,88 @@ async fn wiki(
   let pages = pages.iter().map(|p| json!({"id":p["slug"],"title":p["title"],
     "summary":p["summary"].as_str().unwrap_or(""),"status":p["status"].as_str().unwrap_or(""),
     "out_links":p["out_links"].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(|s| slugs.contains(s))).collect::<Vec<_>>()})).collect::<Vec<_>>();
-  Ok(json!({"pages":pages,"status":status}))
+  Ok(with_document(json!({"pages":pages,"status":status})))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::tests::mock_recorded;
+
+  #[tokio::test]
+  async fn file_wiki_excludes_other_pages_and_checks_the_scope_on_read() {
+    let doc = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let base = (
+      "GET /api/v1/knowledge-bases/kb ".into(),
+      200,
+      json!({"data":{"id":"kb","indexing_strategy":{"wiki_enabled":true}}}),
+    );
+    let docs = (
+      "GET /api/v1/knowledge-bases/kb/knowledge?page=1&page_size=100 ".into(),
+      200,
+      json!({"total":2,"data":[
+        {"id":doc,"knowledge_base_id":"kb","type":"file","title":"Guide"},
+        {"id":other,"knowledge_base_id":"kb","type":"file","title":"Other"}
+      ]}),
+    );
+    let first = json!({"slug":"guide","knowledge_base_id":"kb","title":"Guide",
+      "source_refs":[format!("{doc}|Guide")],"status":"published","out_links":["other"]});
+    let second = json!({"slug":"other","knowledge_base_id":"kb","title":"Other",
+      "source_refs":[other],"status":"published"});
+    let hidden = json!({"slug":"hidden","knowledge_base_id":"kb","title":"Hidden",
+      "source_refs":[doc, Uuid::new_v4()],"status":"published"});
+    let (client, task, _) = mock_recorded(vec![
+      base.clone(),
+      docs.clone(),
+      (
+        "GET /api/v1/knowledgebase/kb/wiki/pages?status=published&page=1&page_size=100 ".into(),
+        200,
+        json!({"total":3,"pages":[first, second, hidden]}),
+      ),
+      base,
+      docs,
+      (
+        "GET /api/v1/knowledgebase/kb/wiki/pages/other ".into(),
+        200,
+        second,
+      ),
+    ]);
+    let visible = HashSet::new();
+    let listing = wiki(
+      &client,
+      "key",
+      "kb",
+      "workspace",
+      "user",
+      &visible,
+      true,
+      "wiki",
+      &json!({"document_id":doc}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listing["document_id"], json!(doc));
+    assert_eq!(
+      listing["pages"],
+      json!([
+        {"id":"guide","title":"Guide","summary":"","status":"published","out_links":[]}
+      ])
+    );
+    let error = wiki(
+      &client,
+      "key",
+      "kb",
+      "workspace",
+      "user",
+      &visible,
+      true,
+      "wiki_page",
+      &json!({"document_id":doc,"slug":"other"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status(&error), 403);
+    task.join().unwrap();
+  }
 }
