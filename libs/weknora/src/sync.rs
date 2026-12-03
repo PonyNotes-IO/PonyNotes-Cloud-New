@@ -415,8 +415,9 @@ async fn sync_workspace(
   service: &Value,
   workspace: &Value,
   mapping: &mut Value,
-  binding: &Value,
+  settings: &Value,
 ) -> Result<Value> {
+  let binding = &settings["model_bindings"];
   let wid = text(workspace, "workspace_id")?;
   let members = array(&workspace["members"])?;
   ensure!(
@@ -461,7 +462,11 @@ async fn sync_workspace(
     workspace_embedding(client, connection, login, wid, mapping, &source).await?
   };
   if kb.is_null() {
-    kb = client.weknora(key,"knowledge-bases",Method::POST,Some(&json!({"id":id,"name":format!("小马笔记 · {}",text(workspace,"workspace_name")?),
+    let name = match settings["name"].as_str() {
+      Some(name) => name.to_owned(),
+      None => format!("小马笔记 · {}", text(workspace, "workspace_name")?),
+    };
+    kb = client.weknora(key,"knowledge-bases",Method::POST,Some(&json!({"id":id,"name":name,
       "type":"document","description":"工作空间知识库；小马云端笔记自动同步。","embedding_model_id":embedding,
       "summary_model_id":binding["summary_model_id"].as_str().or_else(||service["summary_model_id"].as_str()).unwrap_or("")}))).await?["data"].clone();
   } else {
@@ -535,7 +540,7 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
       &service,
       &workspace,
       &mut mapping,
-      &settings["workspaces"][&wid]["model_bindings"],
+      &settings["workspaces"][&wid],
     )
     .await
     {

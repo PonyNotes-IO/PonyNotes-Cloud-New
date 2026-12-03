@@ -13,11 +13,16 @@ pub const ACTIONS: &[&str] = &[
   "save_answer",
   "visibility",
   "favorite",
+  "rename",
+  "icon",
+  "duplicate",
+  "delete",
   "documents",
   "document",
   "sources",
   "wiki",
   "wiki_page",
+  "wiki_enable",
   "search",
   "web_import_options",
   "import_url",
@@ -136,7 +141,7 @@ impl Session {
     } else {
       &config["workspaces"][wid]
     };
-    if custom && record["workspace_id"] != wid {
+    if custom && (record["workspace_id"] != wid || record["deleted"] == true) {
       return None;
     }
     let visibility = record["visibility"].as_str().unwrap_or("shared");
@@ -149,7 +154,8 @@ impl Session {
       return None;
     }
     Some(json!({"id":bid,"workspace_id":wid,
-      "name":if custom { &record["name"] } else { &workspace["workspace_name"] },
+      "name":record.get("name").unwrap_or(&workspace["workspace_name"]),
+      "icon":record["icon"],
       "visibility":visibility,"can_manage":can_manage,
       "is_favorite":config["favorites"][self.uid.to_string()].as_array().is_some_and(|a| a.iter().any(|id| id == bid)),
       "ready":if custom {record["ready"] == true} else {state["workspaces"][wid]["ready"] == true}}))
@@ -222,8 +228,22 @@ pub async fn execute(
   ) {
     return crate::models::execute(pool, client, session, action, payload).await;
   }
-  if action == "create" {
-    return create(pool, client, session, payload).await;
+  if matches!(action, "create" | "duplicate") {
+    return create(pool, client, session, payload, action == "duplicate").await;
+  }
+  if action == "wiki_enable" {
+    let wid = uuid(payload, "workspace_id")?.to_string();
+    let bid = base_id(payload, &wid)?;
+    let mut transaction = pool.begin().await?;
+    let (state, mut config) = load(&mut transaction, true).await?;
+    let result = read(client, session, token, action, payload, &state, &config).await?;
+    config["wiki_backfills"][&bid] = json!(true);
+    save(&mut transaction, &config).await?;
+    transaction.commit().await?;
+    return Ok(result);
+  }
+  if matches!(action, "rename" | "icon" | "delete") {
+    return manage_base(pool, client, session, action, payload).await;
   }
   if matches!(action, "visibility" | "favorite") {
     let wid = uuid(payload, "workspace_id")?.to_string();
@@ -274,42 +294,148 @@ pub(crate) fn base_id(payload: &Value, wid: &str) -> Result<String> {
   }
 }
 
+fn base_name(payload: &Value) -> Result<&str> {
+  let name = payload["name"].as_str().unwrap_or_default().trim();
+  require(
+    (1..=100).contains(&name.chars().count()) && !name.chars().any(char::is_control),
+    400,
+  )?;
+  Ok(name)
+}
+
+fn base_icon(payload: &Value) -> Result<Value> {
+  let icon = payload["icon"].as_str().unwrap_or_default();
+  let color = payload["icon_color"].as_str().unwrap_or_default();
+  require(
+    (1..=15).any(|number| icon == format!("space_icon_{number}"))
+      && color.len() == 10
+      && color.starts_with("0xFF")
+      && color.as_bytes()[4..].iter().all(u8::is_ascii_hexdigit),
+    400,
+  )?;
+  Ok(json!({"name":icon,"color":color}))
+}
+
+async fn manage_base(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  action: &str,
+  payload: &Value,
+) -> Result<Value> {
+  let wid = uuid(payload, "workspace_id")?.to_string();
+  let bid = base_id(payload, &wid)?;
+  session.can_write(&wid)?;
+  let mut transaction = pool.begin().await?;
+  let (state, mut config) = load(&mut transaction, true).await?;
+  let custom = bid != wid;
+  let group = if custom { "bases" } else { "workspaces" };
+  if action == "delete"
+    && custom
+    && config[group][&bid]["deleted"] == true
+    && config[group][&bid]["workspace_id"] == wid
+    && config[group][&bid]["owner_uuid"] == session.uid.to_string()
+  {
+    return Ok(json!({"updated":true}));
+  }
+  let info = session.accessible(&wid, &bid, &config, &state)?;
+  require(info["can_manage"] == true, 403)?;
+  match action {
+    "rename" => {
+      let name = base_name(payload)?;
+      if info["ready"] == true {
+        let kb = if custom {
+          &bid
+        } else {
+          text(&state["workspaces"][&wid], "id")?
+        };
+        client
+          .weknora(
+            text(&state["service"], "api_key")?,
+            &format!("knowledge-bases/{kb}"),
+            Method::PATCH,
+            Some(&json!({"name":name})),
+          )
+          .await?;
+      }
+      config[group][&bid]["name"] = json!(name);
+    },
+    "icon" => config[group][&bid]["icon"] = base_icon(payload)?,
+    "delete" => {
+      // The Worker provisions the built-in knowledge base for workspace sync.
+      require(custom, 403)?;
+      let result = client
+        .weknora(
+          text(&state["service"], "api_key")?,
+          &format!("knowledge-bases/{bid}"),
+          Method::DELETE,
+          None,
+        )
+        .await;
+      if let Err(error) = result {
+        if !not_found(&error) {
+          return Err(error);
+        }
+      }
+      // Keep the request ID reserved so a late retry of create cannot resurrect the library.
+      config[group][&bid] = json!({"deleted":true,"workspace_id":wid,"owner_uuid":session.uid});
+      if let Some(favorites) = config["favorites"].as_object_mut() {
+        for ids in favorites.values_mut().filter_map(Value::as_array_mut) {
+          ids.retain(|id| id != &bid);
+        }
+      }
+      if let Some(backfills) = config["wiki_backfills"].as_object_mut() {
+        backfills.remove(&bid);
+      }
+    },
+    _ => unreachable!(),
+  }
+  save(&mut transaction, &config).await?;
+  transaction.commit().await?;
+  Ok(json!({"updated":true}))
+}
+
 async fn create(
   pool: &PgPool,
   client: &Client,
   session: &Session,
   payload: &Value,
+  duplicate: bool,
 ) -> Result<Value> {
   let wid = uuid(payload, "workspace_id")?.to_string();
   session.can_write(&wid)?;
-  let name = payload["name"]
-    .as_str()
-    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  let name = base_name(payload)?;
+  let visibility = if duplicate {
+    &json!("private")
+  } else {
+    &payload["visibility"]
+  };
   require(
-    (1..=100).contains(&name.trim().chars().count()) && !name.chars().any(char::is_control),
+    matches!(visibility.as_str(), Some("private" | "shared")),
     400,
   )?;
-  require(
-    matches!(payload["visibility"].as_str(), Some("private" | "shared")),
-    400,
-  )?;
+  let source = duplicate.then(|| base_id(payload, &wid)).transpose()?;
   let request_id = uuid(payload, "request_id")?;
   let bid = Uuid::new_v5(
     &Uuid::NAMESPACE_URL,
     format!("ponynotes:base:{}:{wid}:{request_id}", session.uid).as_bytes(),
   )
   .to_string();
-  let expected = json!({"id":bid,"workspace_id":wid,"owner_uuid":session.uid,"name":name.trim(),"visibility":payload["visibility"]});
+  let mut expected = json!({"id":bid,"workspace_id":wid,"owner_uuid":session.uid,"name":name,"visibility":visibility});
+  if let Some(source) = &source {
+    expected["copied_from"] = json!(source);
+  }
   // Persist pending metadata first, so failed/lost remote responses retain both ID and owner.
   let mut transaction = pool.begin().await?;
   let (state, mut config) = load(&mut transaction, true).await?;
   if let Some(record) = config["bases"].get(&bid) {
     require(
-      expected
-        .as_object()
-        .unwrap()
-        .iter()
-        .all(|(k, v)| record[k] == *v),
+      record.get("copied_from") == expected.get("copied_from")
+        && expected
+          .as_object()
+          .unwrap()
+          .iter()
+          .all(|(k, v)| record[k] == *v),
       400,
     )?;
   } else {
@@ -317,6 +443,18 @@ async fn create(
       state["workspaces"][&wid]["embedding_proxy"]["ready"] == true,
       503,
     )?;
+    if let Some(source) = &source {
+      let info = session.accessible(&wid, source, &config, &state)?;
+      require(info["can_manage"] == true, 403)?;
+      require(info["ready"] == true, 503)?;
+      let group = if source == &wid {
+        "workspaces"
+      } else {
+        "bases"
+      };
+      expected["icon"] = config[group][source]["icon"].clone();
+      expected["model_bindings"] = config[group][source]["model_bindings"].clone();
+    }
     config["bases"][&bid] = expected;
     config["bases"][&bid]["ready"] = json!(false);
     save(&mut transaction, &config).await?;
@@ -329,16 +467,67 @@ async fn create(
     let proxy = &state["workspaces"][&wid]["embedding_proxy"];
     require(proxy["ready"] == true, 503)?;
     let key = text(&state["service"], "api_key")?;
-    let kb = match client.weknora(key, &format!("knowledge-bases/{bid}"), Method::GET, None).await {
+    let record = &config["bases"][&bid];
+    let binding = &record["model_bindings"];
+    let embedding = binding["embedding_model_id"]
+      .as_str()
+      .unwrap_or(text(proxy, "id")?);
+    let kb = match client
+      .weknora(key, &format!("knowledge-bases/{bid}"), Method::GET, None)
+      .await
+    {
       Ok(response) => response["data"].clone(),
-      Err(error) if not_found(&error) => client.weknora(key, "knowledge-bases", Method::POST,
-        Some(&json!({"id":bid,"name":config["bases"][&bid]["name"],"type":"document",
-          "embedding_model_id":proxy["id"],"summary_model_id":state["service"]["summary_model_id"].as_str().unwrap_or(""),
-          "description":"小马笔记知识库"}))).await?["data"].clone(),
+      Err(error) if not_found(&error) => {
+        let mut body = json!({"id":bid,"name":record["name"],"type":"document",
+          "embedding_model_id":embedding,"summary_model_id":state["service"]["summary_model_id"].as_str().unwrap_or(""),
+          "description":"小马笔记知识库"});
+        if let Some(source) = &source {
+          let info = session.accessible(&wid, source, &config, &state)?;
+          require(info["can_manage"] == true, 403)?;
+          require(info["ready"] == true, 503)?;
+          let source_kb = if source == &wid {
+            text(&state["workspaces"][&wid], "id")?
+          } else {
+            source
+          };
+          let original = client
+            .weknora(
+              key,
+              &format!("knowledge-bases/{source_kb}"),
+              Method::GET,
+              None,
+            )
+            .await?;
+          ensure!(
+            original["data"]["id"] == source_kb,
+            "knowledge base binding mismatch"
+          );
+          for field in [
+            "description",
+            "chunking_config",
+            "summary_model_id",
+            "asr_config",
+            "vlm_config",
+            "extract_config",
+            "question_generation_config",
+            "profile_config",
+            "wiki_config",
+            "indexing_strategy",
+          ] {
+            if let Some(value) = original["data"].get(field).filter(|value| !value.is_null()) {
+              body[field] = value.clone();
+            }
+          }
+        }
+        client
+          .weknora(key, "knowledge-bases", Method::POST, Some(&body))
+          .await?["data"]
+          .clone()
+      },
       Err(error) => return Err(error),
     };
     ensure!(
-      kb["id"] == bid && kb["embedding_model_id"] == proxy["id"],
+      kb["id"] == bid && kb["embedding_model_id"] == embedding,
       "knowledge base binding mismatch"
     );
     config["bases"][&bid]["ready"] = json!(true);
@@ -384,11 +573,11 @@ pub(crate) async fn read(
   let info = session.accessible(&wid, &bid, config, state)?;
   if matches!(
     action,
-    "web_import_options" | "import_url" | "data_source" | "save_answer"
+    "web_import_options" | "import_url" | "data_source" | "save_answer" | "wiki_enable"
   ) {
     session.can_write(&wid)?;
   }
-  if matches!(action, "data_source" | "save_answer") {
+  if matches!(action, "data_source" | "save_answer" | "wiki_enable") {
     require(info["can_manage"] == true, 403)?;
   }
   if action == "search" {
@@ -406,7 +595,7 @@ pub(crate) async fn read(
     require(
       !matches!(
         action,
-        "web_import_options" | "import_url" | "data_source" | "save_answer"
+        "web_import_options" | "import_url" | "data_source" | "save_answer" | "wiki_enable"
       ),
       503,
     )?;
@@ -474,13 +663,21 @@ pub(crate) async fn read(
       .collect::<Vec<_>>();
     return Ok(json!({"sources":sources,"status":"ready"}));
   }
-  let visible = client
-    .views(token, &wid)
-    .await?
-    .into_iter()
-    .map(|(view, _)| text(&view, "view_id").map(str::to_owned))
-    .collect::<Result<HashSet<_>>>()?;
+  let visible = visible_views(client, token, &wid).await?;
   let uid = session.uid.to_string();
+  if action == "wiki_enable" {
+    enable_wiki(
+      client,
+      key,
+      kb,
+      &wid,
+      &uid,
+      &visible,
+      config["wiki_backfills"][&bid] == true,
+    )
+    .await?;
+    return Ok(json!({"updated":true}));
+  }
   if action == "search" {
     return search(
       client,
@@ -504,7 +701,7 @@ pub(crate) async fn read(
       &wid,
       &uid,
       &visible,
-      info["can_manage"] == true,
+      config["wiki_backfills"][&bid] == true,
       action,
       payload,
     )
@@ -518,6 +715,55 @@ pub(crate) async fn read(
     let entry = &response["data"];
     let mut source =
       entry_source(entry, kb, &wid, &uid, &visible).ok_or_else(|| anyhow!(Rejected(403)))?;
+    if let Some(page) = payload.get("chunks_page") {
+      let id = id.to_string();
+      require(entry["id"] == id, 403)?;
+      let page = page
+        .as_u64()
+        .filter(|page| (1..=u32::MAX as u64).contains(page))
+        .ok_or_else(|| anyhow!(Rejected(400)))?;
+      let response = client
+        .weknora(
+          key,
+          &format!("chunks/{id}?page={page}&page_size=12"),
+          Method::GET,
+          None,
+        )
+        .await?;
+      let chunks: Vec<_> = optional_array(&response["data"])?
+        .into_iter()
+        .filter(|chunk| chunk["knowledge_id"] == id && chunk["knowledge_base_id"] == kb)
+        .filter_map(|chunk| {
+          let content = chunk["content"].as_str()?;
+          Some(json!({"index":chunk["chunk_index"],"content":content}))
+        })
+        .collect();
+      return Ok(json!({
+        "chunks":chunks,"total":response["total"],"page_size":response["page_size"]
+      }));
+    }
+    for field in [
+      "type",
+      "file_type",
+      "file_size",
+      "created_at",
+      "summary_status",
+    ] {
+      source[field] = entry[field].clone();
+    }
+    source["status"] = entry["parse_status"].clone();
+    source["summary"] = entry["description"].clone();
+    source["custom_metadata"] = entry["custom_metadata"].clone();
+    source["tags"] = json!(entry["tags"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .filter_map(|tag| tag["name"].as_str())
+      .collect::<Vec<_>>());
+    source["has_chunks"] = json!(matches!(
+      entry["parse_status"].as_str(),
+      Some("completed" | "finalizing")
+    ));
     let mut content = entry["metadata"]["content"].as_str().unwrap_or("");
     if content.starts_with("来源：小马笔记\n\n") {
       content = content.splitn(4, "\n\n").last().unwrap_or("");
@@ -533,10 +779,21 @@ pub(crate) async fn read(
       source["id"] = entry["id"].clone();
       source["is_note"] = json!(crate::managed(entry["channel"].as_str().unwrap_or("")));
       source["status"] = json!(entry["parse_status"].as_str().unwrap_or(""));
+      source["type"] = entry["type"].clone();
+      source["file_type"] = entry["file_type"].clone();
       documents.push(source);
     }
   }
   Ok(json!({"documents":documents,"status":"ready"}))
+}
+
+async fn visible_views(client: &Client, token: &str, wid: &str) -> Result<HashSet<String>> {
+  client
+    .views(token, wid)
+    .await?
+    .into_iter()
+    .map(|(view, _)| text(&view, "view_id").map(str::to_owned))
+    .collect()
 }
 
 pub(crate) fn entry_source(
@@ -628,23 +885,86 @@ async fn search(
   Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}))
 }
 
-pub(crate) fn wiki_readable(
-  page: &Value,
+pub(crate) fn wiki_readable(page: &Value, kb: &str, allowed: &HashSet<String>) -> bool {
+  page["knowledge_base_id"] == kb
+    && page["page_type"] != "index"
+    && page["status"] == "published"
+    && page["source_refs"].as_array().is_some_and(|refs| {
+      !refs.is_empty()
+        && refs.iter().all(|reference| {
+          reference.as_str().is_some_and(|reference| {
+            allowed.contains(reference.split_once('|').map_or(reference, |(id, _)| id))
+          })
+        })
+    })
+}
+
+fn wiki_has_model(base: &Value) -> bool {
+  [
+    &base["wiki_config"]["synthesis_model_id"],
+    &base["summary_model_id"],
+  ]
+  .into_iter()
+  .any(|id| id.as_str().is_some_and(|id| !id.trim().is_empty()))
+}
+
+pub(crate) async fn enable_wiki(
+  client: &Client,
+  key: &str,
   kb: &str,
-  allowed: &HashSet<String>,
-  owner: bool,
-) -> bool {
-  if page["knowledge_base_id"] != kb {
-    return false;
+  wid: &str,
+  uid: &str,
+  visible: &HashSet<String>,
+  backfilled: bool,
+) -> Result<()> {
+  let path = format!("knowledge-bases/{kb}");
+  let response = client.weknora(key, &path, Method::GET, None).await?;
+  let base = &response["data"];
+  ensure!(base["id"] == kb, "wiki knowledge base mismatch");
+  let enabled = base["indexing_strategy"]["wiki_enabled"] == true;
+  if enabled && backfilled {
+    return Ok(());
   }
-  match page["source_refs"].as_array() {
-    None => page["source_refs"].is_null() && owner,
-    Some(refs) if refs.is_empty() => owner,
-    Some(refs) => refs.iter().all(|r| {
-      r.as_str()
-        .is_some_and(|s| allowed.contains(s.split('|').next().unwrap_or("")))
-    }),
+  require(wiki_has_model(base), 422)?;
+  if !enabled {
+    let mut strategy = base["indexing_strategy"].clone();
+    ensure!(strategy.is_object(), "missing indexing strategy");
+    strategy["wiki_enabled"] = json!(true);
+    let updated = client
+      .weknora(
+        key,
+        &path,
+        Method::PATCH,
+        Some(&json!({"indexing_strategy":strategy})),
+      )
+      .await?;
+    ensure!(
+      updated["data"]["id"] == kb && updated["data"]["indexing_strategy"] == strategy,
+      "wiki indexing strategy update failed"
+    );
   }
+  let entries = client.entries(key, kb).await?;
+  let ids = entries
+    .iter()
+    .filter(|entry| {
+      entry["parse_status"] == "completed"
+        && entry["enable_status"] != "disabled"
+        && entry_source(entry, kb, wid, uid, visible).is_some()
+    })
+    .map(|entry| text(entry, "id"))
+    .collect::<Result<Vec<_>>>()?;
+  // ponytail: a partial retry may reparse a completed batch; use a native Wiki-only, idempotent queue if one becomes available.
+  for batch in ids.chunks(200) {
+    client
+      .weknora(
+        key,
+        "knowledge/batch-reparse",
+        Method::POST,
+        Some(&json!({"kb_id":kb,"ids":batch})),
+      )
+      .await?;
+  }
+  Ok(())
 }
 async fn wiki(
   client: &Client,
@@ -653,16 +973,26 @@ async fn wiki(
   wid: &str,
   uid: &str,
   visible: &HashSet<String>,
-  owner: bool,
+  backfilled: bool,
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
   let base = client
     .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
     .await?;
-  if base["data"]["indexing_strategy"]["wiki_enabled"] != true {
+  let base = &base["data"];
+  ensure!(base["id"] == kb, "wiki knowledge base mismatch");
+  let enabled = base["indexing_strategy"]["wiki_enabled"] == true;
+  let status = if enabled && backfilled {
+    "ready"
+  } else if wiki_has_model(base) {
+    "wiki_setup"
+  } else {
+    "wiki_model_required"
+  };
+  if !enabled {
     require(action != "wiki_page", 404)?;
-    return Ok(json!({"pages":[],"status":"ready"}));
+    return Ok(json!({"pages":[],"status":status}));
   }
   let allowed = client
     .entries(key, kb)
@@ -690,7 +1020,7 @@ async fn wiki(
     let page = client
       .weknora(key, url.path().trim_start_matches('/'), Method::GET, None)
       .await?;
-    require(wiki_readable(&page, kb, &allowed, owner), 403)?;
+    require(wiki_readable(&page, kb, &allowed), 403)?;
     let content = page["content"].as_str().unwrap_or("");
     return Ok(
       json!({"title":page["title"],"content":content.chars().take(200000).collect::<String>(),"truncated":content.chars().count()>200000}),
@@ -702,7 +1032,7 @@ async fn wiki(
     let response = client
       .weknora(
         key,
-        &format!("knowledgebase/{kb}/wiki/pages?page={number}&page_size=100"),
+        &format!("knowledgebase/{kb}/wiki/pages?status=published&page={number}&page_size=100"),
         Method::GET,
         None,
       )
@@ -726,7 +1056,7 @@ async fn wiki(
       "incomplete wiki listing"
     );
   }
-  pages.retain(|p| wiki_readable(p, kb, &allowed, owner));
+  pages.retain(|p| wiki_readable(p, kb, &allowed));
   let slugs = pages
     .iter()
     .map(|p| text(p, "slug").map(str::to_owned))
@@ -734,5 +1064,5 @@ async fn wiki(
   let pages = pages.iter().map(|p| json!({"id":p["slug"],"title":p["title"],
     "summary":p["summary"].as_str().unwrap_or(""),"status":p["status"].as_str().unwrap_or(""),
     "out_links":p["out_links"].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(|s| slugs.contains(s))).collect::<Vec<_>>()})).collect::<Vec<_>>();
-  Ok(json!({"pages":pages,"status":"ready"}))
+  Ok(json!({"pages":pages,"status":status}))
 }

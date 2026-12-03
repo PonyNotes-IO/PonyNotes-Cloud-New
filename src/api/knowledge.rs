@@ -35,6 +35,7 @@ fn failure(status: u16) -> HttpResponse {
     403 => "你没有此知识库的访问或管理权限。",
     404 => "知识库接口不存在。",
     409 => "操作冲突，请刷新知识库状态后重试。",
+    422 => "请先为知识库配置 Wiki 生成模型。",
     _ => "知识库暂时不可用，请稍后重试。",
   };
   HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap())
@@ -66,11 +67,16 @@ async fn knowledge(
     let permission = if matches!(
       action.as_str(),
       "create"
+        | "rename"
+        | "icon"
+        | "duplicate"
+        | "delete"
         | "save_answer"
         | "import_url"
         | "web_import_options"
         | "data_source"
         | "workspace_sync"
+        | "wiki_enable"
         | "model_save"
         | "model_delete"
         | "model_bind"

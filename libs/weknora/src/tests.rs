@@ -604,17 +604,19 @@ async fn data_source_management_uses_library_ownership_and_workspace_write_acces
   ] {
     session.workspaces[0]["owner_uid"] = json!(owner);
     session.workspaces[0]["role"] = json!(role);
-    let result = library::read(
-      &client,
-      &session,
-      "token",
-      "data_source",
-      &json!({"workspace_id":wid,"base_id":target,"operation":"types"}),
-      &state,
-      &config,
-    )
-    .await;
-    assert_eq!(library::status(&result.unwrap_err()), expected);
+    for action in ["data_source", "wiki_enable"] {
+      let result = library::read(
+        &client,
+        &session,
+        "token",
+        action,
+        &json!({"workspace_id":wid,"base_id":target,"operation":"types"}),
+        &state,
+        &config,
+      )
+      .await;
+      assert_eq!(library::status(&result.unwrap_err()), expected);
+    }
   }
   task.join().unwrap();
   session.workspaces[0]["owner_uid"] = json!(1);
@@ -1104,7 +1106,10 @@ async fn note_reference_catalog_preserves_space_visibility_across_folder_batches
     assert_eq!(item["space_name"], "资料 / 空间");
     assert_eq!(
       item["subtitle"],
-      format!("工作区 / 资料 / 空间 / {}项目 / 私有协作笔记", "目录 / ".repeat(8))
+      format!(
+        "工作区 / 资料 / 空间 / {}项目 / 私有协作笔记",
+        "目录 / ".repeat(8)
+      )
     );
     assert!(catalog
       .resolve(
@@ -1943,6 +1948,93 @@ async fn forged_identity_and_foreign_workspace_cannot_reach_weknora() {
 }
 
 #[tokio::test]
+async fn document_details_and_chunks_use_the_same_library_access() {
+  use library::{read, Session};
+  let uid = Uuid::new_v4();
+  let wid = Uuid::new_v4();
+  let bid = Uuid::new_v4();
+  let doc = Uuid::new_v4();
+  let session = Session {
+    uid,
+    user_id: 2,
+    workspaces: vec![
+      json!({"workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Member"}),
+    ],
+  };
+  let config = json!({"bases":{bid.to_string():{"id":bid,"workspace_id":wid,"visibility":"private","owner_uuid":uid,"ready":true}}});
+  let state = json!({"service":{"api_key":"secret"}});
+  let payload = json!({"workspace_id":wid,"base_id":bid,"document_id":doc});
+  let folder = (
+    format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+    200,
+    json!({"data":{"view_id":wid,"name":"Space","children":[]}}),
+  );
+  let knowledge_path = format!("GET /api/v1/knowledge/{doc} ");
+  let details = (
+    knowledge_path.clone(),
+    200,
+    json!({"data":{
+      "id":doc,"knowledge_base_id":bid,"title":"Roadmap","type":"file","file_type":"pdf",
+      "file_size":4096,"parse_status":"completed","summary_status":"completed",
+      "description":"A roadmap","created_at":"2026-12-03T00:00:00Z",
+      "tags":[{"name":"Product","tenant_id":42}],
+      "custom_metadata":{"version":3},"metadata":{"internal":"hidden"},
+      "file_path":"hidden"
+    }}),
+  );
+  let (client, task) = mock(vec![
+    folder.clone(),
+    details.clone(),
+    folder.clone(),
+    details,
+    (
+      format!("GET /api/v1/chunks/{doc}?page=2&page_size=12 "),
+      200,
+      json!({"data":[
+        {"knowledge_id":doc,"knowledge_base_id":bid,"chunk_index":12,"content":"Next section","metadata":{"internal":"hidden"}},
+        {"knowledge_id":Uuid::new_v4(),"knowledge_base_id":bid,"chunk_index":13,"content":"hidden"}
+      ],"total":13,"page_size":12}),
+    ),
+    folder,
+    (
+      knowledge_path,
+      200,
+      json!({"data":{"id":doc,"knowledge_base_id":Uuid::new_v4(),"type":"file"}}),
+    ),
+  ]);
+  let detail = read(
+    &client, &session, "t", "document", &payload, &state, &config,
+  )
+  .await
+  .unwrap();
+  assert_eq!(detail["file_size"], 4096);
+  assert_eq!(detail["summary"], "A roadmap");
+  assert_eq!(detail["tags"], json!(["Product"]));
+  assert_eq!(detail["custom_metadata"], json!({"version":3}));
+  assert_eq!(detail["has_chunks"], true);
+  assert!(!detail.to_string().contains("hidden"));
+  let mut payload = payload;
+  payload["chunks_page"] = json!(2);
+  let chunks = read(
+    &client, &session, "t", "document", &payload, &state, &config,
+  )
+  .await
+  .unwrap();
+  assert_eq!(chunks["total"], 13);
+  assert_eq!(
+    chunks["chunks"],
+    json!([{"index":12,"content":"Next section"}])
+  );
+  let denied = read(
+    &client, &session, "t", "document", &payload, &state, &config,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(library::status(&denied), 403);
+  task.join().unwrap();
+}
+
+#[tokio::test]
 async fn native_library_permissions_import_and_connector_redaction() {
   use library::{read, Session};
   let uid = Uuid::new_v4();
@@ -2050,6 +2142,20 @@ async fn native_library_permissions_import_and_connector_redaction() {
       {"knowledge_base_id":bid,"id":"connector","name":"飞书","type":"feishu","status":"ready","api_key":"never-return","settings":{"secret":"never-return"}},
       {"knowledge_base_id":"foreign","id":"foreign-secret"}]),
     ),
+    (
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+      200,
+      json!({"data":{"view_id":wid,"name":"Workspace","children":[]}}),
+    ),
+    (
+      format!("GET /api/v1/knowledge-bases/{bid}/knowledge?page=1&page_size=100 "),
+      200,
+      json!({"data":[
+        {"id":"web-document","knowledge_base_id":bid,"title":"Imported web page","type":"url"},
+        {"id":"pdf-document","knowledge_base_id":bid,"title":"Project plan","type":"file","file_type":"pdf"},
+        {"id":"foreign-document","knowledge_base_id":Uuid::new_v4(),"title":"Foreign page","type":"url"}
+      ],"total":3}),
+    ),
   ]);
   config["bases"][bid.to_string()]["owner_uuid"] = json!(uid);
   let options = read(
@@ -2105,6 +2211,14 @@ async fn native_library_permissions_import_and_connector_redaction() {
   assert_eq!(sources["sources"].as_array().unwrap().len(), 1);
   assert!(!sources.to_string().contains("never-return"));
   assert!(!sources.to_string().contains("foreign-secret"));
+  let listing = read(&client, &session, "t", "documents", &payload, &state, &config)
+    .await
+    .unwrap();
+  let documents = listing["documents"].as_array().unwrap();
+  assert_eq!(documents.len(), 2);
+  assert_eq!(documents[0]["type"], "url");
+  assert_eq!(documents[1]["type"], "file");
+  assert_eq!(documents[1]["file_type"], "pdf");
   task.join().unwrap();
   let requests = requests.lock().unwrap();
   assert_eq!(
@@ -2197,34 +2311,92 @@ async fn embedding_and_wiki_boundaries_fail_closed() {
   task.join().unwrap();
   let visible = HashSet::from(["own".into()]);
   assert!(library::wiki_readable(
-    &json!({"knowledge_base_id":"kb","source_refs":["own|chunk"]}),
+    &json!({"knowledge_base_id":"kb","status":"published","source_refs":["own|chunk"]}),
     "kb",
     &visible,
-    false
   ));
   assert!(!library::wiki_readable(
-    &json!({"knowledge_base_id":"kb","source_refs":["hidden|chunk"]}),
+    &json!({"knowledge_base_id":"kb","status":"published","source_refs":["own","hidden|chunk"]}),
     "kb",
     &visible,
-    true
   ));
   assert!(!library::wiki_readable(
-    &json!({"knowledge_base_id":"kb"}),
+    &json!({"knowledge_base_id":"kb","status":"published"}),
     "kb",
     &visible,
-    false
   ));
   assert!(!library::wiki_readable(
-    &json!({"knowledge_base_id":"foreign","source_refs":["own|chunk"]}),
+    &json!({"knowledge_base_id":"foreign","status":"published","source_refs":["own|chunk"]}),
     "kb",
     &visible,
-    true
+  ));
+  assert!(!library::wiki_readable(
+    &json!({"knowledge_base_id":"kb","status":"draft","source_refs":["own"]}),
+    "kb",
+    &visible,
   ));
   let uid = Uuid::new_v4().to_string();
   let channel = format!("pn:{}", "c".repeat(40));
   let entry = json!({"knowledge_base_id":"kb","title":"quick","channel":channel,"metadata":{"content":format!("来源：小马笔记\n\n目录：随手记\n\n所属用户：{uid}\n\n正文")}});
   assert!(library::entry_source(&entry, "kb", "wid", &uid, &visible).is_some());
   assert!(library::entry_source(&entry, "kb", "wid", "foreign", &visible).is_none());
+}
+
+#[tokio::test]
+async fn wiki_enable_patches_only_wiki_and_queues_accessible_completed_entries() {
+  let base = |enabled| {
+    json!({"data":{"id":"kb","summary_model_id":"chat",
+    "indexing_strategy":{"wiki_enabled":enabled,"vector_enabled":true,
+      "keyword_enabled":true,"graph_enabled":false}}})
+  };
+  let (client, task, requests) = mock_recorded(vec![
+    ("GET /api/v1/knowledge-bases/kb ".into(), 200, base(false)),
+    ("PATCH /api/v1/knowledge-bases/kb ".into(), 200, base(true)),
+    (
+      "GET /api/v1/knowledge-bases/kb/knowledge?".into(),
+      200,
+      json!({"total":4,"data":[
+        {"id":"doc","knowledge_base_id":"kb","type":"file","parse_status":"completed"},
+        {"id":"draft","knowledge_base_id":"kb","type":"manual","parse_status":"draft"},
+        {"id":"disabled","knowledge_base_id":"kb","type":"file","parse_status":"completed","enable_status":"disabled"},
+        {"id":"hidden","knowledge_base_id":"kb","type":"manual","parse_status":"completed",
+          "channel":format!("pn:{}","c".repeat(40)),
+          "metadata":{"content":"来源：小马笔记\n\n目录：随手记\n\n所属用户：someone-else\n\n正文"}}
+      ]}),
+    ),
+    (
+      "POST /api/v1/knowledge/batch-reparse ".into(),
+      200,
+      json!({"success":true,"data":{"task_id":"task"}}),
+    ),
+    ("GET /api/v1/knowledge-bases/kb ".into(), 200, base(true)),
+  ]);
+  let visible = HashSet::new();
+  library::enable_wiki(&client, "key", "kb", "wid", "owner", &visible, false)
+    .await
+    .unwrap();
+  library::enable_wiki(&client, "key", "kb", "wid", "owner", &visible, true)
+    .await
+    .unwrap();
+  task.join().unwrap();
+  let requests = requests.lock().unwrap();
+  assert_eq!(
+    requests[1].1,
+    json!({"indexing_strategy":{"wiki_enabled":true,"vector_enabled":true,
+      "keyword_enabled":true,"graph_enabled":false}})
+  );
+  assert_eq!(requests[3].1, json!({"kb_id":"kb","ids":["doc"]}));
+
+  let (client, task) = mock(vec![(
+    "GET /api/v1/knowledge-bases/kb ".into(),
+    200,
+    json!({"data":{"id":"kb","summary_model_id":""}}),
+  )]);
+  let error = library::enable_wiki(&client, "key", "kb", "wid", "owner", &visible, false)
+    .await
+    .unwrap_err();
+  assert_eq!(library::status(&error), 422);
+  task.join().unwrap();
 }
 
 /// Uses only an explicitly named disposable database. Run with --ignored --test-threads=1.
@@ -2357,6 +2529,143 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
   assert_eq!(base["is_favorite"], true);
   assert_eq!(base["visibility"], "shared");
   task.join().unwrap();
+
+  let rename = json!({"workspace_id":wid,"base_id":bid,"name":" 研究资料 "});
+  let icon =
+    json!({"workspace_id":wid,"base_id":bid,"icon":"space_icon_2","icon_color":"0xFFA34AFD"});
+  let duplicate_request = Uuid::new_v4();
+  let duplicate =
+    json!({"workspace_id":wid,"base_id":bid,"name":"研究资料 副本","request_id":duplicate_request});
+  let copy_id = Uuid::new_v5(
+    &Uuid::NAMESPACE_URL,
+    format!("ponynotes:base:{uid}:{wid}:{duplicate_request}").as_bytes(),
+  );
+  let (client, task, calls) = mock_recorded(vec![
+    (
+      format!("PATCH /api/v1/knowledge-bases/{bid} "),
+      200,
+      json!({}),
+    ),
+    (
+      format!("GET /api/v1/knowledge-bases/{copy_id} "),
+      404,
+      json!({}),
+    ),
+    (
+      format!("GET /api/v1/knowledge-bases/{bid} "),
+      200,
+      json!({"data":{"id":bid,"chunking_config":{"chunk_size":512}}}),
+    ),
+    (
+      "POST /api/v1/knowledge-bases ".into(),
+      200,
+      json!({"data":{"id":copy_id,"embedding_model_id":"workspace-embedding"}}),
+    ),
+    (
+      format!("DELETE /api/v1/knowledge-bases/{bid} "),
+      500,
+      json!({}),
+    ),
+    (
+      format!("DELETE /api/v1/knowledge-bases/{bid} "),
+      404,
+      json!({}),
+    ),
+  ]);
+  let member_session = library::Session {
+    uid: member,
+    user_id: 2,
+    workspaces: vec![
+      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Member"}),
+    ],
+  };
+  for (action, payload) in [
+    ("rename", &rename),
+    ("icon", &icon),
+    ("duplicate", &duplicate),
+    ("delete", &rename),
+  ] {
+    assert_eq!(
+      library::status(
+        &library::execute(&pool, &client, &member_session, "t", action, payload)
+          .await
+          .unwrap_err()
+      ),
+      403
+    );
+  }
+  assert_eq!(
+    library::status(
+      &library::execute(
+        &pool,
+        &client,
+        &session,
+        "t",
+        "delete",
+        &json!({"workspace_id":wid})
+      )
+      .await
+      .unwrap_err()
+    ),
+    403
+  );
+  library::execute(&pool, &client, &session, "t", "rename", &rename)
+    .await
+    .unwrap();
+  library::execute(&pool, &client, &session, "t", "icon", &icon)
+    .await
+    .unwrap();
+  for _ in 0..2 {
+    let copy = library::execute(&pool, &client, &session, "t", "duplicate", &duplicate)
+      .await
+      .unwrap();
+    assert_eq!(copy["base"]["id"], copy_id.to_string());
+    assert_eq!(copy["base"]["name"], "研究资料 副本");
+    assert_eq!(copy["base"]["icon"]["name"], "space_icon_2");
+    assert_eq!(copy["base"]["visibility"], "private");
+    assert_eq!(copy["base"]["is_favorite"], false);
+  }
+  assert!(
+    library::execute(&pool, &client, &session, "t", "delete", &rename)
+      .await
+      .is_err()
+  );
+  let list = library::execute(&pool, &client, &session, "t", "bases", &json!({}))
+    .await
+    .unwrap();
+  assert!(list["bases"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|base| base["id"] == bid.to_string() && base["name"] == "研究资料"));
+  for _ in 0..2 {
+    library::execute(&pool, &client, &session, "t", "delete", &rename)
+      .await
+      .unwrap();
+  }
+  let list = library::execute(&pool, &client, &session, "t", "bases", &json!({}))
+    .await
+    .unwrap();
+  assert!(!list["bases"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|base| base["id"] == bid.to_string()));
+  assert!(
+    library::execute(&pool, &client, &session, "t", "create", &payload)
+      .await
+      .is_err()
+  );
+  task.join().unwrap();
+  let calls = calls.lock().unwrap();
+  let created = &calls
+    .iter()
+    .find(|(head, _)| head.starts_with("POST /api/v1/knowledge-bases "))
+    .unwrap()
+    .1;
+  assert_eq!(created["chunking_config"]["chunk_size"], 512);
+  assert_eq!(created["id"], copy_id.to_string());
+
   sqlx::query("INSERT INTO af_user VALUES(1,$1,'owner@test'),(2,$2,'member@test')")
     .bind(uid)
     .bind(member)
@@ -2692,7 +3001,10 @@ fn selected_agents_keep_specialist_tools_and_restrict_implicit_knowledge() {
   assert_eq!(cloud_only["system_prompt_id"], "");
   assert_eq!(cloud_only["knowledge_bases"], json!([]));
   assert_eq!(cloud_only["allowed_tools"], json!(["ask_user"]));
-  assert!(cloud_only["system_prompt"].as_str().unwrap().contains("custom instructions"));
+  assert!(cloud_only["system_prompt"]
+    .as_str()
+    .unwrap()
+    .contains("custom instructions"));
   assert!(permits_document(
     &preset,
     &json!({"base_id":"allowed"}),
