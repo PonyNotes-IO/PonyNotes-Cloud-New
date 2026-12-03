@@ -23,6 +23,8 @@ pub const ACTIONS: &[&str] = &[
   "wiki",
   "wiki_page",
   "wiki_enable",
+  "gallery",
+  "gallery_image",
   "search",
   "web_import_options",
   "import_url",
@@ -556,6 +558,46 @@ pub(crate) fn bases(session: &Session, state: &Value, config: &Value) -> Result<
   Ok(bases)
 }
 
+fn read_base<'a>(
+  session: &Session,
+  wid: &str,
+  bid: &str,
+  state: &'a Value,
+  config: &'a Value,
+) -> Result<(Value, &'a Value)> {
+  let info = session.accessible(wid, bid, config, state)?;
+  let mapping = if bid == wid {
+    &state["workspaces"][wid]
+  } else {
+    &config["bases"][bid]
+  };
+  Ok((info, mapping))
+}
+
+pub async fn gallery_image(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  token: &str,
+  payload: &Value,
+) -> Result<(&'static str, Vec<u8>)> {
+  let wid = uuid(payload, "workspace_id")?.to_string();
+  let bid = base_id(payload, &wid)?;
+  let (state, config) = load(&mut *pool.acquire().await?, false).await?;
+  let (_, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  require(mapping["ready"] == true, 503)?;
+  crate::gallery::image(
+    client,
+    text(&state["service"], "api_key")?,
+    text(mapping, "id")?,
+    &wid,
+    &session.uid.to_string(),
+    token,
+    payload,
+  )
+  .await
+}
+
 pub(crate) async fn read(
   client: &Client,
   session: &Session,
@@ -570,7 +612,7 @@ pub(crate) async fn read(
   }
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
-  let info = session.accessible(&wid, &bid, config, state)?;
+  let (info, mapping) = read_base(session, &wid, &bid, state, config)?;
   if matches!(
     action,
     "web_import_options" | "import_url" | "data_source" | "save_answer" | "wiki_enable"
@@ -586,11 +628,6 @@ pub(crate) async fn read(
       .ok_or_else(|| anyhow!(Rejected(400)))?;
     require((1..=2000).contains(&query.trim().chars().count()), 400)?;
   }
-  let mapping = if bid == wid {
-    &state["workspaces"][&wid]
-  } else {
-    &config["bases"][&bid]
-  };
   if mapping["ready"] != true {
     require(
       !matches!(
@@ -665,6 +702,9 @@ pub(crate) async fn read(
   }
   let visible = visible_views(client, token, &wid).await?;
   let uid = session.uid.to_string();
+  if action == "gallery" {
+    return crate::gallery::list(client, key, kb, &wid, &uid, &visible, payload).await;
+  }
   if action == "wiki_enable" {
     enable_wiki(
       client,
@@ -787,7 +827,11 @@ pub(crate) async fn read(
   Ok(json!({"documents":documents,"status":"ready"}))
 }
 
-async fn visible_views(client: &Client, token: &str, wid: &str) -> Result<HashSet<String>> {
+pub(crate) async fn visible_views(
+  client: &Client,
+  token: &str,
+  wid: &str,
+) -> Result<HashSet<String>> {
   client
     .views(token, wid)
     .await?

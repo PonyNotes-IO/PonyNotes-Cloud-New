@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod conversations;
 mod data_source;
 pub mod embedding;
+mod gallery;
 pub mod library;
 mod models;
 pub mod note_source;

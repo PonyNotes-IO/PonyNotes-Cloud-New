@@ -35,6 +35,8 @@ fn failure(status: u16) -> HttpResponse {
     403 => "你没有此知识库的访问或管理权限。",
     404 => "知识库接口不存在。",
     409 => "操作冲突，请刷新知识库状态后重试。",
+    413 => "图片过大，无法预览。",
+    415 => "暂不支持预览此图片格式。",
     422 => "请先为知识库配置 Wiki 生成模型。",
     _ => "知识库暂时不可用，请稍后重试。",
   };
@@ -94,9 +96,20 @@ async fn knowledge(
       return Ok(failure(403));
     }
   }
-  let result = async {
+  let result: anyhow::Result<HttpResponse> = async {
     let session = library::Session::authenticate(&client, uuid, uid, &auth.token).await?;
-    if action.as_str() == "workspace_sync" {
+    if action.as_str() == "gallery_image" {
+      let (mime, image) =
+        library::gallery_image(&state.pg_pool, &client, &session, &auth.token, &payload).await?;
+      return Ok(
+        HttpResponse::Ok()
+          .insert_header(("Cache-Control", "private, no-store"))
+          .insert_header(("X-Content-Type-Options", "nosniff"))
+          .content_type(mime)
+          .body(image),
+      );
+    }
+    let data = if action.as_str() == "workspace_sync" {
       let sources = ponynotes_weknora::note_source::WorkspaceNoteSources::open(
         &state.pg_pool,
         &client,
@@ -104,7 +117,7 @@ async fn knowledge(
         &payload,
       )
       .await?;
-      return match payload["operation"].as_str() {
+      match payload["operation"].as_str() {
         Some("note_sync") => {
           let access = &state.config.access_control;
           anyhow::ensure!(
@@ -130,23 +143,27 @@ async fn knowledge(
           Ok(result)
         },
         _ => sources.execute(&payload).await,
-      };
-    }
-    library::execute(
-      &state.pg_pool,
-      &client,
-      &session,
-      &auth.token,
-      &action,
-      &payload,
+      }
+    } else {
+      library::execute(
+        &state.pg_pool,
+        &client,
+        &session,
+        &auth.token,
+        &action,
+        &payload,
+      )
+      .await
+    }?;
+    Ok(
+      HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(json!({"success":true,"data":data})),
     )
-    .await
   }
   .await;
   Ok(match result {
-    Ok(data) => HttpResponse::Ok()
-      .insert_header(("Cache-Control", "no-store"))
-      .json(json!({"success":true,"data":data})),
+    Ok(response) => response,
     Err(error) => failure(library::status(&error)),
   })
 }
