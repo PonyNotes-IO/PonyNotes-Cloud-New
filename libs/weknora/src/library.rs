@@ -784,7 +784,7 @@ pub(crate) async fn read(
         .filter(|chunk| chunk["knowledge_id"] == id && chunk["knowledge_base_id"] == kb)
         .filter_map(|chunk| {
           let content = chunk["content"].as_str()?;
-          Some(json!({"index":chunk["chunk_index"],"content":content}))
+          Some(json!({"id":chunk["id"],"index":chunk["chunk_index"],"content":content}))
         })
         .collect();
       return Ok(json!({

@@ -108,16 +108,23 @@ pub(crate) async fn image(
   payload: &Value,
 ) -> Result<(&'static str, Vec<u8>)> {
   let doc = uuid(payload, "document_id")?.to_string();
-  let (chunk, index) = payload["image_id"]
+  let image_id = payload["image_id"]
     .as_str()
-    .and_then(|id| id.split_once('#'))
-    .and_then(|(chunk, index)| {
-      Some((
-        uuid::Uuid::parse_str(chunk).ok()?,
-        index.parse::<usize>().ok()?,
-      ))
-    })
     .ok_or_else(|| anyhow!(Rejected(400)))?;
+  let inline_reference = payload["reference"]
+    .as_str()
+    .filter(|url| is_storage_reference(url));
+  let (chunk, index) = match image_id.split_once('#') {
+    Some((chunk, index)) => (
+      chunk,
+      Some(index.parse::<usize>().map_err(|_| Rejected(400))?),
+    ),
+    None if inline_reference.is_some() => (image_id, None),
+    None => return Err(Rejected(400).into()),
+  };
+  let chunk_id = uuid::Uuid::parse_str(chunk)
+    .map_err(|_| Rejected(400))?
+    .to_string();
   let response = client
     .weknora(key, &format!("knowledge/{doc}"), Method::GET, None)
     .await?;
@@ -129,7 +136,6 @@ pub(crate) async fn image(
     HashSet::new()
   };
   require(entry_source(entry, kb, wid, uid, &visible).is_some(), 403)?;
-  let chunk_id = chunk.to_string();
   let response = client
     .weknora(key, &format!("chunks/by-id/{chunk_id}"), Method::GET, None)
     .await?;
@@ -139,11 +145,26 @@ pub(crate) async fn image(
     403,
   )?;
   require(chunk["is_enabled"] == true, 404)?;
-  let images: Value = serde_json::from_str(chunk["image_info"].as_str().unwrap_or("[]"))?;
-  let reference = images[index]["url"]
-    .as_str()
-    .filter(|url| is_storage_reference(url))
-    .ok_or_else(|| anyhow!(Rejected(404)))?;
+  let images: Value;
+  let reference = if let Some(index) = index {
+    images = serde_json::from_str(chunk["image_info"].as_str().unwrap_or("[]"))?;
+    images[index]["url"]
+      .as_str()
+      .filter(|url| is_storage_reference(url))
+  } else {
+    // Extracted images can be present in parsed text before OCR/caption creates image_info.
+    inline_reference.filter(|reference| {
+      chunk["content"].as_str().is_some_and(|content| {
+        content.match_indices(reference).any(|(start, matched)| {
+          let before = content[..start].trim_end_matches([' ', '\t']);
+          let after = &content[start + matched.len()..];
+          (before.ends_with("](") && after.starts_with([')', ' ', '\t']))
+            || (before.ends_with("](<") && after.starts_with('>'))
+        })
+      })
+    })
+  }
+  .ok_or_else(|| anyhow!(Rejected(404)))?;
 
   let mut url = Url::parse(&format!("{}knowledge-bases/{kb}/files", client.base))?;
   url.query_pairs_mut().append_pair("file_path", reference);
@@ -325,15 +346,34 @@ mod tests {
         200,
         json!({"data":{"id":chunk,"knowledge_base_id":"kb","knowledge_id":Uuid::new_v4()}}),
       ),
-      entry,
+      entry.clone(),
       (
-        chunk_path,
+        chunk_path.clone(),
         200,
         json!({"data":{"id":chunk,"knowledge_base_id":"kb","knowledge_id":doc,"is_enabled":true,
           "image_info":"[{\"url\":\"resource://confirmed-image\"}]"}}),
       ),
       (
         "GET /api/v1/knowledge-bases/kb/files?file_path=resource%3A%2F%2Fconfirmed-image ".into(),
+        200,
+        json!({"untrusted":"not an image"}),
+      ),
+      entry.clone(),
+      (
+        chunk_path.clone(),
+        200,
+        json!({"data":{"id":chunk,"knowledge_base_id":"kb","knowledge_id":doc,"is_enabled":true,
+          "content":"![Page 1](resource://page-image)"}}),
+      ),
+      entry,
+      (
+        chunk_path,
+        200,
+        json!({"data":{"id":chunk,"knowledge_base_id":"kb","knowledge_id":doc,"is_enabled":true,
+          "content":"![Page 1](resource://page-image)"}}),
+      ),
+      (
+        "GET /api/v1/knowledge-bases/kb/files?file_path=resource%3A%2F%2Fpage-image ".into(),
         200,
         json!({"untrusted":"not an image"}),
       ),
@@ -346,8 +386,15 @@ mod tests {
         .unwrap_err();
       assert_eq!(library::status(&error), status);
     }
+    for (reference, status) in [("resource://page", 404), ("resource://page-image", 415)] {
+      let payload = json!({"document_id":doc,"image_id":chunk,"reference":reference});
+      let error = image(&client, "key", "kb", "workspace", "user", "token", &payload)
+        .await
+        .unwrap_err();
+      assert_eq!(library::status(&error), status);
+    }
     task.join().unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(requests.lock().unwrap().len(), 10);
     assert_eq!(image_type(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
   }
 }

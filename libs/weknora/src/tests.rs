@@ -2029,6 +2029,7 @@ async fn document_details_and_chunks_use_the_same_library_access() {
       "file_path":"hidden"
     }}),
   );
+  let chunk = Uuid::new_v4();
   let (client, task) = mock(vec![
     folder.clone(),
     details.clone(),
@@ -2038,7 +2039,7 @@ async fn document_details_and_chunks_use_the_same_library_access() {
       format!("GET /api/v1/chunks/{doc}?page=2&page_size=12 "),
       200,
       json!({"data":[
-        {"knowledge_id":doc,"knowledge_base_id":bid,"chunk_index":12,"content":"Next section","metadata":{"internal":"hidden"}},
+        {"id":chunk,"knowledge_id":doc,"knowledge_base_id":bid,"chunk_index":12,"content":"Next section","metadata":{"internal":"hidden"}},
         {"knowledge_id":Uuid::new_v4(),"knowledge_base_id":bid,"chunk_index":13,"content":"hidden"}
       ],"total":13,"page_size":12}),
     ),
@@ -2070,7 +2071,7 @@ async fn document_details_and_chunks_use_the_same_library_access() {
   assert_eq!(chunks["total"], 13);
   assert_eq!(
     chunks["chunks"],
-    json!([{"index":12,"content":"Next section"}])
+    json!([{"id":chunk,"index":12,"content":"Next section"}])
   );
   let denied = read(
     &client, &session, "t", "document", &payload, &state, &config,
