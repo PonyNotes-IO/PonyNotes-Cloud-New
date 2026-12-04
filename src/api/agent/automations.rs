@@ -9,7 +9,7 @@ use reqwest::Method;
 use secrecy::{ExposeSecret, Secret};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 type WorkspacePath = web::Path<Uuid>;
@@ -361,6 +361,65 @@ async fn list(
   )
 }
 
+type WorkspacesByAutomation = HashMap<String, (Uuid, Option<String>)>;
+
+fn personal_items(upstream: &Value, workspaces: &WorkspacesByAutomation) -> Option<Vec<Value>> {
+  Some(
+    upstream["data"]
+      .as_array()?
+      .iter()
+      .filter_map(|item| {
+        let (workspace, name) = workspaces.get(item["id"].as_str()?)?;
+        let mut item = item.clone();
+        item["workspace_id"] = json!(workspace);
+        item["workspace_name"] = json!(name);
+        Some(item)
+      })
+      .collect(),
+  )
+}
+
+pub(super) async fn list_personal(
+  auth: Authorization,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  if !ponynotes_weknora::enabled() {
+    return Err(error::ErrorServiceUnavailable("小马 Agent尚未启用"));
+  }
+  let uid = state.user_cache.get_user_uid(&auth.uuid()?).await?;
+  let workspaces: WorkspacesByAutomation = sqlx::query_as::<_, (String, Uuid, Option<String>)>(
+    "SELECT a.automation_id, a.workspace_id, w.workspace_name
+     FROM af_agent_automations a
+     LEFT JOIN af_workspace_member m ON m.uid = a.uid AND m.workspace_id = a.workspace_id
+     LEFT JOIN af_workspace w ON w.workspace_id = m.workspace_id AND w.deleted_at IS NULL
+     WHERE a.uid = $1",
+  )
+  .bind(uid)
+  .fetch_all(&state.pg_pool)
+  .await
+  .map_err(unavailable)?
+  .into_iter()
+  .map(|(id, workspace, name)| (id, (workspace, name)))
+  .collect();
+  let automations = if workspaces.is_empty() {
+    Vec::new()
+  } else {
+    let account = knowledge_account(&auth, &state).await?;
+    let token = client.agent_login(&account).await.map_err(unavailable)?;
+    let upstream = client
+      .agent_request(&token, "automations", Method::GET, None)
+      .await
+      .map_err(unavailable)?;
+    personal_items(&upstream, &workspaces).ok_or_else(|| unavailable("invalid automation list"))?
+  };
+  Ok(
+    HttpResponse::Ok()
+      .insert_header(("Cache-Control", "no-store"))
+      .json(json!({ "automations": automations })),
+  )
+}
+
 async fn create(
   auth: Authorization,
   path: WorkspacePath,
@@ -401,6 +460,34 @@ async fn create(
       .insert_header(("Cache-Control", "no-store"))
       .json(json!({"automation": created["data"]})),
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn personal_list_uses_registered_tasks_across_workspaces() {
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let workspaces = HashMap::from([
+      ("a".into(), (first, Some("甲".into()))),
+      ("b".into(), (second, None)),
+    ]);
+    let upstream = json!({"data": [
+      {"id": "a", "workspace_id": second},
+      {"id": "b"},
+      {"id": "unregistered"}
+    ]});
+    assert_eq!(
+      personal_items(&upstream, &workspaces).unwrap(),
+      vec![
+        json!({"id":"a","workspace_id":first,"workspace_name":"甲"}),
+        json!({"id":"b","workspace_id":second,"workspace_name":null}),
+      ]
+    );
+    assert!(personal_items(&json!({}), &workspaces).is_none());
+  }
 }
 
 async fn detail(

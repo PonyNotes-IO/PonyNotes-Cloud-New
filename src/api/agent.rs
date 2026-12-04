@@ -210,6 +210,7 @@ pub fn agent_scope() -> Scope {
     )
     .service(conversations::scope())
     .service(conversations::collection_scope())
+    .route("/automations", web::get().to(automations::list_personal))
     .service(automations::scope())
     .route("/models", web::get().to(models))
     .route("/usage", web::get().to(usage))
