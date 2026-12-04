@@ -3,6 +3,7 @@ pub mod agent;
 pub mod agent_catalog;
 pub mod agent_library;
 pub mod attachments;
+mod content;
 pub mod conversations;
 mod data_source;
 pub mod embedding;
@@ -147,6 +148,10 @@ impl Client {
       .send()
       .await
       .map_err(|_| anyhow!("knowledge upstream unavailable"))?;
+    Self::decode_response(response).await
+  }
+
+  async fn decode_response(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
     if !status.is_success() {
       return Err(anyhow!(UpstreamStatus(status)));
@@ -186,11 +191,19 @@ impl Client {
       .await
   }
 
-  pub(crate) async fn knowledge_batch(&self, key: &str, ids: &[&str]) -> Result<Vec<Value>> {
+  pub(crate) async fn knowledge_batch(
+    &self,
+    key: &str,
+    ids: &[&str],
+    kb: Option<&str>,
+  ) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     // Keep each query below common proxy URL size limits.
     for batch in ids.chunks(100) {
       let mut url = reqwest::Url::parse(&(self.base.clone() + "knowledge/batch"))?;
+      if let Some(kb) = kb {
+        url.query_pairs_mut().append_pair("kb_id", kb);
+      }
       url
         .query_pairs_mut()
         .extend_pairs(batch.iter().map(|id| ("ids", id)));

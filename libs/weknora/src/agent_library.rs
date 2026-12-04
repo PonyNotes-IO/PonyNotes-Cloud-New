@@ -158,7 +158,7 @@ pub(crate) async fn history_sources_with_state(
 
   let key = text(&state["service"], "api_key")?;
   let no_notes = HashSet::new();
-  for entry in client.knowledge_batch(key, ids).await? {
+  for entry in client.knowledge_batch(key, ids, None).await? {
     let id = text(&entry, "id")?;
     let kb = text(&entry, "knowledge_base_id")?;
     let Some(&(workspace, bid)) = eligible.get(kb) else {

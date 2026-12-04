@@ -252,7 +252,7 @@ impl Client {
     let kb = account["workspaces"][&wid]["id"].as_str();
     let entries = match kb {
       Some(kb) if !knowledge_ids.is_empty() => self
-        .knowledge_batch(text(account, "api_key")?, knowledge_ids)
+        .knowledge_batch(text(account, "api_key")?, knowledge_ids, None)
         .await?
         .into_iter()
         .filter(|entry| {
