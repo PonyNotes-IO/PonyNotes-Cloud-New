@@ -136,6 +136,53 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
 }
 
 #[tokio::test]
+async fn document_status_batch_only_returns_requested_visible_entries_in_the_mapped_base() {
+  let wid = Uuid::new_v4();
+  let kb = Uuid::new_v4();
+  let pdf = Uuid::new_v4();
+  let foreign = Uuid::new_v4();
+  let hidden = Uuid::new_v4();
+  let session = library::Session {
+    uid: Uuid::new_v4(),
+    user_id: 1,
+    workspaces: vec![json!({"workspace_id":wid,"owner_uid":1})],
+  };
+  let (client, task) = mock(vec![
+    (
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+      200,
+      json!({"data":{"view_id":wid,"name":"Workspace","children":[]}}),
+    ),
+    (
+      format!("GET /api/v1/knowledge/batch?kb_id={kb}&ids={pdf}&ids={foreign}&ids={hidden} "),
+      200,
+      json!({"data":[
+        {"id":pdf,"knowledge_base_id":kb,"type":"file","parse_status":"completed"},
+        {"id":foreign,"knowledge_base_id":wid,"type":"file"},
+        {"id":hidden,"knowledge_base_id":kb,"type":"manual","channel":format!("pn:{}", "a".repeat(40))},
+        {"id":Uuid::new_v4(),"knowledge_base_id":kb,"type":"file"}
+      ]}),
+    ),
+  ]);
+  let result = library::read(
+    &client,
+    &session,
+    "token",
+    "documents",
+    &json!({"workspace_id":wid,"document_ids":[pdf,foreign,hidden]}),
+    &json!({"service":{"api_key":"test"},"workspaces":{wid.to_string():{"ready":true,"id":kb}}}),
+    &json!({}),
+  )
+  .await
+  .unwrap();
+  let entries = result["documents"].as_array().unwrap();
+  assert_eq!(entries.len(), 1);
+  assert_eq!(entries[0]["id"], pdf.to_string());
+  assert_eq!(entries[0]["status"], "completed");
+  task.join().unwrap();
+}
+
+#[tokio::test]
 async fn history_batches_only_requested_documents_and_rechecks_library_access() {
   let uid = Uuid::new_v4();
   let wid = Uuid::new_v4();

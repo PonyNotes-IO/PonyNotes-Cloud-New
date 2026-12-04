@@ -814,7 +814,22 @@ pub(crate) async fn read(
   }
   require(action == "documents", 404)?;
   let mut documents = Vec::new();
-  for entry in client.entries(key, kb).await? {
+  let entries = if let Some(ids) = payload.get("document_ids") {
+    let ids = ids.as_array().ok_or_else(|| anyhow!(Rejected(400)))?;
+    require(ids.len() <= 100, 400)?;
+    let ids = ids
+      .iter()
+      .map(|id| {
+        id.as_str()
+          .filter(|id| Uuid::parse_str(id).is_ok())
+          .ok_or_else(|| anyhow!(Rejected(400)))
+      })
+      .collect::<Result<Vec<_>>>()?;
+    client.knowledge_batch(key, &ids, Some(kb)).await?
+  } else {
+    client.entries(key, kb).await?
+  };
+  for entry in entries {
     if let Some(mut source) = entry_source(&entry, kb, &wid, &uid, &visible) {
       source["id"] = entry["id"].clone();
       source["is_note"] = json!(crate::managed(entry["channel"].as_str().unwrap_or("")));
