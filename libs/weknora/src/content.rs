@@ -1,0 +1,425 @@
+use crate::library::{base_id, load, read_base, require, status, uuid, Rejected, Session};
+use crate::{managed, text, Client};
+use anyhow::{anyhow, ensure, Result};
+use reqwest::{multipart, Method};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+const NOTE_CHANNEL: &str = "pn-note:";
+const MANUAL_CHANNEL: &str = "pn-manual:";
+const MAX_MARKDOWN: usize = 200_000;
+
+struct Target {
+  workspace: String,
+  base: String,
+  key: String,
+  private: bool,
+}
+
+async fn target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
+  let workspace = uuid(payload, "workspace_id")?.to_string();
+  session.can_write(&workspace)?;
+  let base = base_id(payload, &workspace)?;
+  let mut connection = pool.acquire().await?;
+  let (state, config) = load(&mut connection, false).await?;
+  let (info, mapping) = read_base(session, &workspace, &base, &state, &config)?;
+  require(mapping["ready"] == true, 503)?;
+  Ok(Target {
+    workspace,
+    base: text(mapping, "id")?.to_owned(),
+    key: text(&state["service"], "api_key")?.to_owned(),
+    private: info["visibility"] == "private",
+  })
+}
+
+pub async fn upload_file(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  payload: &Value,
+  file: tokio::fs::File,
+  size: u64,
+) -> Result<Value> {
+  let target = target(pool, session, payload).await?;
+  require(size > 0, 400)?;
+  require(size <= 50 * 1024 * 1024, 413)?;
+  let name = payload["name"]
+    .as_str()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  require(
+    (1..=255).contains(&name.chars().count())
+      && !name.contains(['/', '\\', ':'])
+      && !name.chars().any(char::is_control),
+    400,
+  )?;
+  require(
+    name
+      .rsplit_once('.')
+      .is_some_and(|(stem, extension)| !stem.is_empty() && !extension.is_empty()),
+    415,
+  )?;
+  let part =
+    multipart::Part::stream_with_length(reqwest::Body::from(file), size).file_name(name.to_owned());
+  let mut form = multipart::Form::new().part("file", part);
+  if let Some(folder) = payload["relative_path"].as_str() {
+    require(valid_folder_path(folder), 400)?;
+    form = form.text("fileName", format!("{folder}/{name}"));
+  }
+  let response = client
+    .http
+    .post(format!(
+      "{}knowledge-bases/{}/knowledge/file",
+      client.base, target.base
+    ))
+    .header("X-API-Key", &target.key)
+    .multipart(form)
+    .send()
+    .await
+    .map_err(|_| anyhow!("knowledge upstream unavailable"))?;
+  let entry = Client::decode_response(response).await?;
+  ensure!(
+    entry["data"]["knowledge_base_id"] == target.base,
+    "upload base mismatch"
+  );
+  Ok(json!({"document_id":text(&entry["data"], "id")?}))
+}
+
+fn valid_folder_path(path: &str) -> bool {
+  !path.is_empty()
+    && path.len() <= 1024
+    && path.split('/').all(|part| {
+      !matches!(part, "" | "." | "..")
+        && !part.contains(['\\', ':'])
+        && !part.chars().any(char::is_control)
+    })
+}
+
+pub(crate) fn note_id(entry: &Value) -> Option<Uuid> {
+  Uuid::parse_str(entry["channel"].as_str()?.strip_prefix(NOTE_CHANNEL)?).ok()
+}
+
+pub(crate) fn authored_in_editor(entry: &Value) -> bool {
+  entry["type"] == "manual"
+    && entry["channel"]
+      .as_str()
+      .and_then(|channel| channel.strip_prefix(MANUAL_CHANNEL))
+      .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
+pub(crate) fn editable_manual(entry: &Value) -> bool {
+  entry["type"] == "manual"
+    && entry["parse_status"] != "deleting"
+    && note_id(entry).is_none()
+    && !managed(entry["channel"].as_str().unwrap_or(""))
+}
+
+pub(crate) async fn create_manual(
+  client: &Client,
+  key: &str,
+  base: &str,
+  payload: &Value,
+) -> Result<Value> {
+  let result = client
+    .weknora(
+      key,
+      &format!("knowledge-bases/{base}/knowledge/manual"),
+      Method::POST,
+      Some(payload),
+    )
+    .await?;
+  ensure!(
+    result["data"]["knowledge_base_id"] == base,
+    "manual base mismatch"
+  );
+  Ok(result["data"].clone())
+}
+
+pub(crate) async fn execute(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  token: &str,
+  action: &str,
+  payload: &Value,
+) -> Result<Value> {
+  let target = target(pool, session, payload).await?;
+  match action {
+    "note_import_options" | "import_notes" => {
+      let notes = client.views(token, &target.workspace).await?;
+      let notes: Vec<_> = notes
+        .into_iter()
+        .filter(|(view, _)| {
+          view["view_id"] != target.workspace
+            && view["is_space"] != true
+            && view["layout"].as_i64() == Some(0)
+            && (target.private || view["is_private"] == false)
+        })
+        .collect();
+      if action == "note_import_options" {
+        let mut entries: Vec<_> = notes
+          .iter()
+          .map(|(view, path)| json!({"id":view["view_id"],"title":view["name"],"path":path}))
+          .collect();
+        entries.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        return Ok(json!({"notes":entries}));
+      }
+      import_notes(pool, client, token, &target, &notes, payload).await
+    },
+    "manual_edit" => {
+      let id = uuid(payload, "document_id")?;
+      let entry = manual_entry(client, &target, id).await?;
+      Ok(json!({
+        "title":entry["title"],"content":entry["metadata"]["content"],"revision":revision(&entry),
+      }))
+    },
+    "save_manual" => save_manual(pool, client, session.uid, &target, payload).await,
+    _ => Err(anyhow!(Rejected(404))),
+  }
+}
+
+async fn edit_lock(pool: &PgPool, key: &str) -> Result<Transaction<'static, Postgres>> {
+  let mut transaction = pool.begin().await?;
+  sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    .bind(key)
+    .execute(&mut *transaction)
+    .await?;
+  Ok(transaction)
+}
+
+async fn manual_entry(client: &Client, target: &Target, id: Uuid) -> Result<Value> {
+  let response = client
+    .weknora(&target.key, &format!("knowledge/{id}"), Method::GET, None)
+    .await?;
+  let entry = &response["data"];
+  require(
+    entry["id"] == id.to_string() && entry["knowledge_base_id"] == target.base,
+    403,
+  )?;
+  require(editable_manual(entry), 403)?;
+  Ok(entry.clone())
+}
+
+fn revision(entry: &Value) -> String {
+  let data = json!([
+    entry["title"],
+    entry["metadata"]["content"],
+    entry["metadata"]["status"],
+    entry["metadata"]["version"]
+  ]);
+  format!("{:x}", Sha256::digest(data.to_string()))
+}
+
+async fn save_manual(
+  pool: &PgPool,
+  client: &Client,
+  user: Uuid,
+  target: &Target,
+  payload: &Value,
+) -> Result<Value> {
+  let title = payload["title"].as_str().unwrap_or_default().trim();
+  let content = payload["content"].as_str().unwrap_or_default();
+  let state = payload["status"].as_str();
+  require(
+    (1..=100).contains(&title.chars().count())
+      && !title.chars().any(char::is_control)
+      && matches!(state, Some("draft" | "publish"))
+      && !content.trim().is_empty(),
+    400,
+  )?;
+  require(content.chars().count() <= MAX_MARKDOWN, 413)?;
+  let mut body = json!({"title":title,"content":content,"status":state});
+  if payload["document_id"].is_null() {
+    let request_id = uuid(payload, "request_id")?;
+    let input = format!("{request_id}:{body}");
+    let id = Uuid::new_v5(&user, input.as_bytes());
+    let channel = format!("{MANUAL_CHANNEL}{id}");
+    let transaction =
+      edit_lock(pool, &format!("weknora:manual-create:{}:{id}", target.base)).await?;
+    let existing = client
+      .weknora(
+        &target.key,
+        &format!(
+          "knowledge-bases/{}/knowledge?source={channel}&page_size=10",
+          target.base
+        ),
+        Method::GET,
+        None,
+      )
+      .await?;
+    for entry in crate::optional_array(&existing["data"])? {
+      if entry["channel"] == channel
+        && entry["knowledge_base_id"] == target.base
+        && editable_manual(entry)
+      {
+        transaction.commit().await?;
+        return Ok(json!({"document_id":text(entry, "id")?}));
+      }
+    }
+    body["channel"] = json!(channel);
+    let entry = create_manual(client, &target.key, &target.base, &body).await?;
+    transaction.commit().await?;
+    return Ok(json!({"document_id":text(&entry, "id")?}));
+  }
+  let id = uuid(payload, "document_id")?;
+  let transaction = edit_lock(pool, &format!("weknora:manual:{id}")).await?;
+  let entry = manual_entry(client, target, id).await?;
+  require(payload["revision"] == revision(&entry), 409)?;
+  update_manual(client, target, &id.to_string(), &body).await?;
+  transaction.commit().await?;
+  Ok(json!({"document_id":id}))
+}
+
+async fn update_manual(client: &Client, target: &Target, id: &str, payload: &Value) -> Result<()> {
+  let result = client
+    .weknora(
+      &target.key,
+      &format!("knowledge/manual/{id}"),
+      Method::PUT,
+      Some(payload),
+    )
+    .await?;
+  ensure!(
+    result["data"]["id"] == id && result["data"]["knowledge_base_id"] == target.base,
+    "manual update mismatch"
+  );
+  Ok(())
+}
+
+async fn import_notes(
+  pool: &PgPool,
+  client: &Client,
+  token: &str,
+  target: &Target,
+  notes: &[(Value, String)],
+  payload: &Value,
+) -> Result<Value> {
+  let ids = payload["note_ids"]
+    .as_array()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  require((1..=20).contains(&ids.len()), 400)?;
+  let ids = ids
+    .iter()
+    .map(|id| {
+      id.as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| anyhow!(Rejected(400)))
+    })
+    .collect::<Result<Vec<_>>>()?;
+  require(ids.iter().collect::<HashSet<_>>().len() == ids.len(), 400)?;
+  // Separate imports for the same base share a lock so a retry can find a
+  // WeKnora entry created by an earlier request whose response was lost.
+  let transaction = edit_lock(pool, &format!("weknora:note:{}", target.base)).await?;
+  let entries = client.entries(&target.key, &target.base).await?;
+  let mut results = Vec::with_capacity(ids.len());
+  for id in ids {
+    let result = async {
+      let (view, _) = notes
+        .iter()
+        .find(|(view, _)| view["view_id"] == id.to_string())
+        .ok_or_else(|| anyhow!(Rejected(403)))?;
+      let selected = HashSet::from([id.to_string()]);
+      let already_synced = entries.iter().any(|entry| {
+        let channel = entry["channel"].as_str().unwrap_or("");
+        let content = entry["metadata"]["content"].as_str().unwrap_or("");
+        managed(channel)
+          && entry["knowledge_base_id"] == target.base
+          && entry["parse_status"] != "deleting"
+          && crate::source_url(content, &target.workspace, &selected)
+            .is_some_and(|url| !url.is_empty())
+      });
+      if already_synced {
+        return Ok("unchanged");
+      }
+      let doc = client
+        .cloud(
+          token,
+          &format!(
+            "workspace/v1/{}/collab/{id}/json?collab_type=0",
+            target.workspace
+          ),
+        )
+        .await?;
+      let markdown = crate::notes::document_markdown(&doc["collab"]["document"])?;
+      require(!markdown.trim().is_empty(), 400)?;
+      require(markdown.chars().count() <= MAX_MARKDOWN, 413)?;
+      let title: String = text(view, "name")?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect();
+      let title = if title.trim().is_empty() {
+        "未命名笔记"
+      } else {
+        title.trim()
+      };
+      let body = json!({"title":title,"content":markdown,"status":"publish",
+        "channel":format!("{NOTE_CHANNEL}{id}")});
+      if let Some(entry) = entries.iter().find(|entry| {
+        entry["knowledge_base_id"] == target.base
+          && entry["type"] == "manual"
+          && note_id(entry) == Some(id)
+          && entry["parse_status"] != "deleting"
+      }) {
+        if entry["title"] == body["title"]
+          && entry["metadata"]["content"] == body["content"]
+          && !matches!(entry["parse_status"].as_str(), Some("failed" | "draft"))
+        {
+          return Ok("unchanged");
+        }
+        let document_id = uuid(entry, "id")?.to_string();
+        update_manual(client, target, &document_id, &body).await?;
+        return Ok("updated");
+      }
+      create_manual(client, &target.key, &target.base, &body).await?;
+      Ok("created")
+    }
+    .await;
+    results.push(match result {
+      Ok(outcome) => json!({"id":id,"outcome":outcome}),
+      Err(error) => json!({"id":id,"error":status(&error)}),
+    });
+  }
+  transaction.commit().await?;
+  Ok(json!({"results":results}))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn folder_paths_are_relative() {
+    assert!(valid_folder_path("资料/2026"));
+    for path in [
+      "",
+      "/docs",
+      "../docs",
+      "docs/./hidden",
+      "docs//notes",
+      "C:/docs",
+      "a\\b",
+    ] {
+      assert!(!valid_folder_path(path), "{path}");
+    }
+  }
+
+  #[test]
+  fn imported_notes_retain_source_document_permissions() {
+    let id = Uuid::new_v4();
+    let entry = json!({"type":"manual","knowledge_base_id":"kb","title":"Note",
+      "channel":format!("{NOTE_CHANNEL}{id}")});
+    assert!(!editable_manual(&entry));
+    assert!(
+      crate::library::entry_source(&entry, "kb", "workspace", "user", &HashSet::new()).is_none()
+    );
+    let visible = HashSet::from([id.to_string()]);
+    let source = crate::library::entry_source(&entry, "kb", "workspace", "user", &visible).unwrap();
+    assert_eq!(
+      source["url"],
+      format!("ponynotes://open?viewId={id}&workspaceId=workspace")
+    );
+  }
+}

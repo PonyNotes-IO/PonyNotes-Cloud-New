@@ -4,6 +4,7 @@ mod note_sync;
 use crate::biz::subscription::ops::record_usage;
 use crate::state::AppState;
 use access_control::act::Action;
+use actix_multipart::form::{tempfile::TempFile, text::Text, MultipartForm, MultipartFormConfig};
 use actix_web::{web, HttpRequest, HttpResponse, Scope};
 use ponynotes_weknora::{embedding, library, Client};
 use serde_json::{json, Value};
@@ -14,11 +15,87 @@ pub fn knowledge_scope() -> Scope {
   web::scope("/api/knowledge")
     .app_data(web::JsonConfig::default().limit(16384))
     .service(
-      web::resource("/{action:save_answer}")
+      web::resource("/{action:save_answer|save_manual}")
         .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
         .route(web::post().to(knowledge)),
     )
+    .service(
+      web::resource("/{workspace_id}/{base_id}/upload_file")
+        .app_data(MultipartFormConfig::default().total_limit(51 * 1024 * 1024))
+        .route(web::post().to(upload_file)),
+    )
     .route("/{action}", web::post().to(knowledge))
+}
+
+#[derive(MultipartForm)]
+#[multipart(duplicate_field = "deny")]
+struct KnowledgeUpload {
+  #[multipart(limit = "50 MiB")]
+  file: TempFile,
+  #[multipart(limit = "1024 B")]
+  name: Text<String>,
+  #[multipart(limit = "1024 B")]
+  relative_path: Option<Text<String>>,
+}
+
+async fn upload_file(
+  auth: Authorization,
+  path: web::Path<(Uuid, Uuid)>,
+  request: HttpRequest,
+  payload: web::Payload,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  use actix_web::FromRequest;
+
+  if !ponynotes_weknora::enabled() {
+    return Ok(failure(503));
+  }
+  let user = auth.uuid()?;
+  let uid = state.user_cache.get_user_uid(&user).await?;
+  let (workspace, base) = path.into_inner();
+  if state
+    .workspace_access_control
+    .enforce_action(&uid, &workspace, Action::Write)
+    .await
+    .is_err()
+  {
+    return Ok(failure(403));
+  }
+  let session = match library::Session::authenticate(&client, user, uid, &auth.token).await {
+    Ok(session) => session,
+    Err(error) => return Ok(failure(library::status(&error))),
+  };
+  let MultipartForm(form) =
+    match MultipartForm::<KnowledgeUpload>::from_request(&request, &mut payload.into_inner()).await
+    {
+      Ok(form) => form,
+      Err(error) => return Ok(failure(error.as_response_error().status_code().as_u16())),
+    };
+  let result = async {
+    let file = tokio::fs::File::from_std(form.file.file.reopen()?);
+    library::upload_file(
+      &state.pg_pool,
+      &client,
+      &session,
+      &json!({"workspace_id":workspace,"base_id":base,"name":form.name.0,
+        "relative_path":form.relative_path.map(|path| path.0)}),
+      file,
+      form.file.size as u64,
+    )
+    .await
+  }
+  .await;
+  Ok(match result {
+    Ok(data) => success(data),
+    Err(error) => failure(library::status(&error)),
+  })
+}
+
+fn success(data: Value) -> HttpResponse {
+  HttpResponse::Ok()
+    .insert_header(("Cache-Control", "no-store"))
+    .json(json!({"success":true,"data":data}))
 }
 
 pub fn knowledge_embedding_scope() -> Scope {
@@ -35,8 +112,8 @@ fn failure(status: u16) -> HttpResponse {
     403 => "你没有此知识库的访问或管理权限。",
     404 => "知识库接口不存在。",
     409 => "操作冲突，请刷新知识库状态后重试。",
-    413 => "图片过大，无法预览。",
-    415 => "暂不支持预览此图片格式。",
+    413 => "内容超过大小限制。",
+    415 => "暂不支持此文件格式。",
     422 => "请先为知识库配置 Wiki 生成模型。",
     _ => "知识库暂时不可用，请稍后重试。",
   };
@@ -74,6 +151,10 @@ async fn knowledge(
         | "duplicate"
         | "delete"
         | "save_answer"
+        | "note_import_options"
+        | "import_notes"
+        | "manual_edit"
+        | "save_manual"
         | "import_url"
         | "web_import_options"
         | "data_source"
@@ -155,11 +236,7 @@ async fn knowledge(
       )
       .await
     }?;
-    Ok(
-      HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({"success":true,"data":data})),
-    )
+    Ok(success(data))
   }
   .await;
   Ok(match result {

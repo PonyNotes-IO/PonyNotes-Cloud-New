@@ -3,6 +3,7 @@ pub mod agent;
 pub mod agent_catalog;
 pub mod agent_library;
 pub mod attachments;
+mod content;
 pub mod conversations;
 mod data_source;
 pub mod embedding;
@@ -147,6 +148,10 @@ impl Client {
       .send()
       .await
       .map_err(|_| anyhow!("knowledge upstream unavailable"))?;
+    Self::decode_response(response).await
+  }
+
+  async fn decode_response(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
     if !status.is_success() {
       return Err(anyhow!(UpstreamStatus(status)));

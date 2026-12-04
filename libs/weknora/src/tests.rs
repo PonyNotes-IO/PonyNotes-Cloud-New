@@ -591,7 +591,7 @@ async fn save_answer_publishes_markdown_only_to_an_owned_library() {
   let (client, task, requests) = mock_recorded(vec![(
     format!("POST /api/v1/knowledge-bases/{engine}/knowledge/manual "),
     200,
-    json!({"success":true,"data":{"id":entry}}),
+    json!({"success":true,"data":{"id":entry,"knowledge_base_id":engine}}),
   )]);
   session.workspaces[0]["role"] = json!("Guest");
   let error = library::read(

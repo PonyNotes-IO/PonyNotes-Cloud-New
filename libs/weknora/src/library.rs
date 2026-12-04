@@ -11,6 +11,10 @@ pub const ACTIONS: &[&str] = &[
   "bases",
   "create",
   "save_answer",
+  "note_import_options",
+  "import_notes",
+  "manual_edit",
+  "save_manual",
   "visibility",
   "favorite",
   "rename",
@@ -56,7 +60,7 @@ pub fn status(error: &anyhow::Error) -> u16 {
     error.0
   } else if let Some(error) = error.downcast_ref::<UpstreamStatus>() {
     match error.0.as_u16() {
-      status @ (400 | 401 | 403 | 404 | 409) => status,
+      status @ (400 | 401 | 403 | 404 | 409 | 413 | 415) => status,
       _ => 503,
     }
   } else {
@@ -158,7 +162,7 @@ impl Session {
     Some(json!({"id":bid,"workspace_id":wid,
       "name":record.get("name").unwrap_or(&workspace["workspace_name"]),
       "icon":record["icon"],
-      "visibility":visibility,"can_manage":can_manage,
+      "visibility":visibility,"can_manage":can_manage,"can_write":workspace_can_write(workspace),
       "is_favorite":config["favorites"][self.uid.to_string()].as_array().is_some_and(|a| a.iter().any(|id| id == bid)),
       "ready":if custom {record["ready"] == true} else {state["workspaces"][wid]["ready"] == true}}))
   }
@@ -176,14 +180,12 @@ impl Session {
   }
 
   pub(crate) fn can_write(&self, wid: &str) -> Result<()> {
-    require(
-      matches!(
-        self.workspace(wid)?["role"].as_str(),
-        Some("Owner" | "Member")
-      ),
-      403,
-    )
+    require(workspace_can_write(self.workspace(wid)?), 403)
   }
+}
+
+fn workspace_can_write(workspace: &Value) -> bool {
+  matches!(workspace["role"].as_str(), Some("Owner" | "Member"))
 }
 
 pub(crate) async fn load(connection: &mut PgConnection, locked: bool) -> Result<(Value, Value)> {
@@ -229,6 +231,12 @@ pub async fn execute(
       | "model_bind"
   ) {
     return crate::models::execute(pool, client, session, action, payload).await;
+  }
+  if matches!(
+    action,
+    "note_import_options" | "import_notes" | "manual_edit" | "save_manual"
+  ) {
+    return crate::content::execute(pool, client, session, token, action, payload).await;
   }
   if matches!(action, "create" | "duplicate") {
     return create(pool, client, session, payload, action == "duplicate").await;
@@ -558,7 +566,7 @@ pub(crate) fn bases(session: &Session, state: &Value, config: &Value) -> Result<
   Ok(bases)
 }
 
-fn read_base<'a>(
+pub(crate) fn read_base<'a>(
   session: &Session,
   wid: &str,
   bid: &str,
@@ -573,6 +581,8 @@ fn read_base<'a>(
   };
   Ok((info, mapping))
 }
+
+pub use crate::content::upload_file;
 
 pub async fn gallery_image(
   pool: &PgPool,
@@ -651,15 +661,14 @@ pub(crate) async fn read(
       400,
     )?;
     require((1..=256 * 1024).contains(&content.len()), 400)?;
-    let entry = client
-      .weknora(
-        key,
-        &format!("knowledge-bases/{kb}/knowledge/manual"),
-        Method::POST,
-        Some(&json!({"title":title,"content":content,"status":"publish"})),
-      )
-      .await?;
-    return Ok(json!({"id":text(&entry["data"], "id")?}));
+    let entry = crate::content::create_manual(
+      client,
+      key,
+      kb,
+      &json!({"title":title,"content":content,"status":"publish"}),
+    )
+    .await?;
+    return Ok(json!({"id":text(&entry, "id")?}));
   }
   if action == "data_source" {
     return crate::data_source::execute(client, key, kb, payload).await;
@@ -792,6 +801,11 @@ pub(crate) async fn read(
       source[field] = entry[field].clone();
     }
     source["status"] = entry["parse_status"].clone();
+    source["can_edit"] = json!(
+      workspace_can_write(session.workspace(&wid)?)
+        && crate::content::editable_manual(entry)
+        && entry["id"] == id.to_string()
+    );
     source["summary"] = entry["description"].clone();
     source["custom_metadata"] = entry["custom_metadata"].clone();
     source["tags"] = json!(entry["tags"]
@@ -805,7 +819,9 @@ pub(crate) async fn read(
       Some("completed" | "finalizing")
     ));
     let mut content = entry["metadata"]["content"].as_str().unwrap_or("");
-    if content.starts_with("来源：小马笔记\n\n") {
+    if crate::managed(entry["channel"].as_str().unwrap_or(""))
+      && content.starts_with("来源：小马笔记\n\n")
+    {
       content = content.splitn(4, "\n\n").last().unwrap_or("");
     }
     source["content"] = json!(content.chars().take(200000).collect::<String>());
@@ -832,7 +848,11 @@ pub(crate) async fn read(
   for entry in entries {
     if let Some(mut source) = entry_source(&entry, kb, &wid, &uid, &visible) {
       source["id"] = entry["id"].clone();
-      source["is_note"] = json!(crate::managed(entry["channel"].as_str().unwrap_or("")));
+      source["is_note"] = json!(
+        crate::managed(entry["channel"].as_str().unwrap_or(""))
+          || crate::content::note_id(&entry).is_some()
+      );
+      source["folder_path"] = entry["folder_path"].clone();
       source["status"] = json!(entry["parse_status"].as_str().unwrap_or(""));
       source["type"] = entry["type"].clone();
       source["file_type"] = entry["file_type"].clone();
@@ -866,9 +886,14 @@ pub(crate) fn entry_source(
     return None;
   }
   let content = entry["metadata"]["content"].as_str().unwrap_or("");
-  let url = if !crate::managed(entry["channel"].as_str().unwrap_or("")) {
+  let url = if let Some(note) = crate::content::note_id(entry) {
+    if entry["type"] != "manual" || !visible.contains(&note.to_string()) {
+      return None;
+    }
+    format!("ponynotes://open?viewId={note}&workspaceId={wid}")
+  } else if !crate::managed(entry["channel"].as_str().unwrap_or("")) {
     if !matches!(entry["type"].as_str(), Some("file" | "url" | "manual"))
-      || content.starts_with("来源：小马笔记\n\n")
+      || (!crate::content::authored_in_editor(entry) && content.starts_with("来源：小马笔记\n\n"))
     {
       return None;
     }
