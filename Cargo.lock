@@ -818,6 +818,7 @@ dependencies = [
  "secrecy 0.8.0",
  "serde",
  "serde_json",
+ "shared-entity",
  "sqlx",
  "thiserror 1.0.69",
  "tokio",

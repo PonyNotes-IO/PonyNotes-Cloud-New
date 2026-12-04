@@ -18,7 +18,7 @@ use collab_entity::CollabType;
 use collab_folder::hierarchy_builder::{NestedChildViewBuilder, ParentChildViews};
 use collab_folder::{Folder, SpacePermission, View, ViewLayout};
 use collab_importer::imported_collab::ImportType;
-use collab_importer::notion::page::CollabResource;
+use collab_importer::notion::page::{CollabResource, NotionPage};
 use collab_importer::notion::NotionImporter;
 use collab_importer::util::FileId;
 use collab_stream::model::{CollabStreamUpdate, UpdateFlags, UpdateStreamMessage};
@@ -26,9 +26,10 @@ use collab_stream::stream_router::FromRedisStream;
 use database::collab::{insert_into_af_collab_bulk_for_user, select_blob_from_af_collab};
 use database::resource_usage::{insert_blob_metadata_bulk, BulkInsertMeta};
 use database::workspace::{
-  delete_from_workspace, select_import_task, select_workspace_database_storage_id,
-  select_workspace_member, update_import_task_status, update_updated_at_of_workspace_with_uid,
-  update_workspace_status, ImportTaskState,
+  complete_import_task_with_summary, delete_from_workspace, select_import_task,
+  select_workspace_database_storage_id, select_workspace_member, update_import_task_status,
+  update_notion_import_progress, update_updated_at_of_workspace_with_uid, update_workspace_status,
+  ImportTaskState,
 };
 use database_entity::dto::CollabParams;
 
@@ -37,6 +38,7 @@ use async_zip::base::read::stream::{Ready, ZipFileReader};
 use collab_importer::zip_tool::async_zip::async_unzip;
 use collab_importer::zip_tool::sync_zip::sync_unzip;
 
+use futures::future::Either;
 use futures::stream::FuturesUnordered;
 use futures::{stream, AsyncBufRead, AsyncReadExt, StreamExt};
 use infra::env_util::get_env_var;
@@ -51,6 +53,7 @@ use collab::core::collab::default_client_id;
 use database::pg_row::AFImportTask;
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
+use shared_entity::dto::import_dto::NotionImportProgress;
 use sqlx::types::chrono::{DateTime, TimeZone, Utc};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -888,6 +891,158 @@ fn buffer_size_from_content_length(content_length: Option<i64>) -> usize {
   }
 }
 
+fn notion_pages(roots: &[NotionPage]) -> impl Iterator<Item = &NotionPage> {
+  let mut stack: Vec<_> = roots.iter().rev().collect();
+  std::iter::from_fn(move || {
+    let page = stack.pop()?;
+    stack.extend(page.children.iter().rev());
+    Some(page)
+  })
+}
+
+/// Notion page ids are written into `view.extra` so a later import of the same
+/// export can recognise the pages that already reached this workspace. The
+/// importer falls back to the page name when the export name carries no id, and
+/// a name is not a stable key, so only the 32 hex character ids are used.
+const NOTION_ID_KEY: &str = "notion_id";
+
+fn notion_page_key(page: &NotionPage) -> Option<&str> {
+  page
+    .notion_id
+    .as_deref()
+    .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn notion_id_from_extra(extra: &str) -> Option<String> {
+  serde_json::from_str::<serde_json::Value>(extra)
+    .ok()?
+    .get(NOTION_ID_KEY)?
+    .as_str()
+    .map(str::to_string)
+}
+
+async fn read_pending_workspace_updates(
+  private_space: bool,
+  redis_client: &mut ConnectionManager,
+  workspace_id: &Uuid,
+) -> Result<Vec<StreamId>, ImportError> {
+  if !private_space {
+    return Ok(Vec::new());
+  }
+  let stream_key = UpdateStreamMessage::stream_key(workspace_id);
+  let reply: StreamReadReply = redis_client
+    .xread(&[&stream_key], &["0-0"])
+    .await
+    .map_err(|err| anyhow!("Failed to read workspace updates for import: {err}"))?;
+  Ok(reply.keys.into_iter().flat_map(|key| key.ids).collect())
+}
+
+async fn select_imported_notion_ids(
+  pg_pool: &PgPool,
+  s3_client: &Arc<dyn S3Client>,
+  workspace_id: &Uuid,
+  uid: i64,
+  pending_updates: &[StreamId],
+) -> Result<HashSet<String>, ImportError> {
+  let collab = get_encode_collab_from_bytes(
+    workspace_id,
+    workspace_id,
+    &CollabType::Folder,
+    pg_pool,
+    s3_client,
+  )
+  .await?;
+  let mut folder = Folder::from_collab_doc_state(
+    CollabOrigin::Server,
+    collab.into(),
+    &workspace_id.to_string(),
+    default_client_id(),
+  )
+  .map_err(|err| ImportError::CannotOpenWorkspace(err.to_string()))?;
+  // The stored snapshot can lag behind both earlier imports and deletions.
+  apply_pending_updates(&mut folder.collab, workspace_id, pending_updates)?;
+  Ok(active_notion_ids(&folder, &workspace_id.to_string(), uid))
+}
+
+fn active_notion_ids(folder: &Folder, workspace_id: &str, uid: i64) -> HashSet<String> {
+  let mut visited: HashSet<_> = folder
+    .get_all_trash_sections(uid)
+    .into_iter()
+    .map(|item| item.id)
+    .collect();
+  let txn = folder.collab.transact();
+  let views = &folder.body.views;
+  let mut pending = views.get_views_belong_to(&txn, workspace_id, uid);
+  let mut ids = HashSet::new();
+
+  // Walking from the workspace root skips both trashed subtrees and children
+  // left behind when their parent is permanently deleted.
+  while let Some(view) = pending.pop() {
+    if !visited.insert(view.id.clone()) {
+      continue;
+    }
+    ids.extend(view.extra.as_deref().and_then(notion_id_from_extra));
+    pending.extend(
+      views
+        .get_views_belong_to(&txn, &view.id, uid)
+        .into_iter()
+        .filter(|child| child.parent_view_id == view.id),
+    );
+  }
+  ids
+}
+
+fn prune_duplicate_views(
+  views: Vec<ParentChildViews>,
+  duplicates: &HashSet<String>,
+) -> Vec<ParentChildViews> {
+  views
+    .into_iter()
+    .flat_map(|mut view| {
+      view.children = prune_duplicate_views(view.children, duplicates);
+      if duplicates.contains(&view.view.id) {
+        // An already imported page is dropped, but its children stay: the export
+        // may have gained subpages since the previous import. They take over the
+        // parent of the page that was dropped.
+        let parent_view_id = view.view.parent_view_id;
+        for child in &mut view.children {
+          child.view.parent_view_id.clone_from(&parent_view_id);
+        }
+        view.children
+      } else {
+        vec![view]
+      }
+    })
+    .collect()
+}
+
+fn stamp_notion_ids(views: &mut [ParentChildViews], ids: &HashMap<String, String>) {
+  for view in views {
+    if let Some(notion_id) = ids.get(&view.view.id) {
+      let mut extra = view
+        .view
+        .extra
+        .as_deref()
+        .and_then(|extra| serde_json::from_str::<serde_json::Value>(extra).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+      extra[NOTION_ID_KEY] = serde_json::Value::String(notion_id.clone());
+      view.view.extra = serde_json::to_string(&extra).ok();
+    }
+    stamp_notion_ids(&mut view.children, ids);
+  }
+}
+
+async fn report_notion_import_progress(
+  pg_pool: &PgPool,
+  task_id: &Uuid,
+  progress: &NotionImportProgress,
+) {
+  if let Err(err) = update_notion_import_progress(pg_pool, task_id, progress).await {
+    warn!("[Import]: Could not report Notion import progress for {task_id}: {err}");
+  }
+}
+
 async fn process_unzip_file(
   import_task: &NotionImportTask,
   private_space: bool,
@@ -918,6 +1073,83 @@ async fn process_unzip_file(
     .await
     .map_err(ImportError::ImportCollabError)?;
   let has_directory_roots = imported.views().iter().any(|view| view.is_dir);
+  // Read pending updates before opening the snapshots so updates trimmed by a
+  // concurrent snapshot are still present in one of the two sources.
+  let pending = read_pending_workspace_updates(private_space, redis_client, &workspace_id).await?;
+  // Importing the same export twice should only add the pages that are new.
+  let already_imported = if private_space {
+    select_imported_notion_ids(
+      pg_pool,
+      s3_client,
+      &workspace_id,
+      import_task.uid,
+      &pending,
+    )
+    .await?
+  } else {
+    HashSet::new()
+  };
+  let mut duplicate_view_ids = HashSet::new();
+  let mut notion_ids_by_view_id = HashMap::new();
+  let mut skipped_pages = 0u32;
+  for page in notion_pages(imported.views()) {
+    let Some(notion_id) = notion_page_key(page) else {
+      continue;
+    };
+    if already_imported.contains(notion_id) {
+      duplicate_view_ids.insert(page.view_id.clone());
+      if page.notion_file.file_path().is_some() {
+        skipped_pages += 1;
+      }
+    } else {
+      notion_ids_by_view_id.insert(page.view_id.clone(), notion_id.to_string());
+    }
+  }
+  trace!(
+    "[Import]: {} already imported:{}, duplicates:{}, new ids:{}, skipped:{}",
+    import_task.workspace_id,
+    already_imported.len(),
+    duplicate_view_ids.len(),
+    notion_ids_by_view_id.len(),
+    skipped_pages
+  );
+  // Count source pages and databases, not generated wrappers or database rows.
+  let mut pending_pages: HashSet<_> = if private_space {
+    notion_pages(imported.views())
+      .filter(|page| page.notion_file.file_path().is_some())
+      .filter(|page| !duplicate_view_ids.contains(&page.view_id))
+      .map(|page| page.view_id.clone())
+      .collect()
+  } else {
+    HashSet::new()
+  };
+  let total_pages = pending_pages.len();
+  let mut progress = NotionImportProgress {
+    total: total_pages as u32,
+    ..Default::default()
+  };
+  if private_space && total_pages == 0 && skipped_pages > 0 {
+    // Every source page is already in this workspace. Report the result
+    // instead of adding an empty space.
+    progress.saving = true;
+    report_notion_import_progress(pg_pool, &import_task.task_id, &progress).await;
+    if let Err(err) = complete_import_task_with_summary(
+      pg_pool,
+      &import_task.task_id,
+      0,
+      skipped_pages,
+      0,
+      0,
+    )
+    .await
+    {
+      error!(
+        "Failed to update status of fully skipped Notion import {}: {err}",
+        import_task.task_id
+      );
+    }
+    return Ok(());
+  }
   let nested_views = imported.build_nested_views().await;
   trace!(
     "[Import]: {} imported nested views:{}",
@@ -929,15 +1161,15 @@ async fn process_unzip_file(
   let space_id = import_task.task_id;
   let space_view_id = space_id.to_string();
   let mut views = nested_views.into_inner();
-  let mut synthetic_view_id = None;
   if private_space {
     if !has_directory_roots {
       if let Some(wrapper) = views.pop() {
-        synthetic_view_id = Some(wrapper.view.id);
         views = wrapper.children;
       }
     }
     views = private_space_tree(import_task, views);
+    views = prune_duplicate_views(views, &duplicate_view_ids);
+    stamp_notion_ids(&mut views, &notion_ids_by_view_id);
     let document = Document::create(
       &space_view_id,
       default_document_data(&space_view_id),
@@ -961,10 +1193,39 @@ async fn process_unzip_file(
   let mut database_view_ids_by_database_id: HashMap<String, Vec<String>> = HashMap::new();
   let mut orphan_view_ids = HashSet::new();
 
-  // Collect all imported collabs and resources.
-  let mut stream = imported.into_collab_stream().await;
+  // The private path reports a source page before converting it. Legacy imports
+  // retain the importer stream, including its generated workspace wrapper.
+  let mut inputs = if private_space {
+    stream::iter(notion_pages(imported.views()).map(Either::Left)).left_stream()
+  } else {
+    imported
+      .into_collab_stream()
+      .await
+      .map(Either::Right)
+      .right_stream()
+  };
   let updated_at = Utc::now();
-  while let Some(imported_collab_info) = stream.next().await {
+  while let Some(input) = inputs.next().await {
+    let (imported_collab_info, source_page) = match input {
+      Either::Left(page) => {
+        let source_page = page.notion_file.file_path().is_some();
+        if duplicate_view_ids.contains(&page.view_id) {
+          // Already in this workspace: neither the page nor its attachments are
+          // imported again.
+          continue;
+        }
+        if source_page {
+          progress.current_page.clone_from(&page.notion_name);
+          report_notion_import_progress(pg_pool, &import_task.task_id, &progress).await;
+        }
+        // Match the importer stream: a failed page doesn't stop its siblings or children.
+        match page.build_imported_collab().await {
+          Ok(Some(info)) => (info, source_page),
+          _ => continue,
+        }
+      },
+      Either::Right(info) => (info, false),
+    };
     trace!(
       "[Import]: {} imported collab: {}",
       import_task.workspace_id,
@@ -975,12 +1236,18 @@ async fn process_unzip_file(
       imported_collab_info
         .imported_collabs
         .into_iter()
-        .filter(|collab| synthetic_view_id.as_deref() != Some(collab.object_id.as_str()))
-        .map(|imported_collab| CollabParams {
-          object_id: imported_collab.object_id.parse().unwrap(),
-          collab_type: imported_collab.collab_type,
-          encoded_collab_v1: Bytes::from(imported_collab.encoded_collab.encode_to_bytes().unwrap()),
-          updated_at: Some(updated_at),
+        .map(|imported_collab| {
+          if source_page {
+            pending_pages.remove(&imported_collab.object_id);
+          }
+          CollabParams {
+            object_id: imported_collab.object_id.parse().unwrap(),
+            collab_type: imported_collab.collab_type,
+            encoded_collab_v1: Bytes::from(
+              imported_collab.encoded_collab.encode_to_bytes().unwrap(),
+            ),
+            updated_at: Some(updated_at),
+          }
         })
         .collect::<Vec<_>>(),
     );
@@ -991,6 +1258,11 @@ async fn process_unzip_file(
         view_ids,
         row_document_ids,
       } => {
+        if source_page {
+          for view_id in &view_ids {
+            pending_pages.remove(view_id);
+          }
+        }
         database_view_ids_by_database_id.insert(database_id, view_ids);
         orphan_view_ids.extend(row_document_ids);
       },
@@ -998,6 +1270,16 @@ async fn process_unzip_file(
         // do nothing
       },
     }
+    let prepared = (total_pages - pending_pages.len()) as u32;
+    if prepared > progress.prepared {
+      progress.prepared = prepared;
+      progress.last_page = imported_collab_info.name;
+    }
+  }
+  if private_space {
+    progress.saving = true;
+    progress.current_page.clear();
+    report_notion_import_progress(pg_pool, &import_task.task_id, &progress).await;
   }
 
   let upload_resources = process_resources(resources).await;
@@ -1008,25 +1290,13 @@ async fn process_unzip_file(
     .map(|res| res.meta.clone())
     .collect::<Vec<_>>();
   let resource_count = upload_resources.len();
-  let remaining_resources = if private_space {
-    batch_upload_files_to_s3(&import_task.workspace_id, s3_client, upload_resources).await?;
+  let (remaining_resources, attachments) = if private_space {
+    let attachments =
+      batch_upload_files_to_s3(&import_task.workspace_id, s3_client, upload_resources).await;
     check_import_membership(pg_pool, import_task.uid, &workspace_id).await?;
-    Vec::new()
+    (Vec::new(), attachments)
   } else {
-    upload_resources
-  };
-
-  // Read pending updates before opening the snapshots so updates trimmed by a
-  // concurrent snapshot are still present in one of the two sources.
-  let pending = if private_space {
-    let stream_key = UpdateStreamMessage::stream_key(&workspace_id);
-    let reply: StreamReadReply = redis_client
-      .xread(&[&stream_key], &["0-0"])
-      .await
-      .map_err(|err| anyhow!("Failed to read workspace updates for import: {err}"))?;
-    reply.keys.into_iter().flat_map(|key| key.ids).collect()
-  } else {
-    Vec::new()
+    (upload_resources, 0)
   };
 
   // Open the workspace folder after staging the imported content.
@@ -1364,8 +1634,15 @@ async fn process_unzip_file(
       .query_async::<()>(redis_client)
       .await
       .map_err(|err| anyhow!("Failed to publish private Notion import: {err}"))?;
-    if let Err(err) =
-      update_import_task_status(&import_task.task_id, ImportTaskState::Completed, pg_pool).await
+    if let Err(err) = complete_import_task_with_summary(
+      pg_pool,
+      &import_task.task_id,
+      progress.prepared,
+      skipped_pages,
+      pending_pages.len() as u32,
+      attachments as u32,
+    )
+    .await
     {
       // The space is already visible. A failure to record its status must not
       // turn a successful import into a failure notification.
@@ -1379,9 +1656,7 @@ async fn process_unzip_file(
 
   // 9. after inserting all collabs, upload all files to S3
   trace!("[Import]: {} upload files to s3", import_task.workspace_id,);
-  batch_upload_files_to_s3(&import_task.workspace_id, s3_client, remaining_resources)
-    .await
-    .map_err(|err| ImportError::Internal(anyhow!("Failed to upload files to S3: {:?}", err)))?;
+  batch_upload_files_to_s3(&import_task.workspace_id, s3_client, remaining_resources).await;
   Ok(())
 }
 
@@ -1534,7 +1809,7 @@ async fn batch_upload_files_to_s3(
   workspace_id: &str,
   client: &Arc<dyn S3Client>,
   resources: Vec<UploadCollabResource>,
-) -> Result<(), anyhow::Error> {
+) -> usize {
   // Create a stream of upload tasks
   let upload_stream = stream::iter(resources.into_iter().map(|res| async move {
     match upload_file_to_s3(
@@ -1549,23 +1824,20 @@ async fn batch_upload_files_to_s3(
     {
       Ok(_) => {
         trace!("Successfully uploaded: {}", res);
-        Ok(())
+        Some((res.object_id, res.meta.file_id))
       },
       Err(e) => {
         error!("Failed to upload {}: {:?}", res, e);
-        Err(e)
+        None
       },
     }
   }))
   .buffer_unordered(5);
-  let results: Vec<_> = upload_stream.collect().await;
-  let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
-
-  if !errors.is_empty() {
-    error!("Some uploads failed: {:?}", errors);
-  }
-
-  Ok(())
+  upload_stream
+    .filter_map(|result| async { result })
+    .collect::<HashSet<_>>()
+    .await
+    .len()
 }
 
 async fn upload_file_to_s3(
@@ -1875,4 +2147,140 @@ fn collab_key(workspace_id: &Uuid, object_id: &Uuid) -> String {
 
 fn encode_collab_key<T: Display>(object_id: T) -> String {
   format!("encode_collab_v0:{}", object_id)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    active_notion_ids, default_client_id, notion_id_from_extra, prune_duplicate_views,
+    stamp_notion_ids, Collab, CollabOrigin, Folder, NOTION_ID_KEY,
+  };
+  use collab::core::collab::CollabOptions;
+  use collab_folder::hierarchy_builder::ParentChildViews;
+  use collab_folder::{FolderData, ViewLayout, Workspace};
+  use std::collections::{HashMap, HashSet};
+
+  fn view(id: &str, parent: &str) -> ParentChildViews {
+    ParentChildViews {
+      view: collab_folder::View::new(
+        id.to_string(),
+        parent.to_string(),
+        id.to_string(),
+        ViewLayout::Document,
+        Some(1),
+      ),
+      children: vec![],
+    }
+  }
+
+  fn nested(id: &str, parent: &str, children: Vec<ParentChildViews>) -> ParentChildViews {
+    let mut view = view(id, parent);
+    view.view.children = collab_folder::RepeatedViewIdentifier::new(
+      children
+        .iter()
+        .map(|child| collab_folder::ViewIdentifier {
+          id: child.view.id.clone(),
+        })
+        .collect(),
+    );
+    view.children = children;
+    view
+  }
+
+  #[test]
+  fn duplicate_pages_are_dropped_and_their_new_children_are_kept() {
+    let views = vec![nested(
+      "space",
+      "workspace",
+      vec![
+        nested("seen-page", "space", vec![view("new-subpage", "seen-page")]),
+        view("new-page", "space"),
+      ],
+    )];
+    let duplicates = HashSet::from(["seen-page".to_string()]);
+
+    let pruned = prune_duplicate_views(views, &duplicates);
+    let space = &pruned[0];
+    assert_eq!(space.view.id, "space");
+    let ids: Vec<_> = space
+      .children
+      .iter()
+      .map(|child| child.view.id.as_str())
+      .collect();
+    assert_eq!(ids, vec!["new-subpage", "new-page"]);
+    assert_eq!(space.children[0].view.parent_view_id, "space");
+  }
+
+  #[test]
+  fn dedupe_ignores_trashed_subtrees_and_children_of_permanently_deleted_views() {
+    let uid = 1;
+    let workspace_id = "workspace";
+    let workspace = Workspace::new(workspace_id.to_string(), "Workspace".to_string(), uid);
+    let collab = Collab::new_with_options(
+      CollabOrigin::Empty,
+      CollabOptions::new(workspace_id.to_string(), default_client_id()),
+    )
+    .unwrap();
+    let mut folder = Folder::create(collab, None, FolderData::new(uid, workspace));
+    let mut views = vec![nested(
+      "space",
+      workspace_id,
+      vec![
+        nested("parent", "space", vec![view("child", "parent")]),
+        view("live", "space"),
+      ],
+    )];
+    stamp_notion_ids(
+      &mut views,
+      &HashMap::from([
+        ("parent".to_string(), "notion-parent".to_string()),
+        ("child".to_string(), "notion-child".to_string()),
+        ("live".to_string(), "notion-live".to_string()),
+      ]),
+    );
+    folder.insert_nested_views(views, uid);
+
+    let all_ids = HashSet::from([
+      "notion-parent".to_string(),
+      "notion-child".to_string(),
+      "notion-live".to_string(),
+    ]);
+    let live_ids = HashSet::from(["notion-live".to_string()]);
+    assert_eq!(active_notion_ids(&folder, workspace_id, uid), all_ids);
+
+    folder.add_trash_view_ids(vec!["parent".to_string()], uid);
+    assert_eq!(active_notion_ids(&folder, workspace_id, uid), live_ids);
+    folder.delete_trash_view_ids(vec!["parent".to_string()], uid);
+    assert_eq!(active_notion_ids(&folder, workspace_id, uid), all_ids);
+
+    folder.add_trash_view_ids(vec!["space".to_string()], uid);
+    assert!(active_notion_ids(&folder, workspace_id, uid).is_empty());
+    folder.delete_trash_view_ids(vec!["space".to_string()], uid);
+    folder.delete_views(vec!["space"]);
+    assert!(folder.get_view("child", uid).is_some());
+    assert!(active_notion_ids(&folder, workspace_id, uid).is_empty());
+  }
+
+  #[test]
+  fn notion_id_is_merged_into_view_extra() {
+    let mut views = vec![view("page", "space")];
+    views[0].view.extra = Some(r#"{"is_space":false}"#.to_string());
+    let ids = HashMap::from([("page".to_string(), "0123456789abcdef0123456789abcdef".to_string())]);
+
+    stamp_notion_ids(&mut views, &ids);
+
+    let extra = views[0].view.extra.as_deref().unwrap();
+    assert_eq!(
+      notion_id_from_extra(extra).as_deref(),
+      Some("0123456789abcdef0123456789abcdef")
+    );
+    assert!(extra.contains("is_space"));
+    assert_eq!(NOTION_ID_KEY, "notion_id");
+  }
+
+  #[test]
+  fn extra_without_notion_id_is_ignored() {
+    assert!(notion_id_from_extra(r#"{"is_space":true}"#).is_none());
+    assert!(notion_id_from_extra("not json").is_none());
+  }
 }

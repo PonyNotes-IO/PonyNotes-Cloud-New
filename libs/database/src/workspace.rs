@@ -1764,6 +1764,47 @@ pub async fn update_import_task_status<'a, E: Executor<'a, Database = Postgres>>
   Ok(())
 }
 
+pub async fn update_notion_import_progress(
+  pg_pool: &PgPool,
+  task_id: &Uuid,
+  progress: &shared_entity::dto::import_dto::NotionImportProgress,
+) -> Result<(), AppError> {
+  sqlx::query(
+    "UPDATE af_import_task SET metadata = jsonb_set(metadata, '{progress}', $1) WHERE task_id = $2 AND status = $3",
+  )
+  .bind(sqlx::types::Json(progress))
+  .bind(task_id)
+  .bind(ImportTaskState::Pending as i16)
+  .execute(pg_pool)
+  .await?;
+  Ok(())
+}
+
+pub async fn complete_import_task_with_summary(
+  pg_pool: &PgPool,
+  task_id: &Uuid,
+  imported: u32,
+  skipped: u32,
+  failed: u32,
+  attachments: u32,
+) -> Result<(), AppError> {
+  let summary = shared_entity::dto::import_dto::ImportSummary {
+    imported,
+    skipped,
+    failed,
+    attachments,
+  };
+  sqlx::query(
+    "UPDATE af_import_task SET status = $1, metadata = jsonb_set(metadata, '{summary}', $2) WHERE task_id = $3",
+  )
+  .bind(ImportTaskState::Completed as i16)
+  .bind(sqlx::types::Json(summary))
+  .bind(task_id)
+  .execute(pg_pool)
+  .await?;
+  Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_import_task(
   uid: i64,

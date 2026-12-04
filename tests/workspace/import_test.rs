@@ -222,6 +222,38 @@ async fn import_notion_into_current_workspace_as_private_space() {
     .await
     .unwrap();
   wait_until_num_import_task_complete(&client, 1).await;
+  let import = client
+    .api_client
+    .get_import_list()
+    .await
+    .unwrap()
+    .tasks
+    .into_iter()
+    .find(|record| record.task_id == task.task_id)
+    .unwrap();
+  let summary = import
+    .summary
+    .expect("completed private import has a summary");
+  assert!(summary.imported >= 3);
+  assert_eq!(summary.skipped, 0);
+  assert_eq!(summary.failed, 0);
+  assert!(summary.attachments > 0);
+  let progress = import
+    .progress
+    .expect("worker reports measured Notion progress");
+  assert!(progress.saving);
+  assert!(progress.current_page.is_empty());
+  assert_eq!(progress.prepared, summary.imported);
+  assert_eq!(progress.total, summary.imported + summary.failed);
+  assert!(!progress.last_page.is_empty());
+  assert!(member
+    .api_client
+    .get_import_list()
+    .await
+    .unwrap()
+    .tasks
+    .iter()
+    .all(|record| record.task_id != task.task_id));
   assert_eq!(
     client.api_client.get_workspaces().await.unwrap().len(),
     original_workspaces

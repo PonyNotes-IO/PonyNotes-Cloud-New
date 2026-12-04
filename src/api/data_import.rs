@@ -172,6 +172,14 @@ async fn get_import_detail_handler(
           file_size: task.file_size as u64,
           created_at: task.created_at.timestamp(),
           status: task.status,
+          summary: task
+            .metadata
+            .get("summary")
+            .and_then(|summary| serde_json::from_value(summary.clone()).ok()),
+          progress: task
+            .metadata
+            .get("progress")
+            .and_then(|progress| serde_json::from_value(progress.clone()).ok()),
         })
         .collect::<Vec<_>>()
     })?;
