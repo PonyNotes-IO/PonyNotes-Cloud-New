@@ -1,6 +1,6 @@
 use crate::biz::authentication::jwt::Authorization;
 
-mod note_sync;
+pub(crate) mod note_sync;
 use crate::biz::subscription::ops::record_usage;
 use crate::state::AppState;
 use access_control::act::Action;
@@ -198,27 +198,55 @@ async fn knowledge(
         &payload,
       )
       .await?;
+      let workspace = library::uuid(&payload, "workspace_id")?;
       match payload["operation"].as_str() {
         Some("note_sync") => {
-          let access = &state.config.access_control;
           anyhow::ensure!(
-            access.is_enabled
-              && access.enable_collab_access_control
-              && access.enable_workspace_access_control
-              && access.enable_realtime_access_control,
+            note_sync::allowed(&state),
             "workspace sync requires document access control"
           );
           let source = sources.source(&payload).await?;
           let user = super::util::realtime_user_for_web_request(request.headers(), uid)?;
-          note_sync::start(state.clone(), user, &payload, source).await
+          note_sync::start(
+            &state,
+            user,
+            workspace,
+            library::uuid(&payload, "source_id")?,
+            source,
+          )
+          .await
+        },
+        Some("save") => {
+          let interval = note_sync::interval(&payload)?;
+          if interval.is_some() {
+            anyhow::ensure!(
+              note_sync::allowed(&state),
+              "workspace sync requires document access control"
+            );
+          }
+          let source_id = library::uuid(&payload, "source_id")?;
+          let mut result = sources.execute(&payload).await?;
+          if let Some(minutes) = interval {
+            note_sync::save_schedule(&state.pg_pool, workspace, uid, source_id, minutes).await?;
+          }
+          result["source"]["sync_interval_minutes"] =
+            json!(note_sync::schedule_minutes(&state.pg_pool, workspace, uid, source_id).await?);
+          Ok(result)
+        },
+        Some("delete") => {
+          let result = sources.execute(&payload).await?;
+          let id = library::uuid(&payload, "source_id")?;
+          note_sync::remove_schedule(&state.pg_pool, workspace, uid, id).await?;
+          Ok(result)
         },
         Some("list") => {
           let mut result = sources.execute(&payload).await?;
-          let workspace = library::uuid(&payload, "workspace_id")?;
           if let Some(sources) = result["sources"].as_array_mut() {
             for source in sources {
               let id = library::uuid(source, "id")?;
               source["note_sync"] = note_sync::status(&state, uid, workspace, id).await?;
+              source["sync_interval_minutes"] =
+                json!(note_sync::schedule_minutes(&state.pg_pool, workspace, uid, id).await?);
             }
           }
           Ok(result)

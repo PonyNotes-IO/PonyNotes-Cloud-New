@@ -1,10 +1,14 @@
+mod schedule;
+pub(crate) use schedule::run;
+pub(super) use schedule::{interval, remove_schedule, save_schedule, schedule_minutes};
+
 use crate::biz::collab::utils::get_latest_collab_document;
 use crate::biz::workspace::page_view::{
-  is_private_root_page, store_document_page, update_page_collab_data,
+  is_private_root_page, move_page_to_trash, store_document_page, update_page_collab_data,
 };
 use crate::state::AppState;
 use access_control::act::Action;
-use actix_web::web;
+
 use anyhow::{ensure, Result};
 use appflowy_collaborate::ws2::WorkspaceCollabInstanceCache;
 use collab::core::collab::default_client_id;
@@ -19,9 +23,8 @@ use collab_entity::CollabType;
 use collab_rt_entity::user::RealtimeUser;
 use database::collab::GetCollabOrigin;
 use database_entity::dto::CollabParams;
-use ponynotes_weknora::{
-  library::uuid,
-  note_source::{WorkspaceNote, WorkspaceNoteSource, WORKSPACE_SYNC_SNAPSHOT},
+use ponynotes_weknora::note_source::{
+  confirmed_removals, WorkspaceNote, WorkspaceNoteSource, WORKSPACE_SYNC_SNAPSHOT,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,6 +33,14 @@ use uuid::Uuid;
 
 // Keep the stored key for pages already imported by the Feishu MVP.
 const WORKSPACE_SYNC_REVISION: &str = "ponynotes_feishu_revision";
+
+pub(super) fn allowed(state: &AppState) -> bool {
+  let access = &state.config.access_control;
+  access.is_enabled
+    && access.enable_collab_access_control
+    && access.enable_workspace_access_control
+    && access.enable_realtime_access_control
+}
 
 pub(super) async fn status(
   state: &AppState,
@@ -58,13 +69,12 @@ pub(super) async fn status(
 }
 
 pub(super) async fn start(
-  state: web::Data<AppState>,
+  state: &AppState,
   user: RealtimeUser,
-  payload: &Value,
+  workspace: Uuid,
+  source_id: Uuid,
   source: WorkspaceNoteSource,
 ) -> Result<Value> {
-  let workspace = uuid(payload, "workspace_id")?;
-  let source_id = uuid(payload, "source_id")?;
   let uid = user.uid;
   let run = Uuid::new_v4();
   let started = sqlx::query(
@@ -73,7 +83,7 @@ pub(super) async fn start(
      WHERE af_weknora_note_sync.result IS NOT NULL OR af_weknora_note_sync.started_at <= now() - interval '12 minutes'",
   ).bind(workspace).bind(uid).bind(source_id).bind(run).execute(&state.pg_pool).await?;
   if started.rows_affected() > 0 {
-    // ponytail: this manual job survives closing the client. Cloud restarts require a retry.
+    let state = state.clone();
     actix_web::rt::spawn(async move {
       let mut result = match tokio::time::timeout(
         Duration::from_secs(600),
@@ -112,8 +122,15 @@ async fn sync(
   workspace: Uuid,
   source: WorkspaceNoteSource,
 ) -> Result<Value> {
-  source.refresh().await?;
+  let before = if source.sync_deletions() {
+    source.notes().await?
+  } else {
+    Vec::new()
+  };
+  let native_deleted = source.refresh().await?;
   let notes = source.notes().await?;
+  let removed = confirmed_removals(before, &notes, native_deleted);
+
   // ponytail: bound one manual run; use smaller selections for large sources.
   ensure!(notes.len() <= 100, "too many notes in one sync");
   let namespace = source.page_namespace(workspace, user.uid);
@@ -136,7 +153,17 @@ async fn sync(
       break;
     }
     let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
-    match save_note(state, &user, workspace, id, &note, markdown).await {
+    match save_note(
+      state,
+      &user,
+      workspace,
+      id,
+      &note,
+      markdown,
+      source.skip_existing(),
+    )
+    .await
+    {
       Ok(written) => {
         first_page.get_or_insert(id);
         if written {
@@ -148,16 +175,70 @@ async fn sync(
       Err(_) => failed += 1,
     }
   }
+  let mut deleted = 0;
+  if failed == 0 {
+    for note in removed {
+      if source.check_scope().await.is_err() {
+        failed += 1;
+        break;
+      }
+      let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
+      match trash_note(state, &user, workspace, id, &note.title).await {
+        Ok(true) => deleted += 1,
+        Ok(false) => (),
+        Err(_) => failed += 1,
+      }
+    }
+  }
   let status = if failed == 0 {
     "success"
-  } else if saved + unchanged == 0 {
+  } else if saved + unchanged + deleted == 0 {
     "failed"
   } else {
     "partial"
   };
   Ok(
-    json!({"status":status, "saved":saved, "unchanged":unchanged, "failed":failed, "view_id":first_page}),
+    json!({"status":status, "saved":saved, "unchanged":unchanged, "failed":failed, "deleted":deleted, "view_id":first_page}),
   )
+}
+
+async fn trash_note(
+  state: &AppState,
+  user: &RealtimeUser,
+  workspace: Uuid,
+  id: Uuid,
+  source_title: &str,
+) -> Result<bool> {
+  state
+    .workspace_access_control
+    .enforce_action(&user.uid, &workspace, Action::Write)
+    .await?;
+  let folder = state.ws_server.get_folder(workspace).await?;
+  let view_id = id.to_string();
+  if !is_private_root_page(&folder, user.uid, workspace, &view_id) {
+    return Ok(false);
+  }
+  let Some(view) = folder.get_view(&view_id, user.uid) else {
+    return Ok(false);
+  };
+  // Keep renamed notes and notes with nested pages; they may contain local work.
+  if view.name.chars().ne(source_title.chars().take(255)) || !view.children.items.is_empty() {
+    return Ok(false);
+  }
+  let document = get_latest_collab_document(
+    &state.collab_storage,
+    GetCollabOrigin::User { uid: user.uid },
+    workspace,
+    id,
+  )
+  .await?;
+  let root = document.data.clone();
+  let expected: Option<String> = root.get_with_txn(&document.transact(), WORKSPACE_SYNC_SNAPSHOT);
+  if expected.as_deref() != Some(digest_data(&document.get_document_data()?)?.as_str()) {
+    return Ok(false);
+  }
+  move_page_to_trash(state, user.clone(), workspace, &view_id).await?;
+  Ok(true)
 }
 
 async fn save_note(
@@ -167,6 +248,7 @@ async fn save_note(
   id: Uuid,
   note: &WorkspaceNote,
   markdown: String,
+  skip_existing: bool,
 ) -> Result<bool> {
   state
     .workspace_access_control
@@ -191,6 +273,9 @@ async fn save_note(
       is_private_root_page(&folder, user.uid, workspace, &id_string),
       "note left the private sidebar"
     );
+    if skip_existing {
+      return Ok(false);
+    }
     let document = get_latest_collab_document(
       &state.collab_storage,
       GetCollabOrigin::User { uid: user.uid },

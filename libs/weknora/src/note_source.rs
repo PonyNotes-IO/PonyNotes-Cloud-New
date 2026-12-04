@@ -7,7 +7,7 @@ use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use uuid::Uuid;
 
 // Keep the stored key for pages already imported by the Feishu MVP.
@@ -104,12 +104,22 @@ impl WorkspaceNoteSources {
     let workspace = uuid(payload, "workspace_id")?;
     session.can_write(&workspace.to_string())?;
     require(payload.get("base_id").is_none(), 400)?;
+    Self::for_owner(pool, client, workspace, session.uid).await
+  }
+
+  // The caller must check the owner's current workspace write permission.
+  pub async fn for_owner(
+    pool: &PgPool,
+    client: &Client,
+    workspace: Uuid,
+    user: Uuid,
+  ) -> Result<Self> {
     let mut connection = pool.acquire().await?;
     let (state, _) = load(&mut connection, false).await?;
     Ok(Self {
       client: client.clone(),
       key: text(&state["service"], "api_key")?.to_owned(),
-      staging: staging_id(workspace, session.uid).to_string(),
+      staging: staging_id(workspace, user).to_string(),
     })
   }
 
@@ -173,9 +183,6 @@ impl WorkspaceNoteSources {
       },
       Some("save") => {
         payload["sync_schedule"] = json!("");
-        payload["sync_mode"] = json!("incremental");
-        payload["conflict_strategy"] = json!("overwrite");
-        payload["sync_deletions"] = json!(false);
       },
       Some("list" | "resources" | "credentials" | "validate" | "delete") => (),
       _ => require(false, 400)?,
@@ -243,6 +250,7 @@ pub struct WorkspaceNoteSource {
   resources: Vec<Value>,
   projects: Value,
   base_url: Value,
+  policy: (Value, Value, Value),
 }
 
 pub struct WorkspaceNote {
@@ -279,6 +287,7 @@ impl WorkspaceNoteSource {
         400,
       )?;
     }
+    let policy = Self::policy(&source);
     Ok(Self {
       client,
       key,
@@ -288,7 +297,23 @@ impl WorkspaceNoteSource {
       resources,
       projects,
       base_url,
+      policy,
     })
+  }
+
+  fn policy(source: &Value) -> (Value, Value, Value) {
+    (
+      source["sync_mode"].clone(),
+      source["conflict_strategy"].clone(),
+      source["sync_deletions"].clone(),
+    )
+  }
+
+  pub fn sync_deletions(&self) -> bool {
+    self.policy.2 == true
+  }
+  pub fn skip_existing(&self) -> bool {
+    self.policy.1 == "skip"
   }
 
   pub fn page_namespace(&self, workspace: Uuid, uid: i64) -> Uuid {
@@ -311,7 +336,7 @@ impl WorkspaceNoteSource {
     .await
   }
 
-  pub async fn refresh(&self) -> Result<()> {
+  pub async fn refresh(&self) -> Result<u64> {
     let existing = self.call("logs").await?;
     let mut log = match existing["logs"].get(0) {
       Some(log) if log["status"] == "running" => log.clone(),
@@ -334,7 +359,8 @@ impl WorkspaceNoteSource {
       log["status"] == "success",
       "connector refresh did not finish successfully"
     );
-    self.check_scope().await
+    self.check_scope().await?;
+    Ok(log["items_deleted"].as_u64().unwrap_or(0))
   }
 
   pub async fn check_scope(&self) -> Result<()> {
@@ -352,7 +378,10 @@ impl WorkspaceNoteSource {
       403,
     )?;
     let resources = array(&current["config"]["resource_ids"])?;
-    require(resources == &self.resources, 409)?;
+    require(
+      resources == &self.resources && Self::policy(&current) == self.policy,
+      409,
+    )?;
     require(
       self.kind != "gitlab"
         || (current["config"]["settings"]["projects"] == self.projects
@@ -531,9 +560,46 @@ impl WorkspaceNoteSource {
   }
 }
 
+// A missing item alone is not proof of deletion (e.g. changed scope or a partial listing).
+pub fn confirmed_removals(
+  before: Vec<WorkspaceNote>,
+  after: &[WorkspaceNote],
+  native_deleted: u64,
+) -> Vec<WorkspaceNote> {
+  if native_deleted == 0 {
+    return Vec::new();
+  }
+  let present: HashSet<_> = after.iter().map(|note| note.external_id.as_str()).collect();
+  let missing: Vec<_> = before
+    .into_iter()
+    .filter(|note| !present.contains(note.external_id.as_str()))
+    .collect();
+  if missing.len() as u64 != native_deleted || missing.len() > 100 {
+    return Vec::new();
+  }
+  missing
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn confirms_deletion_only_when_successful_connector_count_matches_scope() {
+    let note = |id: &str| WorkspaceNote {
+      external_id: id.to_owned(),
+      title: id.to_owned(),
+      source_link: None,
+      knowledge_id: Uuid::nil(),
+      plain_text: false,
+    };
+    let before = || vec![note("kept"), note("removed")];
+    let after = [note("kept")];
+    assert!(confirmed_removals(before(), &after, 0).is_empty());
+    assert!(confirmed_removals(before(), &after, 2).is_empty());
+    let confirmed = confirmed_removals(before(), &after, 1);
+    assert_eq!(confirmed[0].external_id, "removed");
+  }
 
   #[test]
   fn workspace_sync_staging_is_scoped_by_workspace_and_user() {
@@ -557,6 +623,7 @@ mod tests {
       resources: vec![json!("selected")],
       projects: Value::Null,
       base_url: Value::Null,
+      policy: (Value::Null, Value::Null, Value::Null),
     };
     let doc = json!({"knowledge_base_id":"base", "file_name":"A.md", "metadata": {
       "datasource_id":source_id, "obj_type":"docx", "node_token":"node123", "external_id":"node123", "source_resource_id":"selected"}});
@@ -635,6 +702,7 @@ mod tests {
       resources: vec![json!("group/project")],
       projects: payload["settings"]["projects"].clone(),
       base_url: json!("https://gitlab.com"),
+      policy: (Value::Null, Value::Null, Value::Null),
     };
     let doc = json!({"knowledge_base_id":"base", "id":Uuid::new_v4(),
       "file_name":"project-main/docs/Guide.md", "title":"Parsed heading", "metadata": {
@@ -706,6 +774,10 @@ mod tests {
     let scope = json!({"base_url":"https://gitlab.com", "projects":[{"project_id":"42", "ref":"main", "paths":["docs"]}]});
     let source = json!({"id":sid,"knowledge_base_id":staging,"name":"GitLab docs","type":"gitlab",
       "status":"paused", "config":{"resource_ids":["42"],"settings":scope,"credentials":{"access_token":"secret"}}});
+    let mut configured = source.clone();
+    configured["sync_mode"] = json!("full");
+    configured["conflict_strategy"] = json!("skip");
+    configured["sync_deletions"] = json!(true);
     let base = json!({"data":{"id":staging,"name":STAGING_NAME,"indexing_strategy":{
       "vector_enabled":false,"keyword_enabled":false,"wiki_enabled":false,"graph_enabled":false}}});
     let mut changed = source.clone();
@@ -751,6 +823,8 @@ mod tests {
       (format!("GET {path} "), 200, source.clone()),
       (format!("GET {path} "), 200, source),
       (format!("PUT {path}/credentials "), 200, json!({})),
+      (format!("GET {path} "), 200, configured.clone()),
+      (format!("PATCH {path}/sync-settings "), 200, configured),
     ]);
     let sources = WorkspaceNoteSources {
       client,
@@ -799,6 +873,17 @@ mod tests {
       sources.execute(&credentials).await.unwrap(),
       json!({"updated":true})
     );
+    let saved = sources
+      .execute(&json!({
+        "operation":"save", "source_id":sid, "resource_ids":["42"],
+        "sync_interval_minutes":30, "sync_schedule":"must not be forwarded",
+        "sync_mode":"full", "conflict_strategy":"skip", "sync_deletions":true,
+      }))
+      .await
+      .unwrap();
+    assert_eq!(saved["source"]["sync_mode"], "full");
+    assert_eq!(saved["source"]["conflict_strategy"], "skip");
+    assert_eq!(saved["source"]["sync_deletions"], true);
     task.join().unwrap();
     let requests = requests.lock().unwrap();
     let config = &requests
@@ -808,5 +893,15 @@ mod tests {
       .1["config"];
     assert_eq!(config["settings"], scope);
     assert_eq!(config["resource_ids"], json!(["42"]));
+    let policy = &requests
+      .iter()
+      .find(|r| r.0.starts_with("PATCH "))
+      .unwrap()
+      .1;
+    assert_eq!(
+      policy,
+      &json!({"resource_ids":["42"],"sync_schedule":"",
+      "sync_mode":"full","conflict_strategy":"skip","sync_deletions":true})
+    );
   }
 }

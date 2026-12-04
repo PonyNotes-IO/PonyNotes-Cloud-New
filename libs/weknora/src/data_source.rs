@@ -337,6 +337,12 @@ pub(crate) async fn execute(
   if operation == "save" {
     let config = config(payload)?;
     require(!array(&config["resource_ids"])?.is_empty(), 400)?;
+    if payload.get("sync_interval_minutes").is_some() && source["type"] == "gitlab" {
+      require(
+        config["resource_ids"] == source["config"]["resource_ids"],
+        400,
+      )?;
+    }
     let schedule = payload.get("sync_schedule").cloned().unwrap_or(json!(""));
     require(
       schedule.as_str().is_some_and(|s| s.chars().count() <= 100)
