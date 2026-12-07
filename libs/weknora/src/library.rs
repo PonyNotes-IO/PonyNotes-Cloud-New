@@ -26,6 +26,7 @@ pub const ACTIONS: &[&str] = &[
   "regenerate_summary",
   "sources",
   "wiki",
+  "wiki_graph",
   "wiki_page",
   "wiki_enable",
   "wiki_create_folder",
@@ -766,7 +767,7 @@ pub(crate) async fn read(
     )
     .await;
   }
-  if matches!(action, "wiki" | "wiki_page") {
+  if matches!(action, "wiki" | "wiki_page" | "wiki_graph") {
     return wiki(
       client,
       key,
@@ -1368,6 +1369,66 @@ async fn wiki(
     );
   }
   pages.retain(readable);
+  if action == "wiki_graph" {
+    let subjects = pages
+      .iter()
+      .map(|page| {
+        Ok((
+          text(page, "slug")?,
+          json!({
+            "id":page["slug"], "title":page["title"], "page_type":page["page_type"]
+          }),
+        ))
+      })
+      .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    let search_pages = subjects.values().collect::<Vec<_>>();
+    let center = payload
+      .get("center")
+      .map(|_| text(payload, "center"))
+      .transpose()?;
+    let mut query = reqwest::Url::parse("http://internal/")?;
+    if let Some(slug) = center {
+      require(subjects.contains_key(slug), 404)?;
+      query
+        .query_pairs_mut()
+        .append_pair("mode", "ego")
+        .append_pair("center", slug);
+    } else {
+      query.query_pairs_mut().append_pair("mode", "overview");
+    }
+    if subjects.is_empty() {
+      return Ok(json!({"status":status,"pages":[],"nodes":[],"edges":[]}));
+    }
+    query.query_pairs_mut().append_pair("limit", "500");
+    let graph = client
+      .weknora(
+        key,
+        &format!("knowledgebase/{kb}/wiki/graph?{}", query.query().unwrap()),
+        Method::GET,
+        None,
+      )
+      .await?;
+    let nodes = array(&graph["nodes"])?
+      .iter()
+      .filter_map(|node| subjects.get(node["slug"].as_str()?))
+      .collect::<Vec<_>>();
+    let ids = nodes
+      .iter()
+      .filter_map(|node| node["id"].as_str())
+      .collect::<HashSet<_>>();
+    let edges = array(&graph["edges"])?
+      .iter()
+      .filter(|edge| {
+        ["source", "target"]
+          .iter()
+          .all(|key| edge[*key].as_str().is_some_and(|slug| ids.contains(slug)))
+      })
+      .map(|edge| json!({"source":edge["source"],"target":edge["target"]}))
+      .collect::<Vec<_>>();
+    return Ok(
+      json!({"status":status,"pages":search_pages,"nodes":nodes,"edges":edges,"center":center}),
+    );
+  }
   let slugs = pages
     .iter()
     .map(|p| text(p, "slug").map(str::to_owned))
