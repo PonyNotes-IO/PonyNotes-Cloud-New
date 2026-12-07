@@ -4,7 +4,7 @@ use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const ACTIONS: &[&str] = &[
@@ -28,6 +28,8 @@ pub const ACTIONS: &[&str] = &[
   "wiki",
   "wiki_page",
   "wiki_enable",
+  "wiki_create_folder",
+  "wiki_create_page",
   "gallery",
   "gallery_image",
   "search",
@@ -647,6 +649,8 @@ pub(crate) async fn read(
       | "data_source"
       | "save_answer"
       | "wiki_enable"
+      | "wiki_create_folder"
+      | "wiki_create_page"
       | "regenerate_summary"
   );
   if requires_write {
@@ -670,6 +674,9 @@ pub(crate) async fn read(
   }
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
+  if matches!(action, "wiki_create_folder" | "wiki_create_page") {
+    return create_wiki_item(client, key, kb, action, payload).await;
+  }
   if action == "save_answer" {
     let title = payload["title"].as_str().unwrap_or_default().trim();
     let content = payload["content"].as_str().unwrap_or_default().trim();
@@ -1030,6 +1037,126 @@ pub(crate) fn wiki_readable(page: &Value, kb: &str, allowed: &HashSet<String>) -
     })
 }
 
+fn wiki_manual_signature(key: &str, kb: &str, page: &Value) -> hmac::Hmac<sha2::Sha256> {
+  use hmac::Mac;
+  let mut signature = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+  signature.update(
+    json!([
+      "PonyNotes Wiki manual page",
+      kb,
+      page["slug"],
+      page["title"],
+      page["content"],
+      page["page_type"],
+      page["summary"].as_str().unwrap_or("")
+    ])
+    .to_string()
+    .as_bytes(),
+  );
+  signature
+}
+
+fn wiki_manual_readable(page: &Value, key: &str, kb: &str, slug: &str) -> bool {
+  use hmac::Mac;
+  let signature = page["page_metadata"]["ponynotes_manual"].as_array();
+  let bytes = signature.and_then(|values| {
+    (values.len() == 32).then_some(())?;
+    values
+      .iter()
+      .map(|byte| u8::try_from(byte.as_u64()?).ok())
+      .collect::<Option<Vec<_>>>()
+  });
+  page["knowledge_base_id"] == kb
+    && page["slug"] == slug
+    && page["status"] == "published"
+    && matches!(page["page_type"].as_str(), Some("concept" | "summary"))
+    && (page["source_refs"].is_null() || page["source_refs"].as_array().is_some_and(Vec::is_empty))
+    && bytes.is_some_and(|bytes| {
+      wiki_manual_signature(key, kb, page)
+        .verify_slice(&bytes)
+        .is_ok()
+    })
+}
+
+async fn create_wiki_item(
+  client: &Client,
+  key: &str,
+  kb: &str,
+  action: &str,
+  payload: &Value,
+) -> Result<Value> {
+  use hmac::Mac;
+  let title = payload["title"].as_str().unwrap_or_default().trim();
+  require(
+    (1..=100).contains(&title.chars().count()) && !title.chars().any(char::is_control),
+    400,
+  )?;
+  let prefix = format!("knowledgebase/{kb}/wiki");
+  if action == "wiki_create_folder" {
+    require(
+      !title.contains(['/', '\\', '｜', '|', '／']) && !matches!(title, "." | ".."),
+      400,
+    )?;
+    let folder = client
+      .weknora(
+        key,
+        &format!("{prefix}/folders"),
+        Method::POST,
+        Some(&json!({"name":title, "parent_id":""})),
+      )
+      .await?;
+    ensure!(
+      folder["knowledge_base_id"] == kb,
+      "wiki folder knowledge base mismatch"
+    );
+    return Ok(json!({"id":text(&folder, "id")?}));
+  }
+  let slug = format!("manual/{}", uuid(payload, "request_id")?);
+  let page_type = payload["page_type"].as_str().unwrap_or("concept");
+  require(matches!(page_type, "concept" | "summary"), 400)?;
+  let content = payload["content"]
+    .as_str()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  require(content.chars().count() <= 200_000, 413)?;
+  // Sign the Markdown as WeKnora v0.9.0 stores it, without internal citation handles.
+  static CHUNK_HANDLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"[ \t]*\[c[0-9]{3,}(?:[\t\n\x0C\r ]*[,;][\t\n\x0C\r ]*c[0-9]{3,})*\]")
+      .unwrap()
+  });
+  let content = CHUNK_HANDLES.replace_all(content, "");
+  let page_path = format!("{prefix}/pages/{slug}");
+  let page = match client.weknora(key, &page_path, Method::GET, None).await {
+    Ok(existing) => existing,
+    Err(error) if not_found(&error) => {
+      let mut body = json!({"slug":slug,"title":title,"content":content,"page_type":page_type,
+        "status":"published"});
+      let signature = wiki_manual_signature(key, kb, &body)
+        .finalize()
+        .into_bytes();
+      body["page_metadata"] = json!({"ponynotes_manual":signature.as_slice()});
+      match client
+        .weknora(key, &format!("{prefix}/pages"), Method::POST, Some(&body))
+        .await
+      {
+        Ok(created) => created,
+        Err(error) => client
+          .weknora(key, &page_path, Method::GET, None)
+          .await
+          .or(Err(error))?,
+      }
+    },
+    Err(error) => return Err(error),
+  };
+  require(
+    wiki_manual_readable(&page, key, kb, &slug)
+      && page["title"] == title
+      && page["content"] == content.as_ref()
+      && page["page_type"] == page_type,
+    409,
+  )?;
+  Ok(json!({"id":slug}))
+}
+
 fn wiki_has_model(base: &Value) -> bool {
   [
     &base["wiki_config"]["synthesis_model_id"],
@@ -1133,19 +1260,28 @@ async fn wiki(
   };
   if !enabled {
     require(action != "wiki_page", 404)?;
-    return Ok(with_document(json!({"pages":[],"status":status})));
+    return Ok(with_document(
+      json!({"pages":[],"status":status,"wiki_enabled":false}),
+    ));
   }
-  let allowed = client
-    .entries(key, kb)
-    .await?
+  let entries = client.entries(key, kb).await?;
+  let sources = entries
     .iter()
-    .filter(|e| entry_source(e, kb, wid, uid, visible).is_some())
-    .map(|e| text(e, "id").map(str::to_owned))
-    .collect::<Result<HashSet<_>>>()?;
+    .filter_map(|entry| entry_source(entry, kb, wid, uid, visible).map(|source| (entry, source)))
+    .map(|(entry, source)| Ok((text(entry, "id")?.to_owned(), source)))
+    .collect::<Result<HashMap<_, _>>>()?;
+  let allowed = sources.keys().cloned().collect::<HashSet<_>>();
   if let Some(id) = &document {
     require(allowed.contains(id), 403)?;
   }
   let readable = |page: &Value| {
+    if document.is_none()
+      && page["slug"].as_str().is_some_and(|slug| {
+        slug.starts_with("manual/") && wiki_manual_readable(page, key, kb, slug)
+      })
+    {
+      return true;
+    }
     wiki_readable(page, kb, &allowed)
       && document.as_deref().is_none_or(|id| {
         page["source_refs"]
@@ -1176,9 +1312,30 @@ async fn wiki(
       .await?;
     require(readable(&page), 403)?;
     let content = page["content"].as_str().unwrap_or("");
-    return Ok(with_document(
-      json!({"title":page["title"],"content":content.chars().take(200000).collect::<String>(),"truncated":content.chars().count()>200000}),
-    ));
+    let mut seen = HashSet::new();
+    let references = page["source_refs"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .filter_map(wiki_source_id)
+      .filter(|id| seen.insert(*id))
+      .filter_map(|id| {
+        sources
+          .get(id)
+          .map(|source| json!({"id":id,"title":source["title"]}))
+      })
+      .collect::<Vec<_>>();
+    return Ok(with_document(json!({
+      "title":page["title"],
+      "page_type":page["page_type"],
+      "version":page["version"],
+      "aliases":page["aliases"],
+      "updated_at":page["updated_at"],
+      "summary":page["summary"],
+      "sources":references,
+      "content":content.chars().take(200000).collect::<String>(),
+      "truncated":content.chars().count()>200000
+    })));
   }
   let mut pages = Vec::new();
   let mut seen = HashSet::new();
@@ -1215,10 +1372,47 @@ async fn wiki(
     .iter()
     .map(|p| text(p, "slug").map(str::to_owned))
     .collect::<Result<HashSet<_>>>()?;
-  let pages = pages.iter().map(|p| json!({"id":p["slug"],"title":p["title"],
-    "summary":p["summary"].as_str().unwrap_or(""),"status":p["status"].as_str().unwrap_or(""),
-    "out_links":p["out_links"].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(|s| slugs.contains(s))).collect::<Vec<_>>()})).collect::<Vec<_>>();
-  Ok(with_document(json!({"pages":pages,"status":status})))
+  let pages = pages
+    .iter()
+    .map(|page| {
+      let links = page["out_links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v.as_str().is_some_and(|s| slugs.contains(s)))
+        .collect::<Vec<_>>();
+      json!({
+        "id": page["slug"],
+        "title": page["title"],
+        "page_type": page["page_type"],
+        "category_path": page["category_path"],
+        "summary": page["summary"].as_str().unwrap_or(""),
+        "updated_at": page["updated_at"],
+        "status": page["status"].as_str().unwrap_or(""),
+        "out_links": links,
+      })
+    })
+    .collect::<Vec<_>>();
+  let mut result = json!({"pages":pages,"status":status,"wiki_enabled":true});
+  if document.is_none() && payload["include_folders"] == true {
+    let response = client
+      .weknora(
+        key,
+        &format!(
+          "knowledgebase/{kb}/wiki/folders?page_types=entity,concept,synthesis,comparison,summary"
+        ),
+        Method::GET,
+        None,
+      )
+      .await?;
+    // Derive nonempty folders and their counts from readable pages only.
+    result["empty_folders"] = json!(array(&response["folders"])?
+      .iter()
+      .filter(|folder| folder["knowledge_base_id"] == kb && folder["page_count"] == 0)
+      .filter_map(|folder| folder["name"].as_str())
+      .collect::<Vec<_>>());
+  }
+  Ok(with_document(result))
 }
 
 #[cfg(test)]

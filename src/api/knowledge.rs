@@ -15,7 +15,7 @@ pub fn knowledge_scope() -> Scope {
   web::scope("/api/knowledge")
     .app_data(web::JsonConfig::default().limit(16384))
     .service(
-      web::resource("/{action:save_answer|save_manual}")
+      web::resource("/{action:save_answer|save_manual|wiki_create_page}")
         .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
         .route(web::post().to(knowledge)),
     )
@@ -161,6 +161,8 @@ async fn knowledge(
         | "data_source"
         | "workspace_sync"
         | "wiki_enable"
+        | "wiki_create_folder"
+        | "wiki_create_page"
         | "model_save"
         | "model_delete"
         | "model_bind"

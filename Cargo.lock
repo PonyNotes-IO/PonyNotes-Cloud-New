@@ -5494,6 +5494,7 @@ dependencies = [
  "anyhow",
  "hmac",
  "jsonwebtoken",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
