@@ -34,6 +34,37 @@ use uuid::Uuid;
 // Keep the stored key for pages already imported by the Feishu MVP.
 const WORKSPACE_SYNC_REVISION: &str = "ponynotes_feishu_revision";
 
+#[derive(Debug)]
+enum NoteSyncConflict {
+  InTrash,
+  Moved,
+  LocalEdit,
+}
+
+impl NoteSyncConflict {
+  fn code(&self) -> &'static str {
+    match self {
+      Self::InTrash => "in_trash",
+      Self::Moved => "moved",
+      Self::LocalEdit => "local_edit",
+    }
+  }
+}
+
+impl std::fmt::Display for NoteSyncConflict {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.code())
+  }
+}
+
+impl std::error::Error for NoteSyncConflict {}
+
+fn save_failure_reason(error: &anyhow::Error) -> &'static str {
+  error
+    .downcast_ref::<NoteSyncConflict>()
+    .map_or("save_failed", NoteSyncConflict::code)
+}
+
 pub(super) fn allowed(state: &AppState) -> bool {
   let access = &state.config.access_control;
   access.is_enabled
@@ -137,19 +168,31 @@ async fn sync(
   let mut first_page = None;
   let mut saved = 0;
   let mut unchanged = 0;
-  let mut failed = 0;
+  let mut issues = Vec::new();
+  let issue = |note: &WorkspaceNote, reason: &str| {
+    let title: String = note.title.chars().take(255).collect();
+    json!({"title": title, "reason": reason})
+  };
   let mut notes = notes.into_iter();
   while let Some(note) = notes.next() {
     if source.check_scope().await.is_err() {
-      failed += 1 + notes.len();
+      issues.extend(
+        std::iter::once(note)
+          .chain(notes)
+          .map(|note| issue(&note, "scope_unavailable")),
+      );
       break;
     }
     let Ok(markdown) = source.markdown(&note).await else {
-      failed += 1;
+      issues.push(issue(&note, "read_failed"));
       continue;
     };
     if source.check_scope().await.is_err() {
-      failed += 1 + notes.len();
+      issues.extend(
+        std::iter::once(note)
+          .chain(notes)
+          .map(|note| issue(&note, "scope_unavailable")),
+      );
       break;
     }
     let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
@@ -172,25 +215,25 @@ async fn sync(
           unchanged += 1;
         }
       },
-      Err(_) => failed += 1,
+      Err(error) => issues.push(issue(&note, save_failure_reason(&error))),
     }
   }
   let mut deleted = 0;
-  if failed == 0 {
+  if issues.is_empty() {
     for note in removed {
       if source.check_scope().await.is_err() {
-        failed += 1;
+        issues.push(issue(&note, "scope_unavailable"));
         break;
       }
       let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
       match trash_note(state, &user, workspace, id, &note.title).await {
         Ok(true) => deleted += 1,
         Ok(false) => (),
-        Err(_) => failed += 1,
+        Err(_) => issues.push(issue(&note, "trash_failed")),
       }
     }
   }
-  let status = if failed == 0 {
+  let status = if issues.is_empty() {
     "success"
   } else if saved + unchanged + deleted == 0 {
     "failed"
@@ -198,7 +241,7 @@ async fn sync(
     "partial"
   };
   Ok(
-    json!({"status":status, "saved":saved, "unchanged":unchanged, "failed":failed, "deleted":deleted, "view_id":first_page}),
+    json!({"status":status, "saved":saved, "unchanged":unchanged, "failed":issues.len(), "issues":issues, "deleted":deleted, "view_id":first_page}),
   )
 }
 
@@ -261,7 +304,7 @@ async fn save_note(
       .get_all_trash_sections(user.uid)
       .iter()
       .any(|item| item.id == id_string),
-    "note is in trash"
+    NoteSyncConflict::InTrash
   );
   let original = match &note.source_link {
     Some(link) => format!("{link}\n\n{markdown}"),
@@ -271,7 +314,7 @@ async fn save_note(
   if folder.get_view(&id_string, user.uid).is_some() {
     ensure!(
       is_private_root_page(&folder, user.uid, workspace, &id_string),
-      "note left the private sidebar"
+      NoteSyncConflict::Moved
     );
     if skip_existing {
       return Ok(false);
@@ -337,19 +380,19 @@ fn refresh_document(
   let (mut collab, mut body) = document.split();
   let root = collab.data.clone();
   let mut txn = collab.transact_mut();
-  let expected: String = root
-    .get_with_txn(&txn, WORKSPACE_SYNC_SNAPSHOT)
-    .unwrap_or_default();
-  ensure!(
-    expected == digest_data(&body.get_document_data(&txn)?)?,
-    "note was edited locally"
-  );
   let previous: String = root
     .get_with_txn(&txn, WORKSPACE_SYNC_REVISION)
     .unwrap_or_default();
   if revision == previous {
     return Ok(None);
   }
+  let expected: String = root
+    .get_with_txn(&txn, WORKSPACE_SYNC_SNAPSHOT)
+    .unwrap_or_default();
+  ensure!(
+    expected == digest_data(&body.get_document_data(&txn)?)?,
+    NoteSyncConflict::LocalEdit
+  );
   body.reset_with_data(&mut txn, Some(parse(id, markdown)?))?;
   let hash = digest_data(&body.get_document_data(&txn)?)?;
   root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, hash);
@@ -480,6 +523,14 @@ mod tests {
       .id
       .clone();
     edited.delete_block(&first).unwrap();
-    assert!(refresh_document(edited, id, changed.into(), digest(changed)).is_err());
+    assert!(
+      refresh_document(edited, id, original.into(), digest(original))
+        .unwrap()
+        .is_none()
+    );
+    let mut edited = open();
+    edited.delete_block(&first).unwrap();
+    let error = refresh_document(edited, id, changed.into(), digest(changed)).unwrap_err();
+    assert_eq!(save_failure_reason(&error), "local_edit");
   }
 }
