@@ -114,7 +114,7 @@ fn failure(status: u16) -> HttpResponse {
     409 => "操作冲突，请刷新知识库状态后重试。",
     413 => "内容超过大小限制。",
     415 => "暂不支持此文件格式。",
-    422 => "请先为知识库配置 Wiki 生成模型。",
+    422 => "请先为知识库配置生成模型。",
     _ => "知识库暂时不可用，请稍后重试。",
   };
   HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap())
@@ -155,6 +155,7 @@ async fn knowledge(
         | "import_notes"
         | "manual_edit"
         | "save_manual"
+        | "regenerate_summary"
         | "import_url"
         | "web_import_options"
         | "data_source"

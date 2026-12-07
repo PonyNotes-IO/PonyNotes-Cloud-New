@@ -23,6 +23,7 @@ pub const ACTIONS: &[&str] = &[
   "delete",
   "documents",
   "document",
+  "regenerate_summary",
   "sources",
   "wiki",
   "wiki_page",
@@ -254,6 +255,22 @@ pub async fn execute(
   }
   if matches!(action, "rename" | "icon" | "delete") {
     return manage_base(pool, client, session, action, payload).await;
+  }
+  if action == "regenerate_summary" {
+    session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
+    let id = uuid(payload, "document_id")?;
+    let mut tx = pool.begin().await?;
+    // The native refresh enqueues a new job on every POST, even if one is already pending.
+    let locked: bool =
+      sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("summary:{id}"))
+        .fetch_one(&mut *tx)
+        .await?;
+    require(locked, 409)?;
+    let (state, config) = load(&mut tx, false).await?;
+    let result = read(client, session, token, action, payload, &state, &config).await?;
+    tx.commit().await?;
+    return Ok(result);
   }
   if matches!(action, "visibility" | "favorite") {
     let wid = uuid(payload, "workspace_id")?.to_string();
@@ -623,10 +640,16 @@ pub(crate) async fn read(
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
   let (info, mapping) = read_base(session, &wid, &bid, state, config)?;
-  if matches!(
+  let requires_write = matches!(
     action,
-    "web_import_options" | "import_url" | "data_source" | "save_answer" | "wiki_enable"
-  ) {
+    "web_import_options"
+      | "import_url"
+      | "data_source"
+      | "save_answer"
+      | "wiki_enable"
+      | "regenerate_summary"
+  );
+  if requires_write {
     session.can_write(&wid)?;
   }
   if matches!(action, "data_source" | "save_answer" | "wiki_enable") {
@@ -639,13 +662,7 @@ pub(crate) async fn read(
     require((1..=2000).contains(&query.trim().chars().count()), 400)?;
   }
   if mapping["ready"] != true {
-    require(
-      !matches!(
-        action,
-        "web_import_options" | "import_url" | "data_source" | "save_answer" | "wiki_enable"
-      ),
-      503,
-    )?;
+    require(!requires_write, 503)?;
     if action == "search" {
       return Ok(json!({"sources":[],"status":"awaiting_sync"}));
     }
@@ -756,7 +773,7 @@ pub(crate) async fn read(
     )
     .await;
   }
-  if action == "document" {
+  if matches!(action, "document" | "regenerate_summary") {
     let id = uuid(payload, "document_id")?;
     let response = client
       .weknora(key, &format!("knowledge/{id}"), Method::GET, None)
@@ -764,9 +781,35 @@ pub(crate) async fn read(
     let entry = &response["data"];
     let mut source =
       entry_source(entry, kb, &wid, &uid, &visible).ok_or_else(|| anyhow!(Rejected(403)))?;
+    require(entry["id"] == id.to_string(), 403)?;
+    if action == "regenerate_summary" {
+      require(entry["parse_status"] == "completed", 409)?;
+      if !matches!(
+        entry["summary_status"].as_str(),
+        Some("pending" | "processing")
+      ) {
+        let base = client
+          .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
+          .await?;
+        require(
+          base["data"]["summary_model_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty()),
+          422,
+        )?;
+        client
+          .weknora(
+            key,
+            &format!("knowledge/{id}/regenerate-summary"),
+            Method::POST,
+            None,
+          )
+          .await?;
+      }
+      return Ok(json!({"document_id":id}));
+    }
     if let Some(page) = payload.get("chunks_page") {
       let id = id.to_string();
-      require(entry["id"] == id, 403)?;
       let page = page
         .as_u64()
         .filter(|page| (1..=u32::MAX as u64).contains(page))
@@ -801,10 +844,10 @@ pub(crate) async fn read(
       source[field] = entry[field].clone();
     }
     source["status"] = entry["parse_status"].clone();
+    source["can_generate_summary"] =
+      json!(info["can_write"] == true && entry["parse_status"] == "completed");
     source["can_edit"] = json!(
-      workspace_can_write(session.workspace(&wid)?)
-        && crate::content::editable_manual(entry)
-        && entry["id"] == id.to_string()
+      workspace_can_write(session.workspace(&wid)?) && crate::content::editable_manual(entry)
     );
     source["summary"] = entry["description"].clone();
     source["custom_metadata"] = entry["custom_metadata"].clone();
@@ -854,6 +897,7 @@ pub(crate) async fn read(
       );
       source["folder_path"] = entry["folder_path"].clone();
       source["status"] = json!(entry["parse_status"].as_str().unwrap_or(""));
+      source["summary_status"] = entry["summary_status"].clone();
       source["type"] = entry["type"].clone();
       source["file_type"] = entry["file_type"].clone();
       documents.push(source);
