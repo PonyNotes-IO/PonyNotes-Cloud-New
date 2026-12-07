@@ -25,6 +25,25 @@ fn supported(kind: &Value) -> bool {
   )
 }
 
+fn gitlab_base_url(payload: &Value) -> Result<&str> {
+  let base = payload["credentials"]["base_url"]
+    .as_str()
+    .ok_or_else(|| anyhow!(crate::library::Rejected(400)))?
+    .trim()
+    .trim_end_matches('/');
+  let url = reqwest::Url::parse(base).map_err(|_| anyhow!(crate::library::Rejected(400)))?;
+  require(
+    matches!(url.scheme(), "http" | "https")
+      && url.host_str().is_some()
+      && url.username().is_empty()
+      && url.password().is_none()
+      && url.query().is_none()
+      && url.fragment().is_none(),
+    400,
+  )?;
+  Ok(base)
+}
+
 fn gitlab_scope(payload: &mut Value) -> Result<()> {
   let projects = array(&payload["settings"]["projects"])?;
   // ponytail: one immutable project/ref/directory scope per workspace connection.
@@ -65,20 +84,7 @@ fn gitlab_scope(payload: &mut Value) -> Result<()> {
     )?;
     roots.push(json!(path));
   }
-  let base = text(&payload["credentials"], "base_url")?
-    .trim()
-    .trim_end_matches('/');
-  let url = reqwest::Url::parse(base).map_err(|_| anyhow!(crate::library::Rejected(400)))?;
-  require(
-    matches!(url.scheme(), "http" | "https")
-      && url.host_str().is_some()
-      && url.username().is_empty()
-      && url.password().is_none()
-      && url.query().is_none()
-      && url.fragment().is_none(),
-    400,
-  )?;
-  let base = base.to_owned();
+  let base = gitlab_base_url(payload)?.to_owned();
   payload["credentials"]["base_url"] = json!(base);
   payload["settings"] = json!({"base_url":base, "projects":[{
     "project_id":project, "ref":branch, "paths":roots
@@ -183,7 +189,11 @@ impl WorkspaceNoteSources {
       Some("create" | "test") => {
         require(supported(&payload["type"]), 400)?;
         if gitlab_setup {
-          gitlab_scope(&mut payload).map_err(|_| anyhow!(crate::library::Rejected(400)))?;
+          if payload["operation"] == "test" && payload["settings"].get("projects").is_none() {
+            payload["credentials"]["base_url"] = json!(gitlab_base_url(&payload)?);
+          } else {
+            gitlab_scope(&mut payload).map_err(|_| anyhow!(crate::library::Rejected(400)))?;
+          }
         }
       },
       Some("save") => {
@@ -980,6 +990,38 @@ mod tests {
     source.source_id = source_id;
     source.workspace_id = Uuid::new_v4();
     assert_ne!(doc_id, source.document_id(1, "same-external-id"));
+  }
+
+  #[tokio::test]
+  async fn gitlab_tests_credentials_before_project_selection() {
+    let (client, task, requests) = crate::tests::mock_recorded(vec![(
+      "POST /api/v1/datasource/validate-credentials ".into(),
+      200,
+      json!({}),
+    )]);
+    let sources = WorkspaceNoteSources {
+      client,
+      key: "server-key".into(),
+      staging: Uuid::new_v4().to_string(),
+      workspace_id: Uuid::new_v4(),
+    };
+    let mut payload = json!({"operation":"test","type":"gitlab",
+      "credentials":{"base_url":"file:///etc/passwd","access_token":"secret"}});
+    let error = sources.execute(&payload).await.unwrap_err();
+    assert_eq!(crate::library::status(&error), 400);
+    payload["credentials"]["base_url"] = json!(" https://gitlab.com/ ");
+    assert_eq!(
+      sources.execute(&payload).await.unwrap(),
+      json!({"connected":true})
+    );
+    payload["operation"] = json!("create");
+    let error = sources.execute(&payload).await.unwrap_err();
+    assert_eq!(crate::library::status(&error), 400);
+    task.join().unwrap();
+    assert_eq!(
+      requests.lock().unwrap()[0].1,
+      json!({"type":"gitlab","credentials":{"base_url":"https://gitlab.com","access_token":"secret"}})
+    );
   }
 
   #[tokio::test]
