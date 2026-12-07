@@ -210,14 +210,7 @@ async fn knowledge(
           );
           let source = sources.source(&payload).await?;
           let user = super::util::realtime_user_for_web_request(request.headers(), uid)?;
-          note_sync::start(
-            &state,
-            user,
-            workspace,
-            library::uuid(&payload, "source_id")?,
-            source,
-          )
-          .await
+          note_sync::start(&state, user, source).await
         },
         Some("save") => {
           let interval = note_sync::interval(&payload)?;

@@ -1261,172 +1261,561 @@ async fn create_document_page(
     view_id,
     name,
     new_document_collab_params,
-    false,
+    DocumentPlacement::Normal,
   )
   .await
 }
 
 pub(crate) fn is_private_root_page(folder: &Folder, uid: i64, workspace: Uuid, id: &str) -> bool {
-    folder
+  folder
+    .get_view(id, uid)
+    .is_some_and(|view| view.parent_view_id == workspace.to_string())
+    && folder
+      .get_my_private_sections(uid)
+      .iter()
+      .any(|item| item.id == id)
+    && !folder
+      .get_all_trash_sections(uid)
+      .iter()
+      .any(|item| item.id == id)
+}
+
+pub(crate) fn is_owned_private_page(folder: &Folder, uid: i64, workspace: Uuid, id: &str) -> bool {
+  owned_private_root(folder, uid, workspace, id).is_some()
+}
+
+pub(crate) fn is_synced_private_page(
+  folder: &Folder,
+  uid: i64,
+  workspace: Uuid,
+  space: Uuid,
+  id: &str,
+) -> bool {
+  owned_private_root(folder, uid, workspace, id).is_some_and(|root| {
+    if root != id {
+      root == space.to_string()
+    } else {
+      // Older syncs wrote documents directly into the private section.
+      folder
         .get_view(id, uid)
-        .is_some_and(|view| view.parent_view_id == workspace.to_string())
-        && folder
-            .get_my_private_sections(uid)
-            .iter()
-            .any(|item| item.id == id)
-        && !folder
-            .get_all_trash_sections(uid)
-            .iter()
-            .any(|item| item.id == id)
+        .is_some_and(|view| !view.space_info().is_some_and(|info| info.is_space))
+    }
+  })
+}
+
+fn owned_private_root(folder: &Folder, uid: i64, workspace: Uuid, id: &str) -> Option<String> {
+  let workspace_id = workspace.to_string();
+  let trash: HashSet<_> = folder
+    .get_all_trash_sections(uid)
+    .into_iter()
+    .map(|item| item.id)
+    .collect();
+  let private: HashSet<_> = folder
+    .get_my_private_sections(uid)
+    .into_iter()
+    .map(|item| item.id)
+    .collect();
+  let mut current = id.to_owned();
+  let mut visited = HashSet::new();
+  while visited.insert(current.clone()) && !trash.contains(&current) {
+    let view = folder.get_view(&current, uid)?;
+    if view.created_by != Some(uid) || view.layout != collab_folder::ViewLayout::Document {
+      return None;
+    }
+    if view.parent_view_id == workspace_id {
+      return private.contains(&current).then_some(current);
+    }
+    current.clone_from(&view.parent_view_id);
+  }
+  None
+}
+
+pub(crate) async fn place_synced_private_page(
+  state: &AppState,
+  user: RealtimeUser,
+  workspace: Uuid,
+  space: Uuid,
+  id: Uuid,
+  parent: Uuid,
+) -> Result<bool, AppError> {
+  let mut folder = state.ws_server.get_folder(workspace).await?;
+  let Some(update) = synced_private_page_move(&mut folder, user.uid, workspace, space, id, parent)?
+  else {
+    return Ok(false);
+  };
+  update_workspace_folder_data(
+    &state.metrics.appflowy_web_metrics,
+    &state.ws_server,
+    user,
+    workspace,
+    update,
+  )
+  .await?;
+  Ok(true)
+}
+
+fn synced_private_page_move(
+  folder: &mut Folder,
+  uid: i64,
+  workspace: Uuid,
+  space: Uuid,
+  id: Uuid,
+  parent: Uuid,
+) -> Result<Option<Vec<u8>>, AppError> {
+  let (id, parent_id) = (id.to_string(), parent.to_string());
+  let safe = || AppError::InvalidRequest("Sync destination changed".into());
+  let view = folder.get_view(&id, uid).ok_or_else(safe)?;
+  if !is_synced_private_page(folder, uid, workspace, space, &id)
+    || !is_sync_parent(folder, uid, workspace, space, &parent_id)?
+  {
+    return Err(safe());
+  }
+  let root_id = workspace.to_string();
+  let stale_root_refs = folder
+    .get_views_belong_to(&root_id, uid)
+    .iter()
+    .filter(|child| child.id == id)
+    .count();
+  let stale_private = folder
+    .get_my_private_sections(uid)
+    .iter()
+    .any(|item| item.id == id);
+  let moving = view.parent_view_id != parent_id;
+  if !moving && stale_root_refs == 0 && !stale_private {
+    return Ok(None);
+  }
+  let mut ancestor = parent_id.clone();
+  while ancestor != root_id {
+    if ancestor == id {
+      return Err(safe());
+    }
+    ancestor = folder
+      .get_view(&ancestor, uid)
+      .ok_or_else(safe)?
+      .parent_view_id
+      .clone();
+  }
+  let previous = folder
+    .get_views_belong_to(&parent_id, uid)
+    .last()
+    .map(|view| view.id.clone());
+  {
+    let mut txn = folder.collab.transact_mut();
+    if moving {
+      folder
+        .body
+        .move_nested_view(&mut txn, &id, &parent_id, previous, uid)
+        .ok_or_else(safe)?;
+    }
+    // move_nested_view removes only one relation to the previous parent.
+    let removed_by_move =
+      usize::from(moving && view.parent_view_id == root_id && stale_root_refs > 0);
+    for _ in removed_by_move..stale_root_refs {
+      folder
+        .body
+        .views
+        .dissociate_parent_child_with_txn(&mut txn, &root_id, &id);
+    }
+    folder
+      .body
+      .views
+      .update_view(&mut txn, &id, |view| view.set_private(false).done(), uid);
+    Ok(Some(txn.encode_update_v1()))
+  }
 }
 
 fn insert_document_view(folder: &mut Folder, view: View, uid: i64, private_root: bool) -> Vec<u8> {
-    let id = view.id.clone();
-    let mut txn = folder.collab.transact_mut();
-    folder.body.views.insert(&mut txn, view, None, uid);
-    if private_root {
-        folder
-            .body
-            .views
-            .update_view(&mut txn, &id, |update| update.set_private(true).done(), uid);
-    }
-    txn.encode_update_v1()
+  let id = view.id.clone();
+  let mut txn = folder.collab.transact_mut();
+  folder.body.views.insert(&mut txn, view, None, uid);
+  if private_root {
+    folder
+      .body
+      .views
+      .update_view(&mut txn, &id, |update| update.set_private(true).done(), uid);
+  }
+  txn.encode_update_v1()
+}
+
+fn check_sync_space(
+  folder: &Folder,
+  uid: i64,
+  workspace: Uuid,
+  id: Uuid,
+) -> Result<bool, AppError> {
+  let id = id.to_string();
+  let unavailable = || AppError::InvalidRequest("Sync space is unavailable".into());
+  if folder
+    .get_all_trash_sections(uid)
+    .iter()
+    .any(|item| item.id == id)
+  {
+    return Err(unavailable());
+  }
+  let Some(view) = folder.get_view(&id, uid) else {
+    return Ok(false);
+  };
+  if !view.space_info().is_some_and(|info| {
+    info.is_space && info.space_permission == to_space_permission(&SpacePermission::Private)
+  }) || !is_private_root_page(folder, uid, workspace, &id)
+    || !is_owned_private_page(folder, uid, workspace, &id)
+  {
+    return Err(unavailable());
+  }
+  Ok(true)
+}
+
+fn is_sync_parent(
+  folder: &Folder,
+  uid: i64,
+  workspace: Uuid,
+  space: Uuid,
+  parent: &str,
+) -> Result<bool, AppError> {
+  Ok(
+    check_sync_space(folder, uid, workspace, space)?
+      && owned_private_root(folder, uid, workspace, parent).as_deref()
+        == Some(space.to_string().as_str()),
+  )
+}
+
+fn private_sync_space_extra(
+  extra: collab_folder::hierarchy_builder::ViewExtraBuilder,
+) -> serde_json::Value {
+  extra
+    .with_space_info(SpaceInfo {
+      space_permission: to_space_permission(&SpacePermission::Private),
+      ..Default::default()
+    })
+    .build()
+}
+
+pub(crate) async fn ensure_sync_source_space(
+  state: &AppState,
+  user: RealtimeUser,
+  workspace: Uuid,
+  id: Uuid,
+  name: &str,
+) -> Result<(), AppError> {
+  let folder = state.ws_server.get_folder(workspace).await?;
+  if check_sync_space(&folder, user.uid, workspace, id)? {
+    return Ok(());
+  }
+  drop(folder);
+  let document = prepare_default_document_collab_param(default_client_id(), id).await?;
+  store_document_page(
+    state,
+    user,
+    workspace,
+    &workspace,
+    id,
+    Some(name),
+    document,
+    DocumentPlacement::SyncSpace,
+  )
+  .await?;
+  Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DocumentPlacement {
+  Normal,
+  Synced { space: Uuid },
+  SyncSpace,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_document_page(
-    state: &AppState,
-    user: RealtimeUser,
-    workspace_id: Uuid,
-    parent_view_id: &Uuid,
-    view_id: Uuid,
-    name: Option<&str>,
-    new_document_collab_params: CollabParams,
-    private_root: bool,
+  state: &AppState,
+  user: RealtimeUser,
+  workspace_id: Uuid,
+  parent_view_id: &Uuid,
+  view_id: Uuid,
+  name: Option<&str>,
+  new_document_collab_params: CollabParams,
+  placement: DocumentPlacement,
 ) -> Result<Page, AppError> {
-    let mut folder = state.ws_server.get_folder(workspace_id).await?;
-    let view = NestedChildViewBuilder::new(user.uid, parent_view_id.to_string())
-        .with_view_id(&view_id)
-        .with_name(name.unwrap_or_default())
-        .with_layout(collab_folder::ViewLayout::Document)
-        .build()
-        .view;
-    if private_root
-        && (parent_view_id != &workspace_id
-            || folder.get_view(&view.id, user.uid).is_some()
-            || folder
-                .get_all_trash_sections(user.uid)
-                .iter()
-                .any(|item| item.id == view.id))
-    {
-        return Err(AppError::InvalidRequest("Sync destination changed".into()));
+  let mut folder = state.ws_server.get_folder(workspace_id).await?;
+  let mut builder = NestedChildViewBuilder::new(user.uid, parent_view_id.to_string())
+    .with_view_id(&view_id)
+    .with_name(name.unwrap_or_default())
+    .with_layout(collab_folder::ViewLayout::Document);
+  if matches!(placement, DocumentPlacement::SyncSpace) {
+    if check_sync_space(&folder, user.uid, workspace_id, view_id)? {
+      return Ok(Page { view_id });
     }
-    let folder_update = insert_document_view(&mut folder, view, user.uid, private_root);
-    let mut transaction = state.pg_pool.begin().await?;
-    let start = Instant::now();
-    let action = format!("Create new collab: {}", view_id);
-    state
-        .collab_storage
-        .upsert_new_collab_with_transaction(
-            workspace_id,
-            &user.uid,
-            new_document_collab_params,
-            &mut transaction,
-            &action,
-        )
-        .await?;
-    if private_root {
-        sqlx::query("UPDATE af_collab SET requires_explicit_access = true WHERE oid = $1 AND workspace_id = $2")
-            .bind(view_id)
-            .bind(workspace_id)
-            .execute(&mut *transaction)
-            .await?;
-    }
-    transaction.commit().await?;
-
-    update_workspace_folder_data(
-        &state.metrics.appflowy_web_metrics,
-        &state.ws_server,
-        user,
-        workspace_id,
-        folder_update,
+    builder = builder.with_extra(private_sync_space_extra);
+  }
+  let view = builder.build().view;
+  let private_sync = !matches!(placement, DocumentPlacement::Normal);
+  let private_root = matches!(placement, DocumentPlacement::SyncSpace);
+  let valid_parent = match placement {
+    DocumentPlacement::Normal => true,
+    DocumentPlacement::SyncSpace => parent_view_id == &workspace_id,
+    DocumentPlacement::Synced { space } => is_sync_parent(
+      &folder,
+      user.uid,
+      workspace_id,
+      space,
+      &parent_view_id.to_string(),
+    )?,
+  };
+  if private_sync
+    && (!valid_parent
+      || folder.get_view(&view.id, user.uid).is_some()
+      || folder
+        .get_all_trash_sections(user.uid)
+        .iter()
+        .any(|item| item.id == view.id))
+  {
+    return Err(AppError::InvalidRequest("Sync destination changed".into()));
+  }
+  let folder_update = insert_document_view(&mut folder, view, user.uid, private_root);
+  let mut transaction = state.pg_pool.begin().await?;
+  let start = Instant::now();
+  let action = format!("Create new collab: {}", view_id);
+  state
+    .collab_storage
+    .upsert_new_collab_with_transaction(
+      workspace_id,
+      &user.uid,
+      new_document_collab_params,
+      &mut transaction,
+      &action,
     )
     .await?;
-    state.metrics.collab_metrics.observe_pg_tx(start.elapsed());
-    Ok(Page { view_id })
+  if private_sync {
+    sqlx::query(
+      "UPDATE af_collab SET requires_explicit_access = true WHERE oid = $1 AND workspace_id = $2",
+    )
+    .bind(view_id)
+    .bind(workspace_id)
+    .execute(&mut *transaction)
+    .await?;
+  }
+  transaction.commit().await?;
+
+  update_workspace_folder_data(
+    &state.metrics.appflowy_web_metrics,
+    &state.ws_server,
+    user,
+    workspace_id,
+    folder_update,
+  )
+  .await?;
+  state.metrics.collab_metrics.observe_pg_tx(start.elapsed());
+  Ok(Page { view_id })
 }
 
 #[cfg(test)]
 #[test]
-fn synced_document_is_a_private_workspace_root_page() {
-    use collab::preclude::updates::decoder::Decode;
-    use collab_folder::{FolderData, Workspace};
+fn synced_document_moves_under_its_private_parent_without_duplication() {
+  use collab::preclude::updates::decoder::Decode;
+  use collab_folder::{FolderData, Workspace};
 
-    let uid = 1;
-    let workspace = Uuid::new_v4();
-    let root = workspace.to_string();
-    let id = Uuid::new_v4();
-    let collab = Collab::new_with_options(
-        CollabOrigin::Empty,
-        CollabOptions::new(root.clone(), default_client_id()),
+  let uid = 1;
+  let workspace = Uuid::new_v4();
+  let root = workspace.to_string();
+  let id = Uuid::new_v4();
+  let collab = Collab::new_with_options(
+    CollabOrigin::Empty,
+    CollabOptions::new(root.clone(), default_client_id()),
+  )
+  .unwrap();
+  let mut folder = Folder::create(
+    collab,
+    None,
+    FolderData::new(uid, Workspace::new(root.clone(), "Test".into(), uid)),
+  );
+  let snapshot = folder.encode_collab().unwrap();
+  let view = NestedChildViewBuilder::new(uid, root.clone())
+    .with_view_id(&id)
+    .with_name("Wiki note")
+    .with_layout(collab_folder::ViewLayout::Document)
+    .build()
+    .view;
+  let update = insert_document_view(&mut folder, view, uid, true);
+  let mut replica = Folder::from_collab_doc_state(
+    CollabOrigin::Empty,
+    snapshot.into(),
+    &root,
+    default_client_id(),
+  )
+  .unwrap();
+  replica
+    .collab
+    .transact_mut()
+    .apply_update(yrs::Update::decode_v1(&update).unwrap())
+    .unwrap();
+  assert!(is_private_root_page(
+    &replica,
+    uid,
+    workspace,
+    &id.to_string()
+  ));
+  assert!(!is_private_root_page(
+    &replica,
+    uid + 1,
+    workspace,
+    &id.to_string()
+  ));
+  for (user, expected) in [(uid, true), (uid + 1, false)] {
+    let view = crate::biz::collab::folder_view::collab_folder_to_folder_view(
+      workspace,
+      &workspace,
+      &replica,
+      1,
+      &HashSet::new(),
+      user,
     )
     .unwrap();
-    let mut folder = Folder::create(
-        collab,
-        None,
-        FolderData::new(uid, Workspace::new(root.clone(), "Test".into(), uid)),
+    assert_eq!(
+      view
+        .children
+        .iter()
+        .any(|item| item.view_id == id && item.is_private && !item.is_space),
+      expected
     );
-    let snapshot = folder.encode_collab().unwrap();
-    let view = NestedChildViewBuilder::new(uid, root.clone())
-        .with_view_id(&id)
-        .with_name("Wiki note")
-        .with_layout(collab_folder::ViewLayout::Document)
-        .build()
-        .view;
-    let update = insert_document_view(&mut folder, view, uid, true);
-    let mut replica = Folder::from_collab_doc_state(
-        CollabOrigin::Empty,
-        snapshot.into(),
-        &root,
-        default_client_id(),
-    )
-    .unwrap();
+  }
+  let parent = Uuid::new_v4();
+  assert!(!check_sync_space(&replica, uid, workspace, parent).unwrap());
+  assert!(check_sync_space(&replica, uid, workspace, id).is_err());
+  let parent_view = NestedChildViewBuilder::new(uid, root.clone())
+    .with_view_id(&parent)
+    .with_name("Notion")
+    .with_layout(collab_folder::ViewLayout::Document)
+    .with_extra(private_sync_space_extra)
+    .build()
+    .view;
+  insert_document_view(&mut replica, parent_view, uid, true);
+  assert!(check_sync_space(&replica, uid, workspace, parent).unwrap());
+  assert!(check_sync_space(&replica, uid + 1, workspace, parent).is_err());
+  let other_space = Uuid::new_v4();
+  let other_view = NestedChildViewBuilder::new(uid, root.clone())
+    .with_view_id(&other_space)
+    .with_layout(collab_folder::ViewLayout::Document)
+    .with_extra(private_sync_space_extra)
+    .build()
+    .view;
+  insert_document_view(&mut replica, other_view, uid, true);
+  assert!(synced_private_page_move(&mut replica, uid, workspace, parent, id, other_space).is_err());
+  assert!(
+    synced_private_page_move(&mut replica, uid, workspace, parent, id, parent)
+      .unwrap()
+      .is_some()
+  );
+  let id_str = id.to_string();
+  let parent_str = parent.to_string();
+  assert_eq!(
+    replica.get_view(&id_str, uid).unwrap().parent_view_id,
+    parent_str
+  );
+  assert!(!is_private_root_page(&replica, uid, workspace, &id_str));
+  assert!(!replica
+    .get_my_private_sections(uid)
+    .iter()
+    .any(|item| item.id == id_str));
+  assert!(is_owned_private_page(&replica, uid, workspace, &id_str));
+  assert!(!is_owned_private_page(
+    &replica,
+    uid + 1,
+    workspace,
+    &id_str
+  ));
+  assert!(
+    synced_private_page_move(&mut replica, uid, workspace, parent, id, parent)
+      .unwrap()
+      .is_none()
+  );
+  {
+    let mut txn = replica.collab.transact_mut();
     replica
-        .collab
-        .transact_mut()
-        .apply_update(yrs::Update::decode_v1(&update).unwrap())
-        .unwrap();
-    assert!(is_private_root_page(
-        &replica,
-        uid,
-        workspace,
-        &id.to_string()
-    ));
-    assert!(!is_private_root_page(
-        &replica,
-        uid + 1,
-        workspace,
-        &id.to_string()
-    ));
-    for (user, expected) in [(uid, true), (uid + 1, false)] {
-        let view = crate::biz::collab::folder_view::collab_folder_to_folder_view(
-            workspace,
-            &workspace,
-            &replica,
-            1,
-            &HashSet::new(),
-            user,
-        )
-        .unwrap();
-        assert_eq!(
-            view.children
-                .iter()
-                .any(|item| item.view_id == id && item.is_private && !item.is_space),
-            expected
-        );
-    }
+      .body
+      .views
+      .associate_parent_child_with_txn(&mut txn, &root, &id_str, None);
+    replica
+      .body
+      .views
+      .update_view(&mut txn, &id_str, |view| view.set_private(true).done(), uid);
+  }
+  assert!(
+    synced_private_page_move(&mut replica, uid, workspace, parent, id, parent)
+      .unwrap()
+      .is_some()
+  );
+  assert!(!replica
+    .get_views_belong_to(&root, uid)
+    .iter()
+    .any(|view| view.id == id_str));
+  assert!(!replica
+    .get_my_private_sections(uid)
+    .iter()
+    .any(|item| item.id == id_str));
+  assert!(
+    synced_private_page_move(&mut replica, uid, workspace, parent, id, parent)
+      .unwrap()
+      .is_none()
+  );
+  assert!(!is_synced_private_page(
+    &replica,
+    uid,
+    workspace,
+    other_space,
+    &id_str
+  ));
+  let nested = Uuid::new_v4();
+  let nested_view = NestedChildViewBuilder::new(uid, id_str.clone())
+    .with_view_id(&nested)
+    .with_layout(collab_folder::ViewLayout::Document)
+    .build()
+    .view;
+  insert_document_view(&mut replica, nested_view, uid, false);
+  assert!(is_owned_private_page(
+    &replica,
+    uid,
+    workspace,
+    &nested.to_string()
+  ));
+  assert_eq!(
+    replica
+      .get_view(&nested.to_string(), uid)
+      .unwrap()
+      .parent_view_id,
+    id_str
+  );
+  assert!(synced_private_page_move(&mut replica, uid, workspace, parent, id, nested).is_err());
+  let sidebar = crate::biz::collab::folder_view::collab_folder_to_folder_view(
+    workspace,
+    &workspace,
+    &replica,
+    3,
+    &HashSet::new(),
+    uid,
+  )
+  .unwrap();
+  let space = sidebar
+    .children
+    .iter()
+    .find(|item| item.view_id == parent)
+    .unwrap();
+  assert!(space.is_private && space.is_space);
+  assert_eq!(space.children[0].view_id, id);
+  assert_eq!(space.children[0].children[0].view_id, nested);
+  assert!(synced_private_page_move(&mut replica, uid, workspace, parent, id, workspace).is_err());
+  let member_sidebar = crate::biz::collab::folder_view::collab_folder_to_folder_view(
+    workspace,
+    &workspace,
+    &replica,
+    3,
+    &HashSet::new(),
+    uid + 1,
+  )
+  .unwrap();
+  assert!(!member_sidebar
+    .children
+    .iter()
+    .any(|item| item.view_id == parent));
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn create_grid_page(
   state: &AppState,

@@ -7,7 +7,10 @@ use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::{collections::HashSet, time::Duration};
+use std::{
+  collections::{HashMap, HashSet},
+  time::Duration,
+};
 use uuid::Uuid;
 
 // Keep the stored key for pages already imported by the Feishu MVP.
@@ -92,6 +95,7 @@ pub struct WorkspaceNoteSources {
   client: Client,
   key: String,
   staging: String,
+  workspace_id: Uuid,
 }
 
 impl WorkspaceNoteSources {
@@ -120,6 +124,7 @@ impl WorkspaceNoteSources {
       client: client.clone(),
       key: text(&state["service"], "api_key")?.to_owned(),
       staging: staging_id(workspace, user).to_string(),
+      workspace_id: workspace,
     })
   }
 
@@ -236,6 +241,7 @@ impl WorkspaceNoteSources {
       self.key.clone(),
       self.staging.clone(),
       uuid(payload, "source_id")?,
+      self.workspace_id,
     )
     .await
   }
@@ -246,7 +252,9 @@ pub struct WorkspaceNoteSource {
   key: String,
   kb: String,
   source_id: Uuid,
+  workspace_id: Uuid,
   kind: String,
+  name: String,
   resources: Vec<Value>,
   projects: Value,
   base_url: Value,
@@ -261,12 +269,56 @@ pub struct WorkspaceNote {
   plain_text: bool,
 }
 
+// The same parent_id relation exposed to the synchronization scope picker.
+pub struct NotionHierarchy {
+  parents: HashMap<Uuid, Option<Uuid>>,
+  selected: HashSet<Uuid>,
+}
+
+impl NotionHierarchy {
+  fn knows_path(&self, id: &Uuid) -> bool {
+    let mut current = id;
+    let mut visited = HashSet::new();
+    while visited.insert(*current) {
+      match self.parents.get(current) {
+        Some(Some(parent)) => current = parent,
+        Some(None) => return true,
+        None => return false,
+      }
+    }
+    false
+  }
+
+  pub fn position(&self, external_id: &str) -> Option<(usize, Option<Uuid>)> {
+    let mut current = Uuid::parse_str(external_id).ok()?;
+    let mut visited = HashSet::from([current]);
+    let mut nearest = None;
+    let mut depth = 0;
+    while let Some(parent) = self.parents.get(&current)? {
+      if !visited.insert(*parent) {
+        return None;
+      }
+      if self.selected.contains(parent) {
+        nearest.get_or_insert(*parent);
+      }
+      if !self.parents.contains_key(parent) {
+        // The picker treats an inaccessible ancestor as the top of the visible tree.
+        return (!self.selected.contains(parent)).then_some((depth, nearest));
+      }
+      current = *parent;
+      depth += 1;
+    }
+    Some((depth, nearest))
+  }
+}
+
 impl WorkspaceNoteSource {
   pub(crate) async fn open(
     client: Client,
     key: String,
     kb: String,
     source_id: Uuid,
+    workspace_id: Uuid,
   ) -> Result<Self> {
     let source = client
       .weknora(&key, &format!("datasource/{source_id}"), Method::GET, None)
@@ -274,6 +326,18 @@ impl WorkspaceNoteSource {
     require(source["knowledge_base_id"] == kb, 403)?;
     require(supported(&source["type"]), 400)?;
     let kind = text(&source, "type")?.to_owned();
+    let name = source["name"]
+      .as_str()
+      .filter(|name| !name.trim().is_empty())
+      .unwrap_or(match kind.as_str() {
+        "feishu" => "飞书",
+        "yuque" => "语雀",
+        "gitlab" => "GitLab",
+        _ => "Notion",
+      })
+      .chars()
+      .take(100)
+      .collect();
     let resources = array(&source["config"]["resource_ids"])?.clone();
     require(!resources.is_empty(), 400)?;
     let projects = source["config"]["settings"]["projects"].clone();
@@ -293,7 +357,9 @@ impl WorkspaceNoteSource {
       key,
       kb,
       source_id,
+      workspace_id,
       kind,
+      name,
       resources,
       projects,
       base_url,
@@ -316,14 +382,90 @@ impl WorkspaceNoteSource {
     self.policy.1 == "skip"
   }
 
-  pub fn page_namespace(&self, workspace: Uuid, uid: i64) -> Uuid {
+  pub fn is_notion(&self) -> bool {
+    self.kind == "notion"
+  }
+
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+
+  pub async fn notion_hierarchy(&self) -> Result<NotionHierarchy> {
+    let selected = self
+      .resources
+      .iter()
+      .map(|id| Uuid::parse_str(id.as_str().unwrap_or_default()))
+      .collect::<std::result::Result<HashSet<_>, _>>()?;
+    let mut tree = NotionHierarchy {
+      parents: HashMap::new(),
+      selected,
+    };
+    let mut branches = vec![String::new()];
+    let mut tried = HashSet::new();
+    while let Some(parent) = branches.pop() {
+      if !tried.insert(parent.clone()) {
+        continue;
+      }
+      // Bound discovery when a saved page is no longer shared with the integration.
+      if tried.len() > 100 {
+        break;
+      }
+      let result = data_source::execute(
+        &self.client,
+        &self.key,
+        &self.kb,
+        &json!({"operation": "resources", "source_id": self.source_id, "parent_id": parent}),
+      )
+      .await?;
+      let resources = array(&result["resources"])?;
+      for resource in resources {
+        let external_id = text(resource, "external_id")?;
+        let id = Uuid::parse_str(external_id)?;
+        let parent = resource["parent_id"]
+          .as_str()
+          .filter(|id| !id.is_empty())
+          .map(Uuid::parse_str)
+          .transpose()?;
+        tree.parents.insert(id, parent);
+        if resource["has_children"] == true {
+          branches.push(external_id.to_owned());
+        }
+      }
+      if tree.selected.iter().all(|id| tree.knows_path(id)) {
+        break;
+      }
+    }
+    Ok(tree)
+  }
+
+  pub fn workspace_id(&self) -> Uuid {
+    self.workspace_id
+  }
+
+  pub fn source_id(&self) -> Uuid {
+    self.source_id
+  }
+
+  pub fn document_namespace(&self, uid: i64) -> Uuid {
     let kind = if self.kind == "feishu" {
       "feishu-wiki"
     } else {
       &self.kind
     };
     let source_id = self.source_id;
-    Uuid::new_v5(&workspace, format!("{kind}:{uid}:{source_id}").as_bytes())
+    Uuid::new_v5(
+      &self.workspace_id,
+      format!("{kind}:{uid}:{source_id}").as_bytes(),
+    )
+  }
+
+  pub fn destination_space_id(&self, uid: i64) -> Uuid {
+    // External IDs are nonempty, so this reserved key cannot identify a document.
+    Uuid::new_v5(&self.document_namespace(uid), b"")
+  }
+
+  pub fn document_id(&self, uid: i64, external_id: &str) -> Uuid {
+    Uuid::new_v5(&self.document_namespace(uid), external_id.as_bytes())
   }
 
   async fn call(&self, operation: &str) -> Result<Value> {
@@ -612,14 +754,87 @@ mod tests {
   }
 
   #[test]
+  fn notion_hierarchy_keeps_the_nearest_selected_parent() {
+    let [root, container, middle, leaf, unlisted, orphan] = std::array::from_fn(|_| Uuid::new_v4());
+    let mut tree = NotionHierarchy {
+      parents: HashMap::from([
+        (root, None),
+        (container, Some(root)),
+        (middle, Some(container)),
+        (leaf, Some(middle)),
+        (orphan, Some(unlisted)),
+      ]),
+      selected: HashSet::from([root, middle, leaf, orphan]),
+    };
+    assert_eq!(tree.position(&root.to_string()), Some((0, None)));
+    assert_eq!(tree.position(&middle.to_string()), Some((2, Some(root))));
+    assert_eq!(tree.position(&leaf.to_string()), Some((3, Some(middle))));
+    assert_eq!(tree.position(&orphan.to_string()), Some((0, None)));
+    assert_eq!(tree.position(&unlisted.to_string()), None);
+    assert!(!tree.knows_path(&orphan));
+    tree.parents.insert(root, Some(leaf));
+    assert_eq!(tree.position(&leaf.to_string()), None);
+  }
+
+  #[tokio::test]
+  async fn notion_hierarchy_loads_nested_pages_from_the_saved_connection() {
+    let [source_id, workspace, root, container, leaf] = std::array::from_fn(|_| Uuid::new_v4());
+    let source = json!({
+      "id": source_id, "type":"notion", "name":"Team Notes",
+      "knowledge_base_id":"base",
+      "config":{"resource_ids":[root, leaf]}
+    });
+    let path = format!("/api/v1/datasource/{source_id}");
+    let (client, task, _) = crate::tests::mock_recorded(vec![
+      (format!("GET {path} "), 200, source.clone()),
+      (format!("GET {path} "), 200, source.clone()),
+      (
+        format!("GET {path}/resources?parent_id= "),
+        200,
+        json!([
+          {"external_id":root,"type":"page","has_children":true}
+        ]),
+      ),
+      (format!("GET {path} "), 200, source.clone()),
+      (
+        format!("GET {path}/resources?parent_id={root} "),
+        200,
+        json!([
+          {"external_id":container,"parent_id":root,"type":"page","has_children":true}
+        ]),
+      ),
+      (format!("GET {path} "), 200, source),
+      (
+        format!("GET {path}/resources?parent_id={container} "),
+        200,
+        json!([
+          {"external_id":leaf,"parent_id":container,"type":"page","has_children":false}
+        ]),
+      ),
+    ]);
+    let source =
+      WorkspaceNoteSource::open(client, "key".into(), "base".into(), source_id, workspace)
+        .await
+        .unwrap();
+    assert_eq!(source.name(), "Team Notes");
+    let hierarchy = source.notion_hierarchy().await.unwrap();
+    assert_eq!(hierarchy.position(&leaf.to_string()), Some((2, Some(root))));
+    assert_eq!(hierarchy.position(&root.to_string()), Some((0, None)));
+    task.join().unwrap();
+  }
+
+  #[test]
   fn only_selected_connector_documents_are_eligible() {
     let source_id = Uuid::new_v4();
+    let workspace = Uuid::new_v4();
     let mut source = WorkspaceNoteSource {
       client: Client::new("http://localhost".into(), "http://localhost".into()).unwrap(),
       key: String::new(),
       kb: "base".into(),
       source_id,
+      workspace_id: workspace,
       kind: "feishu".into(),
+      name: "Feishu".into(),
       resources: vec![json!("selected")],
       projects: Value::Null,
       base_url: Value::Null,
@@ -638,9 +853,8 @@ mod tests {
       other["metadata"][field] = value;
       assert!(!source.matches(&other));
     }
-    let workspace = Uuid::new_v4();
     assert_eq!(
-      source.page_namespace(workspace, 42),
+      source.document_namespace(42),
       Uuid::new_v5(&workspace, format!("feishu-wiki:42:{source_id}").as_bytes())
     );
 
@@ -698,7 +912,9 @@ mod tests {
       key: String::new(),
       kb: "base".into(),
       source_id,
+      workspace_id: Uuid::new_v4(),
       kind: "gitlab".into(),
+      name: "GitLab".into(),
       resources: vec![json!("group/project")],
       projects: payload["settings"]["projects"].clone(),
       base_url: json!("https://gitlab.com"),
@@ -751,15 +967,19 @@ mod tests {
     }
     source.projects[0]["project_id"] = json!("42");
     assert!(source.matches(&doc));
-    let workspace = Uuid::new_v4();
-    assert_eq!(
-      source.page_namespace(workspace, 1),
-      source.page_namespace(workspace, 1)
-    );
-    assert_ne!(
-      source.page_namespace(workspace, 1),
-      source.page_namespace(workspace, 2)
-    );
+    let namespace = source.document_namespace(1);
+    let space = source.destination_space_id(1);
+    let doc_id = source.document_id(1, "same-external-id");
+    assert_ne!(space, doc_id);
+    assert_ne!(namespace, source.document_namespace(2));
+    source.name = "renamed".into();
+    assert_eq!(space, source.destination_space_id(1));
+    assert_eq!(doc_id, source.document_id(1, "same-external-id"));
+    source.source_id = Uuid::new_v4();
+    assert_ne!(space, source.destination_space_id(1));
+    source.source_id = source_id;
+    source.workspace_id = Uuid::new_v4();
+    assert_ne!(doc_id, source.document_id(1, "same-external-id"));
   }
 
   #[tokio::test]
@@ -830,6 +1050,7 @@ mod tests {
       client,
       key: "server-key".into(),
       staging,
+      workspace_id: Uuid::new_v4(),
     };
     let types = sources
       .execute(&json!({"operation":"types"}))

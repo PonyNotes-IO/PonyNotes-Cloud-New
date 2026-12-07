@@ -101,7 +101,7 @@ async fn process_due(state: &AppState, client: &Client) -> Result<()> {
         WorkspaceNoteSources::for_owner(&state.pg_pool, client, workspace, user_uuid).await?;
       let source = sources.source(&json!({"source_id":id})).await?;
       let user = crate::api::util::realtime_user_for_web_request(&Default::default(), uid)?;
-      start(state, user, workspace, id, source).await
+      start(state, user, source).await
     };
     if !matches!(
       tokio::time::timeout(Duration::from_secs(15), attempt).await,

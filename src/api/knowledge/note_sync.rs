@@ -1,10 +1,12 @@
+mod additions;
 mod schedule;
 pub(crate) use schedule::run;
 pub(super) use schedule::{interval, remove_schedule, save_schedule, schedule_minutes};
 
 use crate::biz::collab::utils::get_latest_collab_document;
 use crate::biz::workspace::page_view::{
-  is_private_root_page, move_page_to_trash, store_document_page, update_page_collab_data,
+  ensure_sync_source_space, is_owned_private_page, is_synced_private_page, move_page_to_trash,
+  place_synced_private_page, store_document_page, update_page_collab_data, DocumentPlacement,
 };
 use crate::state::AppState;
 use access_control::act::Action;
@@ -28,17 +30,20 @@ use ponynotes_weknora::note_source::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::time::Duration;
 use uuid::Uuid;
 
 // Keep the stored key for pages already imported by the Feishu MVP.
 const WORKSPACE_SYNC_REVISION: &str = "ponynotes_feishu_revision";
+const NOTION_SOURCE_BLOCKS: &str = "ponynotes_notion_source_blocks";
 
 #[derive(Debug)]
 enum NoteSyncConflict {
   InTrash,
   Moved,
   LocalEdit,
+  ParentUnavailable,
 }
 
 impl NoteSyncConflict {
@@ -47,6 +52,7 @@ impl NoteSyncConflict {
       Self::InTrash => "in_trash",
       Self::Moved => "moved",
       Self::LocalEdit => "local_edit",
+      Self::ParentUnavailable => "parent_unavailable",
     }
   }
 }
@@ -92,7 +98,7 @@ pub(super) async fn status(
   let mut result = result.unwrap_or_else(|| json!({"status":"idle"}));
   if let Some(id) = result["view_id"].as_str() {
     let folder = state.ws_server.get_folder(workspace).await?;
-    if !is_private_root_page(&folder, uid, workspace, id) {
+    if !is_owned_private_page(&folder, uid, workspace, id) {
       result.as_object_mut().unwrap().remove("view_id");
     }
   }
@@ -102,10 +108,10 @@ pub(super) async fn status(
 pub(super) async fn start(
   state: &AppState,
   user: RealtimeUser,
-  workspace: Uuid,
-  source_id: Uuid,
   source: WorkspaceNoteSource,
 ) -> Result<Value> {
+  let workspace = source.workspace_id();
+  let source_id = source.source_id();
   let uid = user.uid;
   let run = Uuid::new_v4();
   let started = sqlx::query(
@@ -116,22 +122,18 @@ pub(super) async fn start(
   if started.rows_affected() > 0 {
     let state = state.clone();
     actix_web::rt::spawn(async move {
-      let mut result = match tokio::time::timeout(
-        Duration::from_secs(600),
-        sync(&state, user, workspace, source),
-      )
-      .await
-      {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => {
-          tracing::warn!(%run, "note sync failed before pages could be saved");
-          json!({"status":"failed"})
-        },
-        Err(_) => {
-          tracing::warn!(%run, "note sync timed out");
-          json!({"status":"failed"})
-        },
-      };
+      let mut result =
+        match tokio::time::timeout(Duration::from_secs(600), sync(&state, user, source)).await {
+          Ok(Ok(result)) => result,
+          Ok(Err(_)) => {
+            tracing::warn!(%run, "note sync failed before pages could be saved");
+            json!({"status":"failed"})
+          },
+          Err(_) => {
+            tracing::warn!(%run, "note sync timed out");
+            json!({"status":"failed"})
+          },
+        };
       result["finished_at"] = json!(chrono::Utc::now().to_rfc3339());
       if sqlx::query("UPDATE af_weknora_note_sync SET result = $2 WHERE run_id = $1")
         .bind(run)
@@ -147,12 +149,12 @@ pub(super) async fn start(
   Ok(json!({"status":"running"}))
 }
 
-async fn sync(
-  state: &AppState,
-  user: RealtimeUser,
-  workspace: Uuid,
-  source: WorkspaceNoteSource,
-) -> Result<Value> {
+async fn sync(state: &AppState, user: RealtimeUser, source: WorkspaceNoteSource) -> Result<Value> {
+  let workspace = source.workspace_id();
+  state
+    .workspace_access_control
+    .enforce_action(&user.uid, &workspace, Action::Write)
+    .await?;
   let before = if source.sync_deletions() {
     source.notes().await?
   } else {
@@ -164,7 +166,6 @@ async fn sync(
 
   // ponytail: bound one manual run; use smaller selections for large sources.
   ensure!(notes.len() <= 100, "too many notes in one sync");
-  let namespace = source.page_namespace(workspace, user.uid);
   let mut first_page = None;
   let mut saved = 0;
   let mut unchanged = 0;
@@ -173,16 +174,51 @@ async fn sync(
     let title: String = note.title.chars().take(255).collect();
     json!({"title": title, "reason": reason})
   };
-  let mut notes = notes.into_iter();
-  while let Some(note) = notes.next() {
+  let hierarchy = if source.is_notion() && !notes.is_empty() {
+    Some(source.notion_hierarchy().await?)
+  } else {
+    None
+  };
+  let mut planned: Vec<_> = notes
+    .into_iter()
+    .map(|note| {
+      let position = match &hierarchy {
+        Some(tree) => tree.position(&note.external_id),
+        None => Some((0, None)),
+      };
+      (note, position)
+    })
+    .collect();
+  planned.sort_by_key(|(_, position)| position.map_or(usize::MAX, |(depth, _)| depth));
+  // Child IDs stay unchanged; only the destination of source roots changes.
+  let space = source.destination_space_id(user.uid);
+  if planned.iter().any(|(_, position)| position.is_some()) {
+    source.check_scope().await?;
+    state
+      .workspace_access_control
+      .enforce_action(&user.uid, &workspace, Action::Write)
+      .await?;
+    ensure_sync_source_space(state, user.clone(), workspace, space, source.name()).await?;
+  }
+  let mut placed = HashMap::new();
+  let mut notes = planned.into_iter();
+  while let Some((note, position)) = notes.next() {
     if source.check_scope().await.is_err() {
       issues.extend(
         std::iter::once(note)
-          .chain(notes)
+          .chain(notes.map(|(note, _)| note))
           .map(|note| issue(&note, "scope_unavailable")),
       );
       break;
     }
+    let parent = position.and_then(|(_, parent)| match parent {
+      None => Some(space),
+      Some(parent) => placed.get(&parent).copied(),
+    });
+    let Some(parent) = parent else {
+      issues.push(issue(&note, NoteSyncConflict::ParentUnavailable.code()));
+      continue;
+    };
     let Ok(markdown) = source.markdown(&note).await else {
       issues.push(issue(&note, "read_failed"));
       continue;
@@ -190,24 +226,17 @@ async fn sync(
     if source.check_scope().await.is_err() {
       issues.extend(
         std::iter::once(note)
-          .chain(notes)
+          .chain(notes.map(|(note, _)| note))
           .map(|note| issue(&note, "scope_unavailable")),
       );
       break;
     }
-    let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
-    match save_note(
-      state,
-      &user,
-      workspace,
-      id,
-      &note,
-      markdown,
-      source.skip_existing(),
-    )
-    .await
-    {
+    let id = source.document_id(user.uid, &note.external_id);
+    match save_note(state, &user, id, parent, &note, markdown, &source).await {
       Ok(written) => {
+        if let Ok(external_id) = Uuid::parse_str(&note.external_id) {
+          placed.insert(external_id, id);
+        }
         first_page.get_or_insert(id);
         if written {
           saved += 1;
@@ -225,8 +254,8 @@ async fn sync(
         issues.push(issue(&note, "scope_unavailable"));
         break;
       }
-      let id = Uuid::new_v5(&namespace, note.external_id.as_bytes());
-      match trash_note(state, &user, workspace, id, &note.title).await {
+      let id = source.document_id(user.uid, &note.external_id);
+      match trash_note(state, &user, workspace, space, id, &note.title).await {
         Ok(true) => deleted += 1,
         Ok(false) => (),
         Err(_) => issues.push(issue(&note, "trash_failed")),
@@ -249,6 +278,7 @@ async fn trash_note(
   state: &AppState,
   user: &RealtimeUser,
   workspace: Uuid,
+  space: Uuid,
   id: Uuid,
   source_title: &str,
 ) -> Result<bool> {
@@ -258,7 +288,7 @@ async fn trash_note(
     .await?;
   let folder = state.ws_server.get_folder(workspace).await?;
   let view_id = id.to_string();
-  if !is_private_root_page(&folder, user.uid, workspace, &view_id) {
+  if !is_synced_private_page(&folder, user.uid, workspace, space, &view_id) {
     return Ok(false);
   }
   let Some(view) = folder.get_view(&view_id, user.uid) else {
@@ -287,12 +317,14 @@ async fn trash_note(
 async fn save_note(
   state: &AppState,
   user: &RealtimeUser,
-  workspace: Uuid,
   id: Uuid,
+  parent: Uuid,
   note: &WorkspaceNote,
   markdown: String,
-  skip_existing: bool,
+  source: &WorkspaceNoteSource,
 ) -> Result<bool> {
+  let workspace = source.workspace_id();
+  let space = source.destination_space_id(user.uid);
   state
     .workspace_access_control
     .enforce_action(&user.uid, &workspace, Action::Write)
@@ -312,13 +344,11 @@ async fn save_note(
   };
   let revision = digest(&original);
   if folder.get_view(&id_string, user.uid).is_some() {
+    let notion = source.is_notion();
     ensure!(
-      is_private_root_page(&folder, user.uid, workspace, &id_string),
+      is_synced_private_page(&folder, user.uid, workspace, space, &id_string),
       NoteSyncConflict::Moved
     );
-    if skip_existing {
-      return Ok(false);
-    }
     let document = get_latest_collab_document(
       &state.collab_storage,
       GetCollabOrigin::User { uid: user.uid },
@@ -326,8 +356,17 @@ async fn save_note(
       id,
     )
     .await?;
-    let Some(update) = refresh_document(document, id, original, revision)? else {
-      return Ok(false);
+    let snapshot: Option<String> = document
+      .data
+      .get_with_txn(&document.transact(), WORKSPACE_SYNC_SNAPSHOT);
+    ensure!(snapshot.is_some(), NoteSyncConflict::Moved);
+    let moved =
+      place_synced_private_page(state, user.clone(), workspace, space, id, parent).await?;
+    if source.skip_existing() {
+      return Ok(moved);
+    }
+    let Some(update) = refresh_document(document, id, original, revision, notion)? else {
+      return Ok(moved);
     };
     update_page_collab_data(
       state,
@@ -343,12 +382,16 @@ async fn save_note(
     let title: String = note.title.chars().take(255).collect();
     let mut document =
       Document::create(&id.to_string(), parse(id, original)?, default_client_id())?;
-    let hash = digest_data(&document.get_document_data()?)?;
+    let data = document.get_document_data()?;
+    let hash = digest_data(&data)?;
     let root = document.data.clone();
     {
       let mut txn = document.transact_mut();
       root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, hash);
       root.insert(&mut txn, WORKSPACE_SYNC_REVISION, revision);
+      if source.is_notion() {
+        root.insert(&mut txn, NOTION_SOURCE_BLOCKS, additions::snapshot(&data)?);
+      }
     }
     let params = CollabParams {
       object_id: id,
@@ -360,11 +403,11 @@ async fn save_note(
       state,
       user.clone(),
       workspace,
-      &workspace,
+      &parent,
       id,
       Some(&title),
       params,
-      true,
+      DocumentPlacement::Synced { space },
     )
     .await?;
   }
@@ -376,6 +419,7 @@ fn refresh_document(
   id: Uuid,
   markdown: String,
   revision: String,
+  merge_notion: bool,
 ) -> Result<Option<Vec<u8>>> {
   let (mut collab, mut body) = document.split();
   let root = collab.data.clone();
@@ -386,16 +430,35 @@ fn refresh_document(
   if revision == previous {
     return Ok(None);
   }
-  let expected: String = root
-    .get_with_txn(&txn, WORKSPACE_SYNC_SNAPSHOT)
-    .unwrap_or_default();
-  ensure!(
-    expected == digest_data(&body.get_document_data(&txn)?)?,
-    NoteSyncConflict::LocalEdit
-  );
-  body.reset_with_data(&mut txn, Some(parse(id, markdown)?))?;
-  let hash = digest_data(&body.get_document_data(&txn)?)?;
-  root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, hash);
+  let expected: Option<String> = root.get_with_txn(&txn, WORKSPACE_SYNC_SNAPSHOT);
+  let current = body.get_document_data(&txn)?;
+  let incoming = parse(id, markdown)?;
+  let source_blocks = if expected.as_deref() == Some(digest_data(&current)?.as_str()) {
+    body.reset_with_data(&mut txn, Some(incoming))?;
+    let updated = body.get_document_data(&txn)?;
+    root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, digest_data(&updated)?);
+    if merge_notion {
+      Some(additions::snapshot(&updated)?)
+    } else {
+      None
+    }
+  } else {
+    ensure!(
+      merge_notion && expected.is_some() && !previous.is_empty(),
+      NoteSyncConflict::LocalEdit
+    );
+    let baseline: Option<String> = root.get_with_txn(&txn, NOTION_SOURCE_BLOCKS);
+    // Normalize rich text the same way as the persisted document before comparing blocks.
+    let incoming =
+      Document::create(&id.to_string(), incoming, default_client_id())?.get_document_data()?;
+    let source_blocks =
+      additions::append(&body, &mut txn, &current, &incoming, baseline.as_deref())?;
+    // Keep the clean snapshot unchanged: a later run must still protect local edits and deletion.
+    Some(source_blocks)
+  };
+  if let Some(source_blocks) = source_blocks {
+    root.insert(&mut txn, NOTION_SOURCE_BLOCKS, source_blocks);
+  }
   root.insert(&mut txn, WORKSPACE_SYNC_REVISION, revision);
   Ok(Some(txn.encode_update_v1()))
 }
@@ -490,12 +553,12 @@ mod tests {
     let (collab, _) = open().split();
     assert!(collab.to_json_value()[WORKSPACE_SYNC_SNAPSHOT].is_string());
     assert!(
-      refresh_document(open(), id, original.into(), digest(original))
+      refresh_document(open(), id, original.into(), digest(original), false)
         .unwrap()
         .is_none()
     );
     let changed = "# Changed\n\n[Unsafe](javascript:alert%281%29)";
-    let update = refresh_document(open(), id, changed.into(), digest(changed))
+    let update = refresh_document(open(), id, changed.into(), digest(changed), false)
       .unwrap()
       .unwrap();
     let mut replica = open();
@@ -508,7 +571,7 @@ mod tests {
     assert!(replica.paragraphs().join(" ").contains("Unsafe"));
     assert!(!replica.to_markdown_text().join(" ").contains("javascript:"));
     assert!(
-      refresh_document(replica, id, changed.into(), digest(changed))
+      refresh_document(replica, id, changed.into(), digest(changed), false)
         .unwrap()
         .is_none()
     );
@@ -524,13 +587,96 @@ mod tests {
       .clone();
     edited.delete_block(&first).unwrap();
     assert!(
-      refresh_document(edited, id, original.into(), digest(original))
+      refresh_document(edited, id, original.into(), digest(original), false)
         .unwrap()
         .is_none()
     );
     let mut edited = open();
     edited.delete_block(&first).unwrap();
-    let error = refresh_document(edited, id, changed.into(), digest(changed)).unwrap_err();
+    let error = refresh_document(edited, id, changed.into(), digest(changed), false).unwrap_err();
     assert_eq!(save_failure_reason(&error), "local_edit");
+  }
+
+  #[test]
+  fn notion_sync_adds_missing_blocks_without_overwriting_local_content() {
+    let id = Uuid::new_v4();
+    let id_string = id.to_string();
+    let original = "Before\n\nAlready here";
+    let mut document = Document::create(
+      &id_string,
+      parse(id, original.into()).unwrap(),
+      default_client_id(),
+    )
+    .unwrap();
+    let data = document.get_document_data().unwrap();
+    let snapshot = digest_data(&data).unwrap();
+    let root = document.data.clone();
+    {
+      let mut txn = document.transact_mut();
+      root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, snapshot.clone());
+      root.insert(&mut txn, WORKSPACE_SYNC_REVISION, digest(original));
+    }
+    // Simulate an older note without a source-block baseline and with a local paragraph.
+    let (mut collab, body) = document.split();
+    {
+      let mut txn = collab.transact_mut();
+      let local = parse(id, "Only in PonyNotes".into()).unwrap();
+      additions::append(&body, &mut txn, &data, &local, None).unwrap();
+    }
+    let mut replica = Document::open(collab).unwrap();
+    let apply = |replica: &mut Document, markdown: &str| {
+      let editable = Document::open_with_options(
+        CollabOrigin::Empty,
+        replica.encode_collab().unwrap().into(),
+        &id_string,
+        default_client_id(),
+      )
+      .unwrap();
+      if let Some(update) =
+        refresh_document(editable, id, markdown.into(), digest(markdown), true).unwrap()
+      {
+        replica
+          .transact_mut()
+          .apply_update(Update::decode_v1(&update).unwrap())
+          .unwrap();
+        true
+      } else {
+        false
+      }
+    };
+
+    let changed = "Before\n\nAlready here\n\nFrom **Notion**\n\n- Parent\n  - Child";
+    assert!(apply(&mut replica, changed));
+    assert!(!apply(&mut replica, changed));
+    let markdown = replica.to_markdown_text().join("\n");
+    assert!(markdown.contains("Only in PonyNotes"));
+    assert!(markdown.contains("From **Notion**"));
+    assert!(markdown.contains("Parent") && markdown.contains("Child"));
+    assert_eq!(markdown.matches("Already here").count(), 1);
+
+    let data = replica.get_document_data().unwrap();
+    let texts = data.meta.text_map.as_ref().unwrap();
+    let parent = data
+      .blocks
+      .values()
+      .find(|block| {
+        texts
+          .get(block.external_id.as_ref().unwrap_or(&block.id))
+          .is_some_and(|delta| delta.contains("Parent"))
+      })
+      .unwrap();
+    assert_eq!(data.meta.children_map[&parent.children].len(), 1);
+    let first = &data.meta.children_map[&data.blocks[&data.page_id].children][0];
+    replica.delete_block(first).unwrap();
+    let next = format!("{changed}\n\nAnother Notion paragraph");
+    assert!(apply(&mut replica, &next));
+    let markdown = replica.to_markdown_text().join("\n");
+    assert!(!markdown.contains("Before"));
+    assert!(markdown.contains("Another Notion paragraph"));
+    assert_eq!(markdown.matches("From **Notion**").count(), 1);
+    let stored: Option<String> = replica
+      .data
+      .get_with_txn(&replica.transact(), WORKSPACE_SYNC_SNAPSHOT);
+    assert_eq!(stored, Some(snapshot));
   }
 }
