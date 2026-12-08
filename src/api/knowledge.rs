@@ -157,6 +157,8 @@ async fn knowledge(
         | "manual_edit"
         | "save_manual"
         | "regenerate_summary"
+        | "add_document_tag"
+        | "download_document"
         | "import_url"
         | "web_import_options"
         | "data_source"
@@ -186,6 +188,22 @@ async fn knowledge(
   }
   let result: anyhow::Result<HttpResponse> = async {
     let session = library::Session::authenticate(&client, uuid, uid, &auth.token).await?;
+    if action.as_str() == "download_document" {
+      let file =
+        library::download_document(&state.pg_pool, &client, &session, &auth.token, &payload)
+          .await?;
+      let length = file.content_length();
+      let mut response = HttpResponse::Ok();
+      response
+        .insert_header(("Cache-Control", "private, no-store"))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .insert_header(("Content-Disposition", "attachment"))
+        .content_type("application/octet-stream");
+      if let Some(size) = length {
+        response.no_chunking(size);
+      }
+      return Ok(response.streaming(file.bytes_stream()));
+    }
     if action.as_str() == "gallery_image" {
       let (mime, image) =
         library::gallery_image(&state.pg_pool, &client, &session, &auth.token, &payload).await?;

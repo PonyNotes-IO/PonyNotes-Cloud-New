@@ -27,6 +27,8 @@ pub const ACTIONS: &[&str] = &[
   "delete",
   "documents",
   "document",
+  "download_document",
+  "add_document_tag",
   "regenerate_summary",
   "sources",
   "wiki",
@@ -274,14 +276,21 @@ pub async fn execute(
   if matches!(action, "rename" | "icon" | "delete") {
     return manage_base(pool, client, session, action, payload).await;
   }
-  if action == "regenerate_summary" {
+  if matches!(action, "regenerate_summary" | "add_document_tag") {
     session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
     let id = uuid(payload, "document_id")?;
     let mut tx = pool.begin().await?;
-    // The native refresh enqueues a new job on every POST, even if one is already pending.
+    // Serialize native read/modify/write operations across Cloud replicas.
     let locked: bool =
       sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("summary:{id}"))
+        .bind(if action == "regenerate_summary" {
+          format!("summary:{id}")
+        } else {
+          format!(
+            "document-tags:{}",
+            base_id(payload, &uuid(payload, "workspace_id")?.to_string())?
+          )
+        })
         .fetch_one(&mut *tx)
         .await?;
     require(locked, 409)?;
@@ -619,6 +628,50 @@ pub(crate) fn read_base<'a>(
 
 pub use crate::content::upload_file;
 
+fn downloadable(entry: &Value) -> bool {
+  entry["type"] == "manual"
+    || (entry["type"] == "file" && entry["file_path"].as_str().is_some_and(|p| !p.is_empty()))
+}
+
+pub async fn download_document(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  token: &str,
+  payload: &Value,
+) -> Result<reqwest::Response> {
+  let wid = uuid(payload, "workspace_id")?.to_string();
+  let bid = base_id(payload, &wid)?;
+  let id = uuid(payload, "document_id")?;
+  session.can_write(&wid)?;
+  let (state, config) = load(&mut *pool.acquire().await?, false).await?;
+  let (_, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  require(mapping["ready"] == true, 503)?;
+  let key = text(&state["service"], "api_key")?;
+  let kb = text(mapping, "id")?;
+  let visible = visible_views(client, token, &wid).await?;
+  let response = client
+    .weknora(key, &format!("knowledge/{id}"), Method::GET, None)
+    .await?;
+  let entry = &response["data"];
+  require(
+    entry["id"] == id.to_string()
+      && entry_source(entry, kb, &wid, &session.uid.to_string(), &visible).is_some(),
+    403,
+  )?;
+  require(downloadable(entry), 404)?;
+  let response = client
+    .http
+    .get(format!("{}knowledge/{id}/download", client.base))
+    .header("X-API-Key", key)
+    .send()
+    .await?;
+  if !response.status().is_success() {
+    return Err(anyhow!(UpstreamStatus(response.status())));
+  }
+  Ok(response)
+}
+
 pub async fn gallery_image(
   pool: &PgPool,
   client: &Client,
@@ -671,6 +724,7 @@ pub(crate) async fn read(
       | "wiki_delete_page"
       | "wiki_revert"
       | "regenerate_summary"
+      | "add_document_tag"
   );
   if requires_write {
     session.can_write(&wid)?;
@@ -809,7 +863,10 @@ pub(crate) async fn read(
     )
     .await;
   }
-  if matches!(action, "document" | "regenerate_summary") {
+  if matches!(
+    action,
+    "document" | "regenerate_summary" | "add_document_tag"
+  ) {
     let id = uuid(payload, "document_id")?;
     let response = client
       .weknora(key, &format!("knowledge/{id}"), Method::GET, None)
@@ -818,6 +875,46 @@ pub(crate) async fn read(
     let mut source =
       entry_source(entry, kb, &wid, &uid, &visible).ok_or_else(|| anyhow!(Rejected(403)))?;
     require(entry["id"] == id.to_string(), 403)?;
+    if action == "add_document_tag" {
+      let name = text(payload, "name")?.trim();
+      require(
+        (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control),
+        400,
+      )?;
+      let current = optional_array(&entry["tags"])?;
+      if !current.iter().any(|tag| tag["name"] == name) {
+        require(current.len() < 50, 400)?;
+        let mut ids = current
+          .iter()
+          .map(|tag| text(tag, "id").map(str::to_owned))
+          .collect::<Result<Vec<_>>>()?;
+        let catalog = crate::web_import::tags(client, key, kb).await?;
+        let tag_id = if let Some(tag) = catalog.iter().find(|tag| tag["name"] == name) {
+          text(tag, "id")?.to_owned()
+        } else {
+          require(info["can_manage"] == true, 403)?;
+          let created = client
+            .weknora(
+              key,
+              &format!("knowledge-bases/{kb}/tags"),
+              Method::POST,
+              Some(&json!({"name":name})),
+            )
+            .await?;
+          text(&created["data"], "id")?.to_owned()
+        };
+        ids.push(tag_id);
+        client
+          .weknora(
+            key,
+            "knowledge/tags",
+            Method::PUT,
+            Some(&json!({"kb_id":kb,"knowledge_ids":[id],"tag_ids":ids})),
+          )
+          .await?;
+      }
+      return Ok(json!({"document_id":id}));
+    }
     if action == "regenerate_summary" {
       require(entry["parse_status"] == "completed", 409)?;
       if !matches!(
@@ -879,6 +976,8 @@ pub(crate) async fn read(
     ] {
       source[field] = entry[field].clone();
     }
+    source["file_name"] = entry["file_name"].clone();
+    source["can_download"] = json!(info["can_write"] == true && downloadable(entry));
     source["status"] = entry["parse_status"].clone();
     source["can_generate_summary"] =
       json!(info["can_write"] == true && entry["parse_status"] == "completed");

@@ -6,7 +6,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-async fn tags(client: &Client, key: &str, kb: &str) -> Result<Vec<Value>> {
+pub(crate) async fn tags(client: &Client, key: &str, kb: &str) -> Result<Vec<Value>> {
   let mut tags = Vec::new();
   for page in 1..=100 {
     let response = client
