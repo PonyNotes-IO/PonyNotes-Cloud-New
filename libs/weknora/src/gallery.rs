@@ -80,7 +80,8 @@ pub(crate) async fn list(
       }
       Some(json!({
         "id":id,"document_id":source_id,"title":allowed[source_id],
-        "caption":asset["caption"].as_str().unwrap_or_default().chars().take(400).collect::<String>()
+        "caption":asset["caption"].as_str().unwrap_or_default(),
+        "ocr_text":asset["ocr_text"].as_str().unwrap_or_default()
       }))
     })
     .collect();
