@@ -15,6 +15,10 @@ pub const ACTIONS: &[&str] = &[
   "import_notes",
   "manual_edit",
   "save_manual",
+  "base_settings",
+  "save_base_settings",
+  "settings_catalog",
+  "base_activity",
   "visibility",
   "favorite",
   "rename",
@@ -250,6 +254,12 @@ pub async fn execute(
   if matches!(action, "create" | "duplicate") {
     return create(pool, client, session, payload, action == "duplicate").await;
   }
+  if matches!(
+    action,
+    "base_settings" | "save_base_settings" | "settings_catalog" | "base_activity"
+  ) {
+    return crate::base_settings::execute(pool, client, session, action, payload).await;
+  }
   if action == "wiki_enable" {
     let wid = uuid(payload, "workspace_id")?.to_string();
     let bid = base_id(payload, &wid)?;
@@ -329,7 +339,7 @@ pub(crate) fn base_id(payload: &Value, wid: &str) -> Result<String> {
   }
 }
 
-fn base_name(payload: &Value) -> Result<&str> {
+pub(crate) fn base_name(payload: &Value) -> Result<&str> {
   let name = payload["name"].as_str().unwrap_or_default().trim();
   require(
     (1..=100).contains(&name.chars().count()) && !name.chars().any(char::is_control),

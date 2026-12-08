@@ -146,6 +146,7 @@ async fn knowledge(
     let permission = if matches!(
       action.as_str(),
       "create"
+        | "save_base_settings"
         | "rename"
         | "icon"
         | "duplicate"
