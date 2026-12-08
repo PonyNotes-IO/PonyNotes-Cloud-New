@@ -28,6 +28,9 @@ pub const ACTIONS: &[&str] = &[
   "wiki",
   "wiki_graph",
   "wiki_page",
+  "wiki_update_page",
+  "wiki_delete_page",
+  "wiki_history",
   "wiki_enable",
   "wiki_create_folder",
   "wiki_create_page",
@@ -652,6 +655,8 @@ pub(crate) async fn read(
       | "wiki_enable"
       | "wiki_create_folder"
       | "wiki_create_page"
+      | "wiki_update_page"
+      | "wiki_delete_page"
       | "regenerate_summary"
   );
   if requires_write {
@@ -767,7 +772,10 @@ pub(crate) async fn read(
     )
     .await;
   }
-  if matches!(action, "wiki" | "wiki_page" | "wiki_graph") {
+  if matches!(
+    action,
+    "wiki" | "wiki_page" | "wiki_graph" | "wiki_update_page" | "wiki_delete_page" | "wiki_history"
+  ) {
     return wiki(
       client,
       key,
@@ -1021,6 +1029,14 @@ async fn search(
   Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}))
 }
 
+fn wiki_edit_source(value: &Value) -> Option<&str> {
+  match value.as_str()? {
+    "" => Some("pipeline"),
+    source @ ("user" | "agent" | "pipeline" | "revert") => Some(source),
+    _ => None,
+  }
+}
+
 fn wiki_source_id(reference: &Value) -> Option<&str> {
   let reference = reference.as_str()?;
   Some(reference.split_once('|').map_or(reference, |(id, _)| id))
@@ -1260,7 +1276,7 @@ async fn wiki(
     "wiki_model_required"
   };
   if !enabled {
-    require(action != "wiki_page", 404)?;
+    require(matches!(action, "wiki" | "wiki_graph"), 404)?;
     return Ok(with_document(
       json!({"pages":[],"status":status,"wiki_enabled":false}),
     ));
@@ -1292,7 +1308,10 @@ async fn wiki(
           .any(|reference| wiki_source_id(reference) == Some(id))
       })
   };
-  if action == "wiki_page" {
+  if matches!(
+    action,
+    "wiki_page" | "wiki_update_page" | "wiki_delete_page" | "wiki_history"
+  ) {
     let slug = payload["slug"]
       .as_str()
       .ok_or_else(|| anyhow!(Rejected(400)))?;
@@ -1311,7 +1330,58 @@ async fn wiki(
     let page = client
       .weknora(key, url.path().trim_start_matches('/'), Method::GET, None)
       .await?;
-    require(readable(&page), 403)?;
+    require(page["slug"] == slug && readable(&page), 403)?;
+    let path = url.path().trim_start_matches('/');
+    let signed_manual = wiki_manual_readable(&page, key, kb, slug);
+    if action == "wiki_history" {
+      let history_path = path.replacen("/wiki/pages/", "/wiki/revisions/", 1);
+      let history = client
+        .weknora(key, &format!("{history_path}?limit=200"), Method::GET, None)
+        .await?;
+      // Revisions omit source_refs, so return only version metadata.
+      let revisions: Vec<_> = optional_array(&history["revisions"])?
+        .into_iter()
+        .filter(|rev| {
+          rev["knowledge_base_id"] == kb && rev["page_id"] == page["id"] && rev["slug"] == slug
+        })
+        .map(|rev| json!({
+          "version":rev["version"], "updated_at":rev["edited_at"],
+          "edit_source":wiki_edit_source(&rev["edit_source"])
+        }))
+        .collect();
+      return Ok(
+        json!({"version":page["version"], "updated_at":page["updated_at"],
+          "edit_source":wiki_edit_source(&page["last_edit_source"]), "revisions":revisions}),
+      );
+    }
+    if matches!(action, "wiki_update_page" | "wiki_delete_page") {
+      require(payload["version"].as_u64().is_some_and(|v| v > 0), 400)?;
+      require(payload["version"] == page["version"], 409)?;
+      if action == "wiki_delete_page" {
+        client.weknora(key, path, Method::DELETE, None).await?;
+      } else {
+        // The native update API cannot replace a manual page's content-bound signature.
+        require(!signed_manual, 409)?;
+        let title = payload["title"].as_str().unwrap_or_default().trim();
+        require(
+          (1..=512).contains(&title.chars().count()) && !title.chars().any(char::is_control),
+          400,
+        )?;
+        let content = payload["content"]
+          .as_str()
+          .ok_or_else(|| anyhow!(Rejected(400)))?;
+        require(content.chars().count() <= 200000, 413)?;
+        let mut update = json!({"title":title,"content":content,"version":page["version"]});
+        if let Some(summary) = payload.get("summary") {
+          require(summary.is_string(), 400)?;
+          update["summary"] = summary.clone();
+        }
+        client
+          .weknora(key, path, Method::PUT, Some(&update))
+          .await?;
+      }
+      return Ok(json!({"id":slug}));
+    }
     let content = page["content"].as_str().unwrap_or("");
     let mut seen = HashSet::new();
     let references = page["source_refs"]
@@ -1331,6 +1401,7 @@ async fn wiki(
       "page_type":page["page_type"],
       "version":page["version"],
       "aliases":page["aliases"],
+      "editable_content":!signed_manual,
       "updated_at":page["updated_at"],
       "summary":page["summary"],
       "sources":references,
