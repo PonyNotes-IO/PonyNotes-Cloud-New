@@ -93,6 +93,47 @@ fn project(base: &Value) -> Value {
   values
 }
 
+fn activity_query(input: &Value) -> Result<String> {
+  let mut query = format!(
+    "limit=50&after_id={}",
+    input["after_id"].as_u64().unwrap_or(0)
+  );
+  for key in ["action", "outcome"] {
+    if let Some(value) = input.get(key) {
+      let value = value.as_str().ok_or_else(|| anyhow!(Rejected(400)))?;
+      require(
+        !value.is_empty()
+          && value.len() <= 100
+          && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_')),
+        400,
+      )?;
+      query.push_str(&format!("&{key}={value}"));
+    }
+  }
+  Ok(query)
+}
+
+fn activity_event(event: &Value) -> Value {
+  let parsed = event["details"]
+    .as_str()
+    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+  let details = parsed.as_ref().unwrap_or(&event["details"]);
+  // A KB-scoped audit row alone does not establish access to a note or wiki page.
+  let title = match event["target_type"].as_str() {
+    Some("knowledge_base" | "data_source" | "knowledge_tag") => ["title", "name", "type"]
+      .iter()
+      .find_map(|key| details[*key].as_str().filter(|s| !s.trim().is_empty())),
+    _ => None,
+  };
+  json!({
+    "action": event["action"], "outcome": event["outcome"], "created_at": event["created_at"],
+    "actor_user_id": event["actor_user_id"], "target_type": event["target_type"], "target_name": title,
+    "item_count": details["total"].as_u64().or_else(|| details["count"].as_u64()),
+  })
+}
+
 fn patch(base: &Value, input: &Value, locked: bool) -> Result<Value> {
   let changes = input["changes"]
     .as_object()
@@ -268,12 +309,12 @@ pub(crate) async fn execute(
   let path = format!("knowledge-bases/{kb}");
   let key = text(&state["service"], "api_key")?;
   if action == "base_activity" {
-    let after = input["after_id"].as_u64().unwrap_or(0);
+    let query = activity_query(input)?;
     let login = tenant_login(client, &state).await?;
     let response = sync::admin(
       client,
       &login,
-      &format!("{path}/activity?limit=50&after_id={after}"),
+      &format!("{path}/activity?{query}"),
       Method::GET,
       None,
     )
@@ -281,7 +322,7 @@ pub(crate) async fn execute(
     let events = crate::optional_array(&response["data"])?
       .into_iter()
       .filter(|v| v["scope_type"] == "knowledge_base" && v["scope_id"] == kb)
-      .map(|v| json!({"action":v["action"],"outcome":v["outcome"],"created_at":v["created_at"]}))
+      .map(|v| activity_event(&v))
       .collect::<Vec<_>>();
     return Ok(json!({"events":events,"next_cursor":response["next_cursor"]}));
   }
