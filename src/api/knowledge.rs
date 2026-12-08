@@ -165,6 +165,7 @@ async fn knowledge(
         | "wiki_create_page"
         | "wiki_update_page"
         | "wiki_delete_page"
+        | "wiki_revert"
         | "model_save"
         | "model_delete"
         | "model_bind"

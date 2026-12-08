@@ -31,6 +31,8 @@ pub const ACTIONS: &[&str] = &[
   "wiki_update_page",
   "wiki_delete_page",
   "wiki_history",
+  "wiki_revision",
+  "wiki_revert",
   "wiki_enable",
   "wiki_create_folder",
   "wiki_create_page",
@@ -657,6 +659,7 @@ pub(crate) async fn read(
       | "wiki_create_page"
       | "wiki_update_page"
       | "wiki_delete_page"
+      | "wiki_revert"
       | "regenerate_summary"
   );
   if requires_write {
@@ -774,7 +777,14 @@ pub(crate) async fn read(
   }
   if matches!(
     action,
-    "wiki" | "wiki_page" | "wiki_graph" | "wiki_update_page" | "wiki_delete_page" | "wiki_history"
+    "wiki"
+      | "wiki_page"
+      | "wiki_graph"
+      | "wiki_update_page"
+      | "wiki_delete_page"
+      | "wiki_history"
+      | "wiki_revision"
+      | "wiki_revert"
   ) {
     return wiki(
       client,
@@ -1310,7 +1320,12 @@ async fn wiki(
   };
   if matches!(
     action,
-    "wiki_page" | "wiki_update_page" | "wiki_delete_page" | "wiki_history"
+    "wiki_page"
+      | "wiki_update_page"
+      | "wiki_delete_page"
+      | "wiki_history"
+      | "wiki_revision"
+      | "wiki_revert"
   ) {
     let slug = payload["slug"]
       .as_str()
@@ -1333,24 +1348,85 @@ async fn wiki(
     require(page["slug"] == slug && readable(&page), 403)?;
     let path = url.path().trim_start_matches('/');
     let signed_manual = wiki_manual_readable(&page, key, kb, slug);
-    if action == "wiki_history" {
+    if matches!(action, "wiki_history" | "wiki_revision" | "wiki_revert") {
+      let page_id = text(&page, "id")?;
+      let eligible = |rev: &Value| {
+        rev["page_id"] == page_id
+          && rev["slug"] == slug
+          && wiki_readable(rev, kb, &allowed)
+          && document.as_deref().is_none_or(|id| {
+            rev["source_refs"]
+              .as_array()
+              .is_some_and(|refs| refs.iter().any(|r| wiki_source_id(r) == Some(id)))
+          })
+      };
       let history_path = path.replacen("/wiki/pages/", "/wiki/revisions/", 1);
+      if action != "wiki_history" {
+        let version = payload["version"]
+          .as_u64()
+          .filter(|v| *v > 0)
+          .ok_or_else(|| anyhow!(Rejected(400)))?;
+        require(payload["page_id"] == page_id, 409)?;
+        let latest = page["version"]
+          .as_u64()
+          .ok_or_else(|| anyhow!(Rejected(409)))?;
+        require(version < latest, 409)?;
+        let rev = client
+          .weknora(
+            key,
+            &format!("{history_path}?version={version}"),
+            Method::GET,
+            None,
+          )
+          .await?;
+        require(rev["version"] == version && eligible(&rev), 403)?;
+        if action == "wiki_revert" {
+          require(!signed_manual && payload["expected_version"] == latest, 409)?;
+          let endpoint = format!("knowledgebase/{kb}/wiki/revert");
+          let restored = client.weknora(key, &endpoint, Method::POST, Some(&json!({
+            "slug":slug, "version":version, "expected_page_id":page_id, "expected_version":latest
+          }))).await?;
+          require(
+            restored["id"] == page_id
+              && restored["knowledge_base_id"] == kb
+              && restored["slug"] == slug
+              && restored["version"].as_u64().is_some_and(|v| v > latest),
+            409,
+          )?;
+          return Ok(json!({"id":slug,"version":restored["version"]}));
+        }
+        let body = rev["content"].as_str().unwrap_or("");
+        return Ok(
+          json!({"version":version,"title":rev["title"],"summary":rev["summary"],
+          "content":body.chars().take(200000).collect::<String>(),"truncated":body.chars().count()>200000}),
+        );
+      }
       let history = client
         .weknora(key, &format!("{history_path}?limit=200"), Method::GET, None)
         .await?;
-      // Revisions omit source_refs, so return only version metadata.
+      // The native list and page are separate reads. Avoid comparing two different heads.
+      require(
+        history["current_version"].is_null() || history["current_version"] == page["version"],
+        409,
+      )?;
+      let content = page["content"].as_str().unwrap_or("");
+      // Old engine rows have no source evidence. Keep metadata visible but never expose their text.
       let revisions: Vec<_> = optional_array(&history["revisions"])?
         .into_iter()
         .filter(|rev| {
           rev["knowledge_base_id"] == kb && rev["page_id"] == page["id"] && rev["slug"] == slug
         })
-        .map(|rev| json!({
-          "version":rev["version"], "updated_at":rev["edited_at"],
-          "edit_source":wiki_edit_source(&rev["edit_source"])
-        }))
+        .map(|rev| {
+          json!({
+            "version":rev["version"], "updated_at":rev["edited_at"],
+            "edit_source":wiki_edit_source(&rev["edit_source"]), "snapshot_available":eligible(rev)
+          })
+        })
         .collect();
       return Ok(
-        json!({"version":page["version"], "updated_at":page["updated_at"],
+        json!({"version":page["version"], "page_id":page_id, "updated_at":page["updated_at"],
+          "title":page["title"],"summary":page["summary"],"content":content.chars().take(200000).collect::<String>(),
+          "truncated":content.chars().count()>200000,
           "edit_source":wiki_edit_source(&page["last_edit_source"]), "revisions":revisions}),
       );
     }

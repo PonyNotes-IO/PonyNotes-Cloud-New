@@ -87,6 +87,8 @@ def compose(*args, capture=False):
     command += ["-f", "compose.local.json"]
     if Path("images.lock.json").exists():
         command += ["-f", "images.lock.json"]
+        if Path("compose.wiki-history.json").exists():
+            command += ["-f", "compose.wiki-history.json"]
     return subprocess.run(command + list(args), check=True, text=True, capture_output=capture)
 
 

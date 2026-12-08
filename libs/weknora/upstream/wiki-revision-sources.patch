@@ -1,0 +1,179 @@
+diff --git a/internal/application/repository/wiki_page.go b/internal/application/repository/wiki_page.go
+index 68c80c2..576bdb1 100644
+--- a/internal/application/repository/wiki_page.go
++++ b/internal/application/repository/wiki_page.go
+@@ -186,7 +186,7 @@ func updateWikiPageRow(db *gorm.DB, page *types.WikiPage) error {
+ // wikiRevisionListColumns is the projection for revision listings — every
+ // column except the potentially multi-hundred-KB content body.
+ const wikiRevisionListColumns = "id, tenant_id, knowledge_base_id, page_id, slug, version, " +
+-	"title, page_type, status, summary, aliases, edit_source, editor_id, edited_at, created_at"
++	"title, page_type, status, summary, aliases, source_refs, edit_source, editor_id, edited_at, created_at"
+ 
+ // ListRevisions returns snapshots for a page newest-first, content omitted.
+ func (r *wikiPageRepository) ListRevisions(
+diff --git a/internal/application/service/wiki_page.go b/internal/application/service/wiki_page.go
+index 0af0bda..218df69 100644
+--- a/internal/application/service/wiki_page.go
++++ b/internal/application/service/wiki_page.go
+@@ -127,10 +127,17 @@ func (s *wikiPageService) CreatePage(ctx context.Context, page *types.WikiPage)
+ // nothing, etc.) still persist through `UpdateMeta` but leave `version`
+ // untouched so consumers can treat a bump as a real edit signal.
+ func (s *wikiPageService) UpdatePage(ctx context.Context, page *types.WikiPage) (*types.WikiPage, error) {
++	return s.updatePage(ctx, page, false)
++}
++
++func (s *wikiPageService) updatePage(ctx context.Context, page *types.WikiPage, guardedRevert bool) (*types.WikiPage, error) {
+ 	existing, err := s.repo.GetBySlug(ctx, page.KnowledgeBaseID, page.Slug)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("get existing page: %w", err)
+ 	}
++	if guardedRevert && (page.ID != existing.ID || page.Version != existing.Version) {
++		return nil, repository.ErrWikiPageConflict
++	}
+ 	stripWikiPageInlineChunkCitations(page)
+ 
+ 	// ── Truncation choke point ────────────────
+@@ -260,7 +267,7 @@ func (s *wikiPageService) UpdatePage(ctx context.Context, page *types.WikiPage)
+ 	existing.OutLinks = s.parseOutLinks(existing.Content)
+ 	normalizeWikiHierarchy(existing)
+ 
+-	if contentChanged {
++	if contentChanged || guardedRevert {
+ 		// The new version is authored by whoever is driving this write.
+ 		existing.LastEditSource = types.WikiEditSourceFromContext(ctx)
+ 		existing.LastEditorID, _ = types.UserIDFromContext(ctx)
+@@ -342,6 +349,8 @@ func revisionFromPage(p *types.WikiPage) *types.WikiPageRevision {
+ 		Content:         p.Content,
+ 		Summary:         p.Summary,
+ 		Aliases:         append(types.StringArray(nil), p.Aliases...),
++		SourceRefs:      append(types.StringArray(nil), p.SourceRefs...),
++		ChunkRefs:       append(types.StringArray(nil), p.ChunkRefs...),
+ 		EditSource:      types.NormalizeWikiEditSource(p.LastEditSource),
+ 		EditorID:        p.LastEditorID,
+ 		EditedAt:        p.UpdatedAt,
+@@ -407,15 +416,25 @@ func (s *wikiPageService) GetRevision(
+ // RevertPageToVersion rolls the page back to a stored revision by applying
+ // that revision's content fields as a regular edit: the pre-revert state is
+ // snapshotted, version advances, links are re-parsed. Placement (folder,
+-// sort order) and provenance refs keep their current values — a revert is
+-// about content, not about undoing directory moves.
++// sort order) stays current. Source and chunk references follow the snapshot
++// when recorded. Guarded callers require that provenance and an unchanged head.
+ func (s *wikiPageService) RevertPageToVersion(
+ 	ctx context.Context, kbID string, slug string, version int,
++) (*types.WikiPage, error) {
++	return s.RevertPageToVersionGuarded(ctx, kbID, slug, version, "", 0)
++}
++
++func (s *wikiPageService) RevertPageToVersionGuarded(
++	ctx context.Context, kbID string, slug string, version int, expectedID string, expectedVersion int,
+ ) (*types.WikiPage, error) {
+ 	page, err := s.repo.GetBySlug(ctx, kbID, slug)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	guarded := expectedID != "" || expectedVersion != 0
++	if guarded && (expectedID != page.ID || expectedVersion != page.Version) {
++		return nil, repository.ErrWikiPageConflict
++	}
+ 	if version == page.Version {
+ 		return nil, ErrWikiRevertToCurrentVersion
+ 	}
+@@ -432,7 +451,15 @@ func (s *wikiPageService) RevertPageToVersion(
+ 	target.Status = rev.Status
+ 	target.Aliases = append(types.StringArray(nil), rev.Aliases...)
+ 
+-	return s.UpdatePage(types.WithWikiEditSource(ctx, types.WikiEditSourceRevert), &target)
++	if guarded && (rev.PageID != expectedID || len(rev.SourceRefs) == 0) {
++		return nil, repository.ErrWikiPageConflict
++	}
++	// Restore provenance together with the content when this snapshot recorded it.
++	if len(rev.SourceRefs) != 0 {
++		target.SourceRefs = rev.SourceRefs
++		target.ChunkRefs = rev.ChunkRefs
++	}
++	return s.updatePage(types.WithWikiEditSource(ctx, types.WikiEditSourceRevert), &target, guarded)
+ }
+ 
+ // GetPageBySlug retrieves a wiki page by its slug
+diff --git a/internal/handler/wiki_page.go b/internal/handler/wiki_page.go
+index 2d6a0d4..9aed01b 100644
+--- a/internal/handler/wiki_page.go
++++ b/internal/handler/wiki_page.go
+@@ -741,7 +741,7 @@ func (h *WikiPageHandler) RevertPage(c *gin.Context) {
+ 	}
+ 
+ 	ctx := c.Request.Context()
+-	updated, err := h.wikiService.RevertPageToVersion(ctx, kbID, slug, req.Version)
++	updated, err := h.wikiService.RevertPageToVersionGuarded(ctx, kbID, slug, req.Version, req.ExpectedPageID, req.ExpectedVersion)
+ 	if err != nil {
+ 		switch {
+ 		case stderrors.Is(err, repository.ErrWikiPageNotFound):
+diff --git a/internal/types/interfaces/wiki_page.go b/internal/types/interfaces/wiki_page.go
+index e1913a2..df54090 100644
+--- a/internal/types/interfaces/wiki_page.go
++++ b/internal/types/interfaces/wiki_page.go
+@@ -236,6 +236,7 @@ type WikiPageService interface {
+ 	// is snapshotted, version advances, and links are re-parsed. The edit is
+ 	// attributed to WikiEditSourceRevert.
+ 	RevertPageToVersion(ctx context.Context, kbID string, slug string, version int) (*types.WikiPage, error)
++	RevertPageToVersionGuarded(ctx context.Context, kbID string, slug string, version int, expectedID string, expectedVersion int) (*types.WikiPage, error)
+ 
+ 	// CreateIssue logs a new issue for a wiki page.
+ 	CreateIssue(ctx context.Context, issue *types.WikiPageIssue) (*types.WikiPageIssue, error)
+diff --git a/internal/types/wiki_page.go b/internal/types/wiki_page.go
+index 61f658a..60ce273 100644
+--- a/internal/types/wiki_page.go
++++ b/internal/types/wiki_page.go
+@@ -334,6 +334,9 @@ type WikiPageRevision struct {
+ 	Content         string      `json:"content,omitempty" gorm:"type:text" extensions:"x-agent,x-agent-max-runes=8000"`
+ 	Summary         string      `json:"summary" gorm:"type:text" extensions:"x-agent"`
+ 	Aliases         StringArray `json:"aliases" gorm:"type:json"`
++	// Source provenance captured with the old content. Legacy rows have no evidence.
++	SourceRefs StringArray `json:"source_refs,omitempty" gorm:"type:json"`
++	ChunkRefs  StringArray `json:"chunk_refs,omitempty" gorm:"type:json"`
+ 	// Author of THIS version (same semantics as WikiPage.LastEditSource).
+ 	EditSource string `json:"edit_source" gorm:"type:varchar(16);default:''" extensions:"x-agent"`
+ 	EditorID   string `json:"editor_id" gorm:"type:varchar(64);default:''"`
+@@ -410,6 +413,9 @@ type WikiPageRevisionListResponse struct {
+ // Slug travels in the body (not the path) for the same reason as
+ // WikiPageMoveRequest: hierarchical slugs collide with gin's catch-all.
+ type WikiPageRevertRequest struct {
++	// Optional precondition used by clients that authorized a particular page snapshot.
++	ExpectedPageID  string `json:"expected_page_id,omitempty"`
++	ExpectedVersion int    `json:"expected_version,omitempty"`
+ 	// Slug of the page to revert.
+ 	Slug string `json:"slug" binding:"required" extensions:"x-agent"`
+ 	// Revision to restore. Versions start at 1.
+diff --git a/migrations/sqlite/000052_wiki_revision_sources.down.sql b/migrations/sqlite/000052_wiki_revision_sources.down.sql
+new file mode 100644
+index 0000000..aace112
+--- /dev/null
++++ b/migrations/sqlite/000052_wiki_revision_sources.down.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE wiki_page_revisions DROP COLUMN source_refs;
++ALTER TABLE wiki_page_revisions DROP COLUMN chunk_refs;
+diff --git a/migrations/sqlite/000052_wiki_revision_sources.up.sql b/migrations/sqlite/000052_wiki_revision_sources.up.sql
+new file mode 100644
+index 0000000..7464891
+--- /dev/null
++++ b/migrations/sqlite/000052_wiki_revision_sources.up.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE wiki_page_revisions ADD COLUMN source_refs TEXT;
++ALTER TABLE wiki_page_revisions ADD COLUMN chunk_refs TEXT;
+diff --git a/migrations/versioned/000135_wiki_revision_sources.down.sql b/migrations/versioned/000135_wiki_revision_sources.down.sql
+new file mode 100644
+index 0000000..aace112
+--- /dev/null
++++ b/migrations/versioned/000135_wiki_revision_sources.down.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE wiki_page_revisions DROP COLUMN source_refs;
++ALTER TABLE wiki_page_revisions DROP COLUMN chunk_refs;
+diff --git a/migrations/versioned/000135_wiki_revision_sources.up.sql b/migrations/versioned/000135_wiki_revision_sources.up.sql
+new file mode 100644
+index 0000000..0a1cd90
+--- /dev/null
++++ b/migrations/versioned/000135_wiki_revision_sources.up.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE wiki_page_revisions ADD COLUMN source_refs JSONB;
++ALTER TABLE wiki_page_revisions ADD COLUMN chunk_refs JSONB;
