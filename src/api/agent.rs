@@ -14,9 +14,9 @@ use crate::{biz::authentication::jwt::UserUuid, state::AppState};
 mod conversations;
 pub(crate) use conversations::authorize_artifact_blob;
 mod automations;
+pub(crate) mod custom_models;
 mod note_tools;
 mod provisioning;
-mod custom_models;
 
 const SESSION_SECONDS: u64 = 86400;
 
@@ -493,11 +493,18 @@ async fn completions(
     return Err(error::ErrorBadRequest("请选择内部模型并提供消息"));
   }
   if AIModel::from_str(body["model"].as_str().unwrap_or_default()).is_some() {
+    let workspace: Option<String> = state
+      .redis_connection_manager
+      .clone()
+      .get(format!("agent:session:workspace:{token}"))
+      .await
+      .map_err(|_| error::ErrorServiceUnavailable("内部模型会话查询失败"))?;
     return builtin_completion(
       &state,
       uid,
-      token,
-      req.match_info().get("workspace_id"),
+      workspace
+        .as_deref()
+        .or(req.match_info().get("workspace_id")),
       body,
     )
     .await;
@@ -552,22 +559,14 @@ async fn completions(
   )
 }
 
-async fn builtin_completion(
+pub(crate) async fn builtin_completion(
   state: &AppState,
   uid: i64,
-  token: &str,
   workspace_id: Option<&str>,
   mut body: Value,
 ) -> actix_web::Result<HttpResponse> {
   let model = builtin_model(state, body["model"].as_str().unwrap_or_default())?;
-  let workspace: Option<String> = state
-    .redis_connection_manager
-    .clone()
-    .get(format!("agent:session:workspace:{token}"))
-    .await
-    .map_err(|_| error::ErrorServiceUnavailable("内部模型会话查询失败"))?;
-  let owner =
-    super::ai::resource_owner_uid(state, uid, workspace.as_deref().or(workspace_id)).await?;
+  let owner = super::ai::resource_owner_uid(state, uid, workspace_id).await?;
   if super::ai::check_ai_remaining_by_uid(state, owner).await? < 1 {
     return Ok(HttpResponse::PaymentRequired().json(json!({"error": {
       "code": "AI_LIMIT_EXCEEDED", "message": "AI 调用次数已用完，请升级订阅或购买补充包"

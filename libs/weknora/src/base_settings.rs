@@ -149,9 +149,7 @@ fn patch(base: &Value, input: &Value, locked: bool) -> Result<Value> {
       field(base, path) == original || field(base, path) == value,
       409,
     )?;
-    if path.starts_with("indexing_strategy.")
-      || matches!(path.as_str(), "embedding_model_id" | "storage_backend_id")
-    {
+    if matches!(path.as_str(), "embedding_model_id" | "storage_backend_id") {
       require(!locked || field(base, path) == value, 409)?;
     }
     if let Some((section, key)) = path.split_once('.') {
@@ -283,13 +281,15 @@ async fn apply_update(
   Ok(updated["data"].clone())
 }
 
-pub(crate) async fn execute(
+pub async fn execute(
   pool: &PgPool,
   client: &Client,
   session: &Session,
   action: &str,
   input: &Value,
+  builtins: &[Value],
 ) -> Result<Value> {
+  use crate::knowledge_chat as chat;
   let wid = library::uuid(input, "workspace_id")?.to_string();
   let bid = library::base_id(input, &wid)?;
   let write = action == "save_base_settings";
@@ -308,6 +308,18 @@ pub(crate) async fn execute(
   };
   let path = format!("knowledge-bases/{kb}");
   let key = text(&state["service"], "api_key")?;
+  let group = if wid == bid { "workspaces" } else { "bases" };
+  let private = info["visibility"] == "private";
+  if action == "models" {
+    let options = chat::options(&mut tx, &wid, session.user_id, private, builtins).await?;
+    tx.commit().await?;
+    let mut catalog = models::execute(pool, client, session, action, input).await?;
+    catalog["models"]
+      .as_array_mut()
+      .ok_or_else(|| anyhow!("invalid model catalog"))?
+      .extend(options);
+    return Ok(catalog);
+  }
   if action == "base_activity" {
     let query = activity_query(input)?;
     let login = tenant_login(client, &state).await?;
@@ -334,11 +346,44 @@ pub(crate) async fn execute(
     return catalog(client, &state, &wid, text(input, "kind")?, storage).await;
   }
   let locked = base["knowledge_count"].as_u64().unwrap_or(1) > 0;
+  let links = &mut config[group][&bid]["knowledge_chat"];
   if !write {
-    return Ok(json!({"values":project(base),"locked":locked}));
+    let mut values = project(base);
+    for path in chat::FIELDS {
+      if let Some(alias) = chat::alias(links, &values[path]) {
+        values[path] = json!(alias);
+      }
+    }
+    return Ok(json!({"values":values,"locked":locked}));
+  }
+  let mut input = input.clone();
+  let mut resolved = Vec::new();
+  for path in chat::FIELDS {
+    if input["changes"].get(path).is_none() {
+      continue;
+    }
+    if let Some(original) = input["original"][path].as_str() {
+      if let Some(id) = links[original].get("id") {
+        input["original"][path] = id.clone();
+      }
+    }
+    if let Some(alias) = input["changes"][path]
+      .as_str()
+      .filter(|s| s.starts_with("custom:") || s.starts_with("agent:"))
+    {
+      let options = chat::options(&mut tx, &wid, session.user_id, private, builtins).await?;
+      let option = options
+        .iter()
+        .find(|m| m["id"] == alias)
+        .ok_or_else(|| anyhow!(Rejected(403)))?;
+      let login = tenant_login(client, &state).await?;
+      input["changes"][path] =
+        chat::bind(client, &login, &wid, &bid, session.user_id, option, links).await?;
+      resolved.push(path);
+    }
   }
   let changes = &input["changes"];
-  let body = patch(base, input, locked)?;
+  let body = patch(base, &input, locked)?;
   if changes.get("indexing_strategy.graph_enabled") == Some(&Value::Bool(true))
     || changes.get("extract_config.enabled") == Some(&Value::Bool(true))
   {
@@ -366,6 +411,9 @@ pub(crate) async fn execute(
   if model_fields.iter().any(|(k, _)| changes.get(k).is_some()) {
     let options = catalog(client, &state, &wid, "models", storage).await?;
     for (path, kind) in model_fields {
+      if resolved.contains(&path) {
+        continue;
+      }
       if let Some(value) = changes.get(path) {
         require(
           value.is_string()
@@ -379,7 +427,13 @@ pub(crate) async fn execute(
     }
   }
   let updated = apply_update(client, key, kb, &body, changes).await?;
-  let group = if wid == bid { "workspaces" } else { "bases" };
+  if let Some(links) = links.as_object_mut() {
+    links.retain(|_, link| {
+      chat::FIELDS
+        .iter()
+        .any(|path| field(&updated, path) == &link["id"])
+    });
+  }
   let record = &mut config[group][&bid];
   if let Some(name) = body.get("name") {
     record["name"] = name.clone();
@@ -399,4 +453,55 @@ pub(crate) async fn execute(
   library::save(&mut tx, &config).await?;
   tx.commit().await?;
   Ok(json!({"updated":true}))
+}
+
+#[cfg(test)]
+mod activity_tests {
+  use super::*;
+
+  #[test]
+  fn filters_and_native_sync_record() {
+    let params = json!({"outcome":"success","action":"datasource.sync_completed","after_id":9});
+    assert_eq!(
+      activity_query(&params).unwrap(),
+      "limit=50&after_id=9&action=datasource.sync_completed&outcome=success"
+    );
+    assert!(activity_query(&json!({"action":"kb.updated&scope_id=other"})).is_err());
+    let mut event = json!({"action":"datasource.sync_completed","outcome":"success","actor_user_id":"","target_type":"data_source","details":{"name":"Notion","total":1,"sync_log_id":"private"}});
+    let row = activity_event(&event);
+    assert_eq!(row["target_name"], "Notion");
+    assert_eq!(row["item_count"], 1);
+    assert_eq!(row["actor_user_id"], "");
+    assert!(row.get("details").is_none());
+    event["details"] = json!(event["details"].to_string());
+    assert_eq!(activity_event(&event), row);
+    event["target_type"] = json!("knowledge");
+    assert!(activity_event(&event)["target_name"].is_null());
+  }
+}
+
+#[cfg(test)]
+mod indexing_tests {
+  use super::*;
+
+  #[test]
+  fn populated_base_can_switch_indexes_and_must_keep_one() {
+    let base = json!({"indexing_strategy": {
+      "vector_enabled":true,"keyword_enabled":true,"wiki_enabled":false,"graph_enabled":false
+    }});
+    let mut input = json!({
+      "changes":{"indexing_strategy.vector_enabled":false,"indexing_strategy.keyword_enabled":false},
+      "original":{"indexing_strategy.vector_enabled":true,"indexing_strategy.keyword_enabled":true}
+    });
+    assert!(patch(&base, &input, true).is_err());
+    input["original"]["indexing_strategy.wiki_enabled"] = json!(false);
+    input["changes"]["indexing_strategy.wiki_enabled"] = json!(true);
+    let updated = patch(&base, &input, true).unwrap();
+    assert_eq!(
+      updated["indexing_strategy"],
+      json!({
+        "vector_enabled":false,"keyword_enabled":false,"wiki_enabled":true,"graph_enabled":false
+      })
+    );
+  }
 }

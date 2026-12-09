@@ -30,7 +30,12 @@ fn unavailable(_: impl std::fmt::Display) -> actix_web::Error {
 
 // Keep discovery and credential resolution on the same rule. Ownership of the
 // conversation itself never grants permission to use or manage a model.
-const MODEL_SCOPE: &str = "(($3 AND m.creator_uid=$2) OR (NOT $3 AND m.workspace_id=$1 AND m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL))";
+fn model_scope() -> String {
+  format!(
+    "(($3 AND m.creator_uid=$2) OR (NOT $3 AND {}))",
+    ponynotes_weknora::knowledge_chat::WORKSPACE_MODEL
+  )
+}
 
 async fn is_workspace_owner(
   state: &AppState,
@@ -186,7 +191,7 @@ async fn list(
   let workspace = *path;
   let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
   let can_share = is_workspace_owner(&state, workspace, uid).await?;
-  let rows = sqlx::query(&format!("SELECT m.id,m.workspace_id,m.creator_uid,m.config,u.name AS creator_name,COALESCE(m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL,FALSE) AS shared FROM af_agent_custom_models m JOIN af_user u ON u.uid=m.creator_uid LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {MODEL_SCOPE} ORDER BY m.created_at,m.id"))
+  let rows = sqlx::query(&format!("SELECT m.id,m.workspace_id,m.creator_uid,m.config,u.name AS creator_name,COALESCE(m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL,FALSE) AS shared FROM af_agent_custom_models m JOIN af_user u ON u.uid=m.creator_uid LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {} ORDER BY m.created_at,m.id",model_scope()))
     .bind(workspace).bind(uid).bind(query.personal).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
   let models: Vec<Value> = rows
     .iter()
@@ -337,13 +342,13 @@ async fn scoped_model(
   personal: bool,
   columns: &str,
 ) -> actix_web::Result<sqlx::postgres::PgRow> {
-  sqlx::query(&format!("SELECT {columns} FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE m.id=$4 AND {MODEL_SCOPE}"))
+  sqlx::query(&format!("SELECT {columns} FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE m.id=$4 AND {}",model_scope()))
     .bind(workspace).bind(uid).bind(personal).bind(id).fetch_optional(&state.pg_pool).await
     .map_err(unavailable)?
     .ok_or_else(|| error::ErrorForbidden("模型已删除、取消共享或不适用于当前对话，请重新选择"))
 }
 
-pub(super) async fn resolve(
+pub(crate) async fn resolve(
   state: &AppState,
   uid: i64,
   workspace: Uuid,
@@ -409,7 +414,7 @@ mod tests {
     let visible = |uid, workspace, personal| {
       let pool = pool.clone();
       async move {
-        sqlx::query_scalar::<_, Uuid>(&format!("SELECT m.id FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {MODEL_SCOPE}"))
+        sqlx::query_scalar::<_, Uuid>(&format!("SELECT m.id FROM af_agent_custom_models m LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {}",model_scope()))
           .bind(workspace).bind(uid).bind(personal).fetch_all(&pool).await.unwrap()
       }
     };

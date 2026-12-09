@@ -326,6 +326,16 @@ pub(crate) async fn reconcile(
   kb: &Value,
   desired: &Notes,
 ) -> Result<Value> {
+  reconcile_documents(client, key, kb, desired, &Value::Null).await
+}
+
+async fn reconcile_documents(
+  client: &Client,
+  key: &str,
+  kb: &Value,
+  desired: &Notes,
+  excluded: &Value,
+) -> Result<Value> {
   let id = text(kb, "id")?;
   let mut existing = HashMap::new();
   let mut duplicates = Vec::new();
@@ -350,6 +360,20 @@ pub(crate) async fn reconcile(
   };
   let mut counts = json!({"created":0,"updated":0,"unchanged":0,"deleted":0});
   for (channel, content) in desired {
+    // An asynchronous move/delete may still be running. Keep its original row,
+    // and never recreate an intentionally removed note on a subsequent sync.
+    if let Some(original) = excluded[channel].as_str() {
+      let Some(entry) = existing.get(channel) else {
+        continue;
+      };
+      if entry["id"] != original {
+        duplicates.push(entry.clone());
+        continue;
+      }
+      if entry["parse_status"] == "moving" || entry["is_moving"] == true {
+        continue;
+      }
+    }
     let payload = json!({"title":content["title"],"content":content["content"],"status":status});
     if let Some(entry) = existing.get(channel) {
       let unchanged = entry["title"] == payload["title"]
@@ -499,7 +523,8 @@ async fn sync_workspace(
     kb["id"] == id && kb["embedding_model_id"] == embedding,
     "KB mapping mismatch"
   );
-  let counts = reconcile(client, key, &kb, &desired).await?;
+  let counts =
+    reconcile_documents(client, key, &kb, &desired, &settings["excluded_documents"]).await?;
   mapping["notes"] = Value::Object(desired.keys().map(|k| (k.clone(), json!({}))).collect());
   mapping["ready"] = json!(true);
   persist(connection, "workspaces", Some(wid), mapping).await?;

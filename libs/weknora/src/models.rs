@@ -23,6 +23,9 @@ pub(crate) fn visible(model: &Value, wid: &str, state: &Value) -> bool {
     return false;
   }
   let description = model["description"].as_str().unwrap_or("");
+  if description.starts_with("PonyNotes knowledge chat ") {
+    return false;
+  }
   let managed = description.starts_with("PonyNotes library model ")
     || description.starts_with("PonyNotes workspace embedding ")
     || model["display_name"]
@@ -377,7 +380,16 @@ pub(crate) async fn execute(
     );
   }
   let binding = &input["settings"];
-  let mut patch = validate_binding(binding, &models)?;
+  let mut candidates = models.clone();
+  // The legacy bindings form may submit the current per-library summary
+  // unchanged while switching a different model.
+  let links = &settings[group][&bid]["knowledge_chat"];
+  if crate::knowledge_chat::alias(links, &current["summary_model_id"]).is_some() {
+    if let Some(model) = all.iter().find(|m| m["id"] == current["summary_model_id"]) {
+      candidates.push(model);
+    }
+  }
+  let mut patch = validate_binding(binding, &candidates)?;
   for field in ["vlm_config", "asr_config"] {
     let mut retained = current[field].as_object().cloned().unwrap_or_default();
     retained.extend(patch[field].as_object().unwrap().clone());
@@ -403,6 +415,12 @@ pub(crate) async fn execute(
     Some(&patch),
   )
   .await?;
+  if let Some(links) = settings[group][&bid]["knowledge_chat"].as_object_mut() {
+    links.retain(|_, link| {
+      link["id"] == binding["summary_model_id"]
+        || link["id"] == current["wiki_config"]["synthesis_model_id"]
+    });
+  }
   settings[group][&bid]["model_bindings"] = binding.clone();
   super::library::save(&mut transaction, &settings).await?;
   transaction.commit().await?;

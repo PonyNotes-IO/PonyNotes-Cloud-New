@@ -1,5 +1,6 @@
 use crate::biz::authentication::jwt::Authorization;
 
+mod chat;
 pub(crate) mod note_sync;
 use crate::biz::subscription::ops::record_usage;
 use crate::state::AppState;
@@ -178,6 +179,10 @@ pub fn knowledge_embedding_scope() -> Scope {
   // Docker-only route: public Nginx explicitly denies /internal/knowledge/.
   web::scope("/internal/knowledge")
     .app_data(web::JsonConfig::default().limit(8000000))
+    .route(
+      "/{workspace_id}/{base_id}/v1/chat/completions",
+      web::post().to(chat::completion),
+    )
     .route("/{workspace_id}/v1/embeddings", web::post().to(embeddings))
 }
 
@@ -233,6 +238,9 @@ async fn knowledge(
         | "manual_edit"
         | "save_manual"
         | "regenerate_summary"
+        | "edit_document_tags"
+        | "manage_documents"
+        | "document_move_targets"
         | "add_document_tag"
         | "download_document"
         | "import_url"
@@ -293,7 +301,19 @@ async fn knowledge(
           .body(image),
       );
     }
-    let data = if action.as_str() == "workspace_sync" {
+    let data = if action.as_str() == "save_base_settings"
+      || (action.as_str() == "models" && payload.get("base_id").is_some())
+    {
+      ponynotes_weknora::base_settings::execute(
+        &state.pg_pool,
+        &client,
+        &session,
+        &action,
+        &payload,
+        &state.chat_client.agent_models(),
+      )
+      .await
+    } else if action.as_str() == "workspace_sync" {
       let sources = ponynotes_weknora::note_source::WorkspaceNoteSources::open(
         &state.pg_pool,
         &client,
