@@ -24,3 +24,11 @@ Release the image as WeKnora's Compose `app` service, with its included database
 ```
 
 The migration adds nullable source and chunk references to the native revision table. New snapshots capture those references with the superseded text in the existing version transaction. Legacy rows keep their original version metadata. Their historical source permissions cannot be reconstructed from today's page. A guarded restore checks the native page ID and expected head version, restores the historical source and chunk references, and records the restore as a new edit.
+
+## Directory uploads
+
+After applying the Wiki patch above, apply `folder-import.patch` to the same pinned source before building the image. This adds PostgreSQL migration `000136` and the `/api/v1/knowledge-bases/:id/folder-imports` endpoints. Run the normal database migration step with the new engine; keep the engine behind Cloud, then update Cloud/proxy, then the desktop client. Do not enable the client flow against a stock WeKnora image.
+
+Directory records include the root, nested/empty paths, labels and per-file outcomes. Archives (maximum 200 MiB) are temporarily stored in PostgreSQL; provision database and worker memory/disk accordingly and keep the maintenance queue running for import and the 24-hour archive cleanup. An expired archive can be restored by reselecting the original directory with the same request ID. This is not byte-level resume.
+
+For the database regression test, set `WEKNORA_FOLDER_TEST_POSTGRES` to the DSN of a disposable PostgreSQL database and run `go test ./internal/application/service -run TestFolderImportPersistencePostgres`. The test rolls back its fixture schema.

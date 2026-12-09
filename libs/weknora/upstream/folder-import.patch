@@ -1,0 +1,1134 @@
+diff --git a/internal/application/repository/knowledge.go b/internal/application/repository/knowledge.go
+index e3bd55c..4b904d4 100644
+--- a/internal/application/repository/knowledge.go
++++ b/internal/application/repository/knowledge.go
+@@ -440,6 +440,9 @@ func (r *knowledgeRepository) CheckKnowledgeExists(
+ 
+ 	switch params.Type {
+ 	case "file":
++		if params.FolderImportPath != nil {
++			query = query.Where("folder_path = ? AND file_name = ?", *params.FolderImportPath, params.FileName)
++		}
+ 		if params.DataSourceID != "" && params.ExternalID != "" {
+ 			query = query.Where("metadata->>'datasource_id' = ? AND metadata->>'external_id' = ?",
+ 				params.DataSourceID, params.ExternalID)
+diff --git a/internal/application/service/folder_import.go b/internal/application/service/folder_import.go
+new file mode 100644
+index 0000000..b23ed85
+--- /dev/null
++++ b/internal/application/service/folder_import.go
+@@ -0,0 +1,475 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"path"
++	"strings"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/application/repository"
++	werrors "github.com/Tencent/WeKnora/internal/errors"
++	"github.com/Tencent/WeKnora/internal/folderimport"
++	"github.com/Tencent/WeKnora/internal/logger"
++	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/google/uuid"
++	"github.com/hibiken/asynq"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++const FolderImportTask = "ponynotes:folder-import"
++const folderRetention = 24 * time.Hour
++
++type folderImportDocumentKey struct{}
++
++type folderImportEntry struct {
++	folderimport.Entry
++	DocumentID string `json:"document_id,omitempty"`
++	Status     string `json:"status"`
++	Error      string `json:"error,omitempty"`
++}
++
++type folderImport struct {
++	ID              string     `json:"id"`
++	KnowledgeBaseID string     `json:"knowledge_base_id"`
++	TenantID        uint64     `json:"-"`
++	RequestID       string     `json:"request_id"`
++	Name            string     `json:"name"`
++	Digest          string     `json:"-"`
++	Manifest        types.JSON `json:"-"`
++	Entries         types.JSON `json:"entries"`
++	Archive         []byte     `json:"-"`
++	ExpiresAt       time.Time  `json:"-"`
++	UpdatedAt       time.Time  `json:"-"`
++	Status          string     `json:"status"`
++	TagIDs          []string   `gorm:"-" json:"tag_ids"`
++	NeedsArchive    bool       `gorm:"-" json:"needs_archive,omitempty"`
++}
++
++func (folderImport) TableName() string { return "knowledge_folder_imports" }
++
++func (s *knowledgeService) folderRows(ctx context.Context, tenant uint64, kb string) *gorm.DB {
++	return s.folderDB.WithContext(ctx).Model(&folderImport{}).Where("tenant_id = ? AND knowledge_base_id = ?", tenant, kb)
++}
++
++func (s *knowledgeService) StartFolderImport(ctx context.Context, tenant uint64, kb string, data []byte, raw string) (any, error) {
++	m, digest, _, err := folderimport.Validate(bytes.NewReader(data), int64(len(data)), raw)
++	if err != nil {
++		return nil, err
++	}
++	if err := s.validateKnowledgeTagIDs(ctx, tenant, kb, m.TagIDs); err != nil {
++		return nil, err
++	}
++	entries := make([]folderImportEntry, 0, len(m.Entries))
++	for _, entry := range m.Entries {
++		status := "queued"
++		if entry.Kind == "directory" {
++			status = "completed"
++		}
++		entries = append(entries, folderImportEntry{Entry: entry, Status: status})
++	}
++	manifest, _ := json.Marshal(m)
++	items, _ := json.Marshal(entries)
++	status := "queued"
++	if len(m.Entries) == 0 {
++		status = "completed"
++		data = nil
++	}
++	job := folderImport{ID: uuid.NewString(), KnowledgeBaseID: kb, TenantID: tenant, Name: m.Name, RequestID: m.RequestID, Digest: digest, Manifest: manifest, Entries: items, Archive: data, ExpiresAt: time.Now().Add(folderRetention), Status: status, TagIDs: m.TagIDs}
++	err = s.folderDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", kb).Error; err != nil {
++			return err
++		}
++		var existing folderImport
++		err := tx.Omit("archive").Where("tenant_id = ? AND knowledge_base_id = ? AND request_id = ?", tenant, kb, m.RequestID).First(&existing).Error
++		if err == nil {
++			if existing.Digest != digest {
++				return werrors.NewConflictError("Folder request has different contents")
++			}
++			job = existing
++			if err := json.Unmarshal(existing.Manifest, &m); err != nil {
++				return err
++			}
++			job.TagIDs = m.TagIDs
++			if time.Now().After(job.ExpiresAt) {
++				var saved []folderImportEntry
++				if err := json.Unmarshal(job.Entries, &saved); err != nil {
++					return err
++				}
++				for _, entry := range saved {
++					if entry.Kind == "file" && entry.DocumentID == "" {
++						job.ExpiresAt = time.Now().Add(folderRetention)
++						job.Status = "queued"
++						return tx.Model(&job).Updates(map[string]any{"archive": data, "expires_at": job.ExpiresAt, "status": job.Status}).Error
++					}
++				}
++			}
++			return nil
++		}
++		if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		var count int64
++		if err := tx.Model(&folderImport{}).Where("knowledge_base_id = ? AND name = ?", kb, m.Name).Count(&count).Error; err != nil {
++			return err
++		}
++		if count == 0 {
++			if err := tx.Model(&types.Knowledge{}).Where("tenant_id = ? AND knowledge_base_id = ? AND (folder_path = ? OR left(folder_path, char_length(?) + 1) = ?)", tenant, kb, m.Name, m.Name, m.Name+"/").Count(&count).Error; err != nil {
++				return err
++			}
++		}
++		if count > 0 {
++			return werrors.NewConflictError("A folder with that name already exists; choose another name")
++		}
++		return tx.Create(&job).Error
++	})
++	if err != nil {
++		return nil, err
++	}
++	if job.Status == "queued" && time.Now().Before(job.ExpiresAt) {
++		if err := s.enqueueFolderCleanup(job); err != nil {
++			return nil, err
++		}
++	}
++	if job.Status == "queued" {
++		if err := s.enqueueFolder(job, false); err != nil {
++			return nil, err
++		}
++	}
++	return job, nil
++}
++
++func (s *knowledgeService) ListFolderImports(ctx context.Context, tenant uint64, kb string) (any, error) {
++	jobs := make([]folderImport, 0)
++	if err := s.folderRows(ctx, tenant, kb).Omit("archive").Order("name, id").Find(&jobs).Error; err != nil {
++		return nil, err
++	}
++	for i := range jobs {
++		if err := s.folderStatus(ctx, &jobs[i]); err != nil {
++			return nil, err
++		}
++	}
++	return jobs, nil
++}
++
++func (s *knowledgeService) folderStatus(ctx context.Context, job *folderImport) error {
++	var m folderimport.Manifest
++	if err := json.Unmarshal(job.Manifest, &m); err != nil {
++		return err
++	}
++	job.TagIDs = m.TagIDs
++	var entries []folderImportEntry
++	if err := json.Unmarshal(job.Entries, &entries); err != nil {
++		return err
++	}
++	ids := make([]string, 0, len(entries))
++	for _, e := range entries {
++		if e.DocumentID != "" {
++			ids = append(ids, e.DocumentID)
++		}
++	}
++	docs := map[string]string{}
++	if len(ids) > 0 {
++		var rows []types.Knowledge
++		if err := s.folderDB.WithContext(ctx).Select("id", "parse_status").Where("tenant_id = ? AND knowledge_base_id = ? AND id IN ?", job.TenantID, job.KnowledgeBaseID, ids).Find(&rows).Error; err != nil {
++			return err
++		}
++		for _, doc := range rows {
++			docs[doc.ID] = doc.ParseStatus
++		}
++	}
++	busy := job.Status == "queued" || job.Status == "processing"
++	expired := time.Now().After(job.ExpiresAt)
++	failed, complete, pending := 0, 0, 0
++	for i := range entries {
++		e := &entries[i]
++		if e.Kind == "directory" {
++			continue
++		}
++		if e.DocumentID != "" && e.Error != "tag_association" && e.Error != "retry_failed" {
++			switch docs[e.DocumentID] {
++			case "completed":
++				e.Status = "completed"
++				e.Error = ""
++			case "failed":
++				e.Status = "failed"
++				e.Error = "parse_failed"
++			case "", "deleting":
++				e.Status = "removed"
++				e.Error = ""
++			default:
++				e.Status = "processing"
++			}
++		}
++		if job.Status == "failed" && e.Status == "queued" {
++			e.Status = "failed"
++			e.Error = "worker_failed"
++		}
++		if expired && e.DocumentID == "" {
++			e.Status = "failed"
++			e.Error = "archive_expired"
++			job.NeedsArchive = true
++		}
++		switch e.Status {
++		case "failed":
++			failed++
++		case "completed":
++			complete++
++		case "removed":
++		default:
++			pending++
++		}
++	}
++	if busy && expired {
++		busy = false
++	}
++	switch {
++	case busy || pending > 0:
++		job.Status = "processing"
++	case failed > 0 && complete > 0:
++		job.Status = "partial_failure"
++	case failed > 0:
++		job.Status = "failed"
++	default:
++		job.Status = "completed"
++	}
++	encoded, err := json.Marshal(entries)
++	job.Entries = encoded
++	return err
++}
++
++type folderImportWork struct {
++	ID      string
++	Tenant  uint64
++	KB      string
++	Retry   bool
++	Cleanup bool
++}
++
++func (s *knowledgeService) enqueueFolder(job folderImport, retry bool) error {
++	data, _ := json.Marshal(folderImportWork{ID: job.ID, Tenant: job.TenantID, KB: job.KnowledgeBaseID, Retry: retry})
++	_, err := s.task.Enqueue(asynq.NewTask(FolderImportTask, data, asynq.Queue(types.QueueMaintenance), asynq.Unique(30*time.Minute), asynq.Timeout(25*time.Minute), asynq.MaxRetry(5)))
++	if errors.Is(err, asynq.ErrDuplicateTask) {
++		return nil
++	}
++	return err
++}
++
++func (s *knowledgeService) enqueueFolderCleanup(job folderImport) error {
++	data, _ := json.Marshal(folderImportWork{ID: job.ID, Tenant: job.TenantID, KB: job.KnowledgeBaseID, Cleanup: true})
++	_, err := s.task.Enqueue(asynq.NewTask(FolderImportTask, data, asynq.Queue(types.QueueMaintenance), asynq.ProcessAt(job.ExpiresAt), asynq.TaskID(fmt.Sprintf("folder-cleanup-%s-%d", job.ID, job.ExpiresAt.UnixNano()))))
++	if errors.Is(err, asynq.ErrTaskIDConflict) {
++		return nil
++	}
++	return err
++}
++
++func (s *knowledgeService) RetryFolderImport(ctx context.Context, tenant uint64, kb, id string) (any, error) {
++	var job folderImport
++	if err := s.folderRows(ctx, tenant, kb).Omit("archive").Where("id = ?", id).First(&job).Error; err != nil {
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return nil, werrors.NewNotFoundError("Folder import not found")
++		}
++		return nil, err
++	}
++	if err := s.folderStatus(ctx, &job); err != nil {
++		return nil, err
++	}
++	if (job.Status == "failed" || job.Status == "partial_failure") && !job.NeedsArchive {
++		if err := s.folderDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++			var current folderImport
++			if err := tx.Omit("archive").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?", id, tenant, kb).First(&current).Error; err != nil {
++				return err
++			}
++			if current.UpdatedAt.Equal(job.UpdatedAt) {
++				if err := s.enqueueFolder(job, true); err != nil {
++					return err
++				}
++				if err := tx.Model(&current).Update("status", "queued").Error; err != nil {
++					return err
++				}
++			}
++			return nil
++		}); err != nil {
++			return nil, err
++		}
++		job.Status = "queued"
++	}
++	return job, nil
++}
++
++func (s *knowledgeService) ProcessFolderImport(ctx context.Context, task *asynq.Task) (result error) {
++	var work folderImportWork
++	if err := json.Unmarshal(task.Payload(), &work); err != nil {
++		return fmt.Errorf("%w: invalid folder task", asynq.SkipRetry)
++	}
++	if work.Cleanup {
++		return s.folderRows(ctx, work.Tenant, work.KB).Where("id = ? AND expires_at <= ?", work.ID, time.Now()).Update("archive", nil).Error
++	}
++	defer func() {
++		attempt, ok := asynq.GetRetryCount(ctx)
++		max, _ := asynq.GetMaxRetry(ctx)
++		if result != nil && ok && attempt >= max {
++			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
++			defer cancel()
++			if err := s.folderRows(cleanup, work.Tenant, work.KB).Where("id = ? AND status = ?", work.ID, "queued").Update("status", "failed").Error; err != nil {
++				logger.Warnf(cleanup, "Could not record failed folder import %s: %v", work.ID, err)
++			}
++		}
++	}()
++	tenant, err := s.tenantRepo.GetTenantByID(ctx, work.Tenant)
++	if err != nil {
++		return err
++	}
++	ctx = context.WithValue(ctx, types.TenantIDContextKey, work.Tenant)
++	ctx = context.WithValue(ctx, types.TenantInfoContextKey, tenant)
++	return s.folderDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		var job folderImport
++		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id = ? AND knowledge_base_id = ? AND id = ?", work.Tenant, work.KB, work.ID).First(&job).Error; err != nil {
++			if errors.Is(err, gorm.ErrRecordNotFound) {
++				return nil
++			}
++			return err
++		}
++		if job.Status == "completed" && !work.Retry {
++			return nil
++		}
++		var m folderimport.Manifest
++		var entries []folderImportEntry
++		if err := json.Unmarshal(job.Manifest, &m); err != nil {
++			return err
++		}
++		if err := json.Unmarshal(job.Entries, &entries); err != nil {
++			return err
++		}
++		if _, err := s.kbService.GetKnowledgeBaseByID(ctx, work.KB); err != nil {
++			return err
++		}
++		var openFile func(string) (io.ReadCloser, error)
++		if len(job.Archive) > 0 && time.Now().Before(job.ExpiresAt) {
++			_, _, files, err := folderimport.Validate(bytes.NewReader(job.Archive), int64(len(job.Archive)), string(job.Manifest))
++			if err != nil {
++				return err
++			}
++			openFile = func(name string) (io.ReadCloser, error) { return files[name].Open() }
++		}
++		for i := range entries {
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++			entry := &entries[i]
++			if entry.Kind == "directory" {
++				continue
++			}
++			s.importFolderEntry(ctx, work, job.ID, m, entry, openFile)
++		}
++		encoded, err := json.Marshal(entries)
++		if err != nil {
++			return err
++		}
++		return tx.Model(&job).Updates(map[string]any{"entries": types.JSON(encoded), "status": "completed"}).Error
++	})
++}
++
++func (s *knowledgeService) importFolderEntry(ctx context.Context, work folderImportWork, jobID string, m folderimport.Manifest, e *folderImportEntry, open func(string) (io.ReadCloser, error)) {
++	fail := func(reason string, err error) {
++		e.Status = "failed"
++		e.Error = reason
++		logger.Warnf(ctx, "Folder import %s entry failed (%s): %v", jobID, reason, err)
++	}
++	id := uuid.NewSHA1(uuid.MustParse(jobID), []byte(e.Path)).String()
++	lookup := id
++	if e.DocumentID != "" {
++		lookup = e.DocumentID
++	}
++	existing, err := s.repo.GetKnowledgeByID(ctx, work.Tenant, lookup)
++	if err != nil && !errors.Is(err, repository.ErrKnowledgeNotFound) {
++		fail("lookup_failed", err)
++		return
++	}
++	if existing != nil {
++		if existing.KnowledgeBaseID != work.KB {
++			fail("document_conflict", nil)
++			return
++		}
++		e.DocumentID = existing.ID
++		recovered := existing.ID == id && e.Status != "completed" && e.Status != "processing"
++		if recovered && len(m.TagIDs) > 0 {
++			if err := s.validateKnowledgeTagIDs(ctx, work.Tenant, work.KB, m.TagIDs); err != nil {
++				fail("tag_association", err)
++				return
++			}
++			tags := make([]types.KnowledgeTagRelation, 0, len(m.TagIDs))
++			for _, tag := range m.TagIDs {
++				tags = append(tags, types.KnowledgeTagRelation{KnowledgeID: existing.ID, TagID: tag})
++			}
++			if err := s.folderDB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&tags).Error; err != nil {
++				fail("tag_association", err)
++				return
++			}
++		}
++		if (work.Retry && existing.ParseStatus == "failed") || (recovered && existing.ParseStatus == "pending") {
++			if _, err := s.ReparseKnowledge(ctx, existing.ID, nil); err != nil {
++				fail("retry_failed", err)
++				return
++			}
++		}
++		e.Status = "processing"
++		e.Error = ""
++		return
++	}
++	if e.DocumentID != "" {
++		e.Status = "removed"
++		e.Error = ""
++		return
++	}
++	if open == nil {
++		fail("archive_expired", nil)
++		return
++	}
++	src, err := open(e.Path)
++	if err != nil {
++		fail("archive_read", err)
++		return
++	}
++	data, err := io.ReadAll(io.LimitReader(src, e.Size+1))
++	src.Close()
++	if err != nil || int64(len(data)) != e.Size {
++		fail("archive_read", err)
++		return
++	}
++	file, err := bytesToFileHeader(data, path.Base(e.Path))
++	if err != nil {
++		fail("archive_read", err)
++		return
++	}
++	if err = ValidateJSONUploadContent(file.Filename, file); err != nil {
++		fail("invalid_document", err)
++		return
++	}
++	qualified := m.Name + "/" + e.Path
++	folder, filename := types.SplitKnowledgeRelativePath(qualified)
++	if folder+"/"+filename != qualified || strings.TrimSpace(filename) != filename {
++		fail("invalid_path", nil)
++		return
++	}
++	created, err := s.CreateKnowledgeFromFile(context.WithValue(ctx, folderImportDocumentKey{}, id), work.KB, file, nil, nil, qualified, m.TagIDs, "upload", nil)
++	if created != nil && created.KnowledgeBaseID == work.KB && created.FolderPath == folder && created.FileName == filename {
++		e.DocumentID = created.ID
++		e.Status = "processing"
++		e.Error = ""
++		return
++	}
++	// A row can exist even if tag attachment failed after the INSERT. Reuse it on retry.
++	if existing, _ := s.repo.GetKnowledgeByID(ctx, work.Tenant, id); existing != nil {
++		e.DocumentID = id
++		fail("tag_association", err)
++		return
++	}
++	fail("create_failed", err)
++}
+diff --git a/internal/application/service/folder_import_test.go b/internal/application/service/folder_import_test.go
+new file mode 100644
+index 0000000..2fa4237
+--- /dev/null
++++ b/internal/application/service/folder_import_test.go
+@@ -0,0 +1,125 @@
++package service
++
++import (
++	"archive/zip"
++	"bytes"
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/hibiken/asynq"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++func TestFolderImportPersistencePostgres(t *testing.T) {
++	dsn := os.Getenv("WEKNORA_FOLDER_TEST_POSTGRES")
++	if dsn == "" {
++		t.Skip("set WEKNORA_FOLDER_TEST_POSTGRES to a disposable PostgreSQL instance")
++	}
++	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sqlDB, err := db.DB()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer sqlDB.Close()
++	if err := db.Transaction(func(tx *gorm.DB) error {
++		for _, query := range []string{"CREATE SCHEMA pn_folder_test", "SET LOCAL search_path TO pn_folder_test", "CREATE TABLE knowledge_bases (id varchar(36) PRIMARY KEY)", "INSERT INTO knowledge_bases VALUES ('kb')", "CREATE TABLE knowledges (id varchar(36) PRIMARY KEY, tenant_id bigint, knowledge_base_id varchar(36), folder_path varchar(1024), deleted_at timestamptz)"} {
++			if err := tx.Exec(query).Error; err != nil {
++				t.Fatal(err)
++			}
++		}
++		migration, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "versioned", "000136_folder_imports.up.sql"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := tx.Exec(string(migration)).Error; err != nil {
++			t.Fatal(err)
++		}
++		s := knowledgeService{folderDB: tx}
++		var data bytes.Buffer
++		if err := zip.NewWriter(&data).Close(); err != nil {
++			t.Fatal(err)
++		}
++		ctx := context.Background()
++		manifest := `{"request_id":"298dcdbc-0f9e-452e-81a3-3369a3cf5c80","name":"Empty","tag_ids":[],"entries":[]}`
++		first, err := s.StartFolderImport(ctx, 1, "kb", data.Bytes(), manifest)
++		if err != nil {
++			t.Fatal(err)
++		}
++		second, err := s.StartFolderImport(ctx, 1, "kb", data.Bytes(), manifest)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if first.(folderImport).ID != second.(folderImport).ID {
++			t.Fatal("idempotent request created a second folder")
++		}
++		conflicting := `{"request_id":"a3c8de57-94f8-401b-aa00-201960507281","name":"Empty","tag_ids":[],"entries":[]}`
++		if _, err = s.StartFolderImport(ctx, 1, "kb", data.Bytes(), conflicting); err == nil {
++			t.Fatal("accepted another request with the same root name")
++		}
++		list, err := s.ListFolderImports(ctx, 1, "kb")
++		if err != nil {
++			t.Fatal(err)
++		}
++		entries := list.([]folderImport)
++		if len(entries) != 1 || entries[0].Name != "Empty" || entries[0].Status != "completed" || string(entries[0].Entries) != "[]" {
++			t.Fatalf("invalid persisted folder: %+v", entries)
++		}
++		other, err := s.ListFolderImports(ctx, 2, "kb")
++		if err != nil || len(other.([]folderImport)) != 0 {
++			t.Fatalf("other tenant saw folder: %v", err)
++		}
++		queue := new(folderTestQueue)
++		s.task = queue
++		retry := folderImport{
++			ID: "retry", TenantID: 1, KnowledgeBaseID: "kb", RequestID: "retry", Name: "Failed folder",
++			Manifest: types.JSON(`{"tag_ids":[]}`), Entries: types.JSON(`[{"kind":"file","path":"missing.md","status":"failed"}]`),
++			Status: "completed", ExpiresAt: time.Now().Add(time.Hour), Archive: []byte("retained"),
++		}
++		if err := tx.Create(&retry).Error; err != nil {
++			t.Fatal(err)
++		}
++		for i := 0; i < 2; i++ {
++			result, err := s.RetryFolderImport(ctx, 1, "kb", retry.ID)
++			if err != nil || result.(folderImport).Status != "queued" && result.(folderImport).Status != "processing" {
++				t.Fatalf("retry %d: %v, %v", i, result, err)
++			}
++		}
++		if queue.count != 1 {
++			t.Fatalf("submitted %d retry tasks", queue.count)
++		}
++		if _, err := s.RetryFolderImport(ctx, 2, "kb", retry.ID); err == nil {
++			t.Fatal("wrong tenant retried folder")
++		}
++		if err := tx.Model(&retry).Updates(map[string]any{"status": "completed", "expires_at": time.Now().Add(-time.Minute)}).Error; err != nil {
++			t.Fatal(err)
++		}
++		result, err := s.RetryFolderImport(ctx, 1, "kb", retry.ID)
++		if err != nil || !result.(folderImport).NeedsArchive || queue.count != 1 {
++			t.Fatalf("expired retry: %v, %v", result, err)
++		}
++		return errRollbackFolderTest
++	}); err != errRollbackFolderTest {
++		t.Fatal(err)
++	}
++}
++
++type rollbackFolderTest struct{}
++
++func (rollbackFolderTest) Error() string { return "rollback folder fixture" }
++
++var errRollbackFolderTest = rollbackFolderTest{}
++
++type folderTestQueue struct{ count int }
++
++func (q *folderTestQueue) Enqueue(*asynq.Task, ...asynq.Option) (*asynq.TaskInfo, error) {
++	q.count++
++	return &asynq.TaskInfo{}, nil
++}
+diff --git a/internal/application/service/knowledge.go b/internal/application/service/knowledge.go
+index 7a33767..2ac840e 100644
+--- a/internal/application/service/knowledge.go
++++ b/internal/application/service/knowledge.go
+@@ -48,6 +48,7 @@ var (
+ // knowledgeService implements the knowledge service interface
+ // service 实现知识服务接口
+ type knowledgeService struct {
++	folderDB        *gorm.DB
+ 	config          *config.Config
+ 	retrieveEngine  interfaces.RetrieveEngineRegistry
+ 	ownership       retriever.TenantStoreOwnership
+@@ -121,8 +122,10 @@ func NewKnowledgeService(
+ 	taskPendingRepo interfaces.TaskPendingOpsRepository,
+ 	spanTracker SpanTracker,
+ 	audit interfaces.AuditLogService,
++	folderDB *gorm.DB,
+ ) (interfaces.KnowledgeService, error) {
+ 	return &knowledgeService{
++		folderDB:        folderDB,
+ 		config:          config,
+ 		repo:            repo,
+ 		kbService:       kbService,
+diff --git a/internal/application/service/knowledge_create.go b/internal/application/service/knowledge_create.go
+index 3cd21ff..97df31b 100644
+--- a/internal/application/service/knowledge_create.go
++++ b/internal/application/service/knowledge_create.go
+@@ -118,6 +118,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
+ 		checkParams.DataSourceID = metadata["datasource_id"]
+ 		checkParams.ExternalID = metadata["external_id"]
+ 	}
++	if folderID, _ := ctx.Value(folderImportDocumentKey{}).(string); folderID != "" {
++		checkParams.FolderImportPath = &folderPath
++	}
+ 	exists, existingKnowledge, err := s.checkKnowledgeForCreation(ctx, tenantID, kbID, replacement, checkParams)
+ 	if err != nil {
+ 		logger.Errorf(ctx, "Failed to check knowledge existence: %v", err)
+@@ -125,6 +128,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
+ 	}
+ 	if exists {
+ 		logger.Infof(ctx, "File already exists: %s", fileName)
++		if checkParams.FolderImportPath != nil {
++			return existingKnowledge, types.NewDuplicateFileError(existingKnowledge)
++		}
+ 		// Update creation time for existing knowledge
+ 		if err := s.repo.UpdateKnowledgeColumn(ctx, existingKnowledge.ID, "created_at", time.Now()); err != nil {
+ 			logger.Errorf(ctx, "Failed to update existing knowledge: %v", err)
+@@ -195,6 +201,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
+ 		EmbeddingModelID: kb.EmbeddingModelID,
+ 		Metadata:         metadataJSON,
+ 	}
++	if id, _ := ctx.Value(folderImportDocumentKey{}).(string); id != "" {
++		knowledge.ID = id
++	}
+ 
+ 	if processOverrides != nil {
+ 		if err := knowledge.SetProcessOverrides(processOverrides); err != nil {
+diff --git a/internal/folderimport/archive.go b/internal/folderimport/archive.go
+new file mode 100644
+index 0000000..39c141d
+--- /dev/null
++++ b/internal/folderimport/archive.go
+@@ -0,0 +1,160 @@
++package folderimport
++
++import (
++	"archive/zip"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"path"
++	"sort"
++	"strings"
++	"unicode"
++	"unicode/utf8"
++
++	"github.com/google/uuid"
++)
++
++const (
++	MaxArchive  = 200 << 20
++	MaxManifest = 1 << 20
++	MaxFile     = 50 << 20
++	MaxEntries  = 1000
++)
++
++var ErrTooLarge = errors.New("folder import exceeds size or entry limit")
++var ErrInvalid = errors.New("invalid folder archive or manifest")
++
++type Manifest struct {
++	RequestID string   `json:"request_id"`
++	Name      string   `json:"name"`
++	TagIDs    []string `json:"tag_ids"`
++	Entries   []Entry  `json:"entries"`
++}
++
++type Entry struct {
++	Path   string `json:"path"`
++	Kind   string `json:"kind"`
++	Size   int64  `json:"size,omitempty"`
++	SHA256 string `json:"sha256,omitempty"`
++}
++
++func validSegment(segment string) bool {
++	return segment != "" && segment != "." && segment != ".." && len(segment) <= 128 &&
++		utf8.ValidString(segment) && strings.TrimSpace(segment) == segment &&
++		!strings.ContainsAny(segment, "/\\:") && strings.IndexFunc(segment, unicode.IsControl) < 0
++}
++
++// Validate checks the exact archive membership and hashes without extracting paths onto disk.
++func Validate(src io.ReaderAt, size int64, raw string) (Manifest, string, map[string]*zip.File, error) {
++	var m Manifest
++	if size > MaxArchive || len(raw) > MaxManifest {
++		return m, "", nil, ErrTooLarge
++	}
++	invalid := func() (Manifest, string, map[string]*zip.File, error) { return m, "", nil, ErrInvalid }
++	if size <= 0 || json.Unmarshal([]byte(raw), &m) != nil || !validSegment(m.Name) || m.Entries == nil || m.TagIDs == nil {
++		return invalid()
++	}
++	requestID, err := uuid.Parse(m.RequestID)
++	if err != nil || requestID == uuid.Nil {
++		return invalid()
++	}
++	m.RequestID = requestID.String()
++	if len(m.Entries) > MaxEntries || len(m.TagIDs) > 100 {
++		return m, "", nil, ErrTooLarge
++	}
++	for _, tag := range m.TagIDs {
++		if id, err := uuid.Parse(tag); err != nil || id.String() != tag {
++			return invalid()
++		}
++	}
++	sort.Strings(m.TagIDs)
++	for i := 1; i < len(m.TagIDs); i++ {
++		if m.TagIDs[i] == m.TagIDs[i-1] {
++			return invalid()
++		}
++	}
++	expected := make(map[string]Entry, len(m.Entries))
++	var total int64
++	for _, e := range m.Entries {
++		segments := strings.Split(e.Path, "/")
++		depth := len(segments)
++		if e.Kind == "directory" {
++			depth++
++		}
++		if len(m.Name)+1+len(e.Path) > 1024 || depth > 16 {
++			return invalid()
++		}
++		for _, s := range segments {
++			if !validSegment(s) {
++				return invalid()
++			}
++		}
++		if _, ok := expected[e.Path]; ok {
++			return invalid()
++		}
++		switch e.Kind {
++		case "directory":
++			if e.Size != 0 || e.SHA256 != "" {
++				return invalid()
++			}
++		case "file":
++			hash, err := hex.DecodeString(e.SHA256)
++			if e.Size < 0 || err != nil || len(hash) != sha256.Size || strings.ToLower(e.SHA256) != e.SHA256 {
++				return invalid()
++			}
++			if e.Size > MaxFile {
++				return m, "", nil, ErrTooLarge
++			}
++			total += e.Size
++			if total > MaxArchive {
++				return m, "", nil, ErrTooLarge
++			}
++		default:
++			return invalid()
++		}
++		expected[e.Path] = e
++	}
++	for _, e := range m.Entries {
++		if parent := path.Dir(e.Path); parent != "." && expected[parent].Kind != "directory" {
++			return invalid()
++		}
++	}
++	z, err := zip.NewReader(src, size)
++	if err != nil || len(z.File) != len(expected) {
++		return invalid()
++	}
++	files := make(map[string]*zip.File, len(z.File))
++	for _, f := range z.File {
++		name := strings.TrimSuffix(f.Name, "/")
++		e, ok := expected[name]
++		if !ok || files[name] != nil || f.NonUTF8 || f.UncompressedSize64 != uint64(e.Size) {
++			return invalid()
++		}
++		isDir := e.Kind == "directory"
++		if f.Mode().IsDir() != isDir || strings.HasSuffix(f.Name, "/") != isDir || (!isDir && !f.Mode().IsRegular()) {
++			return invalid()
++		}
++		if !isDir {
++			stream, err := f.Open()
++			if err != nil {
++				return invalid()
++			}
++			h := sha256.New()
++			n, readErr := io.Copy(h, io.LimitReader(stream, e.Size+1))
++			stream.Close()
++			if readErr != nil || n != e.Size || hex.EncodeToString(h.Sum(nil)) != e.SHA256 {
++				return invalid()
++			}
++		}
++		files[name] = f
++	}
++	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Path < m.Entries[j].Path })
++	normalized, err := json.Marshal(m)
++	if err != nil {
++		return m, "", nil, fmt.Errorf("encode validated manifest: %w", err)
++	}
++	return m, fmt.Sprintf("%x", sha256.Sum256(normalized)), files, nil
++}
+diff --git a/internal/folderimport/archive_test.go b/internal/folderimport/archive_test.go
+new file mode 100644
+index 0000000..d5d1e27
+--- /dev/null
++++ b/internal/folderimport/archive_test.go
+@@ -0,0 +1,76 @@
++package folderimport
++
++import (
++	"archive/zip"
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"testing"
++)
++
++func TestValidateDirectoryArchive(t *testing.T) {
++	files := map[string]string{"a/": "", "a/empty/": "", "a/note.md": "test", "b/": "", "b/note.md": "test"}
++	var buf bytes.Buffer
++	w := zip.NewWriter(&buf)
++	m := Manifest{RequestID: "298dcdbc-0f9e-452e-81a3-3369a3cf5c80", Name: "资料", TagIDs: []string{}, Entries: []Entry{}}
++	for _, name := range []string{"a/", "a/empty/", "a/note.md", "b/", "b/note.md"} {
++		part, err := w.Create(name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if name[len(name)-1] == '/' {
++			m.Entries = append(m.Entries, Entry{Path: name[:len(name)-1], Kind: "directory"})
++			continue
++		}
++		data := []byte(files[name])
++		if _, err := part.Write(data); err != nil {
++			t.Fatal(err)
++		}
++		m.Entries = append(m.Entries, Entry{Path: name, Kind: "file", Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	validate := func(m Manifest) (string, error) {
++		raw, err := json.Marshal(m)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, hash, _, err := Validate(bytes.NewReader(buf.Bytes()), int64(buf.Len()), string(raw))
++		return hash, err
++	}
++	hash, err := validate(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	m.Entries[0], m.Entries[4] = m.Entries[4], m.Entries[0]
++	second, err := validate(m)
++	if err != nil || second != hash {
++		t.Fatalf("same manifest changed digest: %v", err)
++	}
++	for _, bad := range []string{"../note.md", "b/note.md ", "C:/note.md", "a/note.md"} {
++		changed := m
++		changed.Entries = append([]Entry(nil), m.Entries...)
++		changed.Entries[0].Path = bad
++		if _, err := validate(changed); err == nil {
++			t.Fatalf("accepted invalid path %q", bad)
++		}
++	}
++	m.Entries[0].SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("bad")))
++	if _, err := validate(m); err == nil {
++		t.Fatal("accepted mismatched checksum")
++	}
++}
++
++func TestValidateEmptyRoot(t *testing.T) {
++	var buf bytes.Buffer
++	if err := zip.NewWriter(&buf).Close(); err != nil {
++		t.Fatal(err)
++	}
++	manifest := `{"request_id":"298dcdbc-0f9e-452e-81a3-3369a3cf5c80","name":"empty","tag_ids":[],"entries":[]}`
++	m, _, entries, err := Validate(bytes.NewReader(buf.Bytes()), int64(buf.Len()), manifest)
++	if err != nil || m.Name != "empty" || len(entries) != 0 {
++		t.Fatalf("empty folder not preserved: %v", err)
++	}
++}
+diff --git a/internal/handler/folder_import.go b/internal/handler/folder_import.go
+new file mode 100644
+index 0000000..7f4c421
+--- /dev/null
++++ b/internal/handler/folder_import.go
+@@ -0,0 +1,113 @@
++package handler
++
++import (
++	"context"
++	stderrors "errors"
++	"io"
++	"net/http"
++
++	"github.com/Tencent/WeKnora/internal/errors"
++	"github.com/Tencent/WeKnora/internal/folderimport"
++	"github.com/Tencent/WeKnora/internal/logger"
++	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++)
++
++func folderImportResponse(c *gin.Context, value any, err error) {
++	if err == nil {
++		c.JSON(http.StatusOK, gin.H{"success": true, "data": value})
++		return
++	}
++	if stderrors.Is(err, folderimport.ErrTooLarge) {
++		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"success": false})
++		return
++	}
++	if stderrors.Is(err, folderimport.ErrInvalid) {
++		c.Error(errors.NewBadRequestError("Invalid folder archive or manifest"))
++		return
++	}
++	if app, ok := errors.IsAppError(err); ok {
++		c.Error(app)
++		return
++	}
++	logger.Errorf(c.Request.Context(), "Folder import handler failed: %v", err)
++	c.Error(errors.NewInternalServerError("Folder import failed"))
++}
++
++func (h *KnowledgeHandler) folderImportScope(c *gin.Context, write bool) (context.Context, uint64, string, bool) {
++	_, id, tenant, permission, err := h.validateKnowledgeBaseAccess(c)
++	if err != nil {
++		c.Error(err)
++		return nil, 0, "", false
++	}
++	if write && permission != types.OrgRoleAdmin && permission != types.OrgRoleEditor {
++		c.Error(errors.NewForbiddenError("No permission to import folders"))
++		return nil, 0, "", false
++	}
++	return types.WithExecutionTenant(c.Request.Context(), tenant), tenant, id, true
++}
++
++func (h *KnowledgeHandler) StartFolderImport(c *gin.Context) {
++	ctx, tenant, kb, ok := h.folderImportScope(c, true)
++	if !ok {
++		return
++	}
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, folderimport.MaxArchive+folderimport.MaxManifest+(1<<20))
++	form, err := c.MultipartForm()
++	if err != nil {
++		if isRequestBodyTooLarge(err) {
++			folderImportResponse(c, nil, folderimport.ErrTooLarge)
++			return
++		}
++		folderImportResponse(c, nil, folderimport.ErrInvalid)
++		return
++	}
++	defer form.RemoveAll()
++	if len(form.File) != 1 || len(form.File["archive"]) != 1 || len(form.Value) != 1 || len(form.Value["manifest"]) != 1 {
++		folderImportResponse(c, nil, folderimport.ErrInvalid)
++		return
++	}
++	archive := form.File["archive"][0]
++	manifest := form.Value["manifest"][0]
++	if archive.Size > folderimport.MaxArchive || len(manifest) > folderimport.MaxManifest {
++		folderImportResponse(c, nil, folderimport.ErrTooLarge)
++		return
++	}
++	stream, err := archive.Open()
++	if err != nil {
++		folderImportResponse(c, nil, err)
++		return
++	}
++	defer stream.Close()
++	data, err := io.ReadAll(io.LimitReader(stream, folderimport.MaxArchive+1))
++	if err != nil {
++		folderImportResponse(c, nil, err)
++		return
++	}
++	result, err := h.kgService.StartFolderImport(ctx, tenant, kb, data, manifest)
++	folderImportResponse(c, result, err)
++}
++
++func (h *KnowledgeHandler) ListFolderImports(c *gin.Context) {
++	ctx, tenant, kb, ok := h.folderImportScope(c, false)
++	if !ok {
++		return
++	}
++	result, err := h.kgService.ListFolderImports(ctx, tenant, kb)
++	folderImportResponse(c, result, err)
++}
++
++func (h *KnowledgeHandler) RetryFolderImport(c *gin.Context) {
++	ctx, tenant, kb, ok := h.folderImportScope(c, true)
++	if !ok {
++		return
++	}
++	id, err := uuid.Parse(c.Param("folder_id"))
++	if err != nil {
++		folderImportResponse(c, nil, folderimport.ErrInvalid)
++		return
++	}
++	result, err := h.kgService.RetryFolderImport(ctx, tenant, kb, id.String())
++	folderImportResponse(c, result, err)
++}
+diff --git a/internal/router/routes_knowledge.go b/internal/router/routes_knowledge.go
+index b750bdd..dd2e34c 100644
+--- a/internal/router/routes_knowledge.go
++++ b/internal/router/routes_knowledge.go
+@@ -83,6 +83,11 @@ func RegisterKnowledgeRoutes(r *gin.RouterGroup, handler *handler.KnowledgeHandl
+ 		kb.With(apiKeyFullAccess()).DELETE("", g.Admin(), g.KBAccessWrite("id"), handler.ClearKnowledgeBaseContents)
+ 	}
+ 
++	folderImport := g.apiKeyGroup(r.Group("/knowledge-bases/:id/folder-imports"), apiKeyIngest(apiKeyFullAccess()))
++	folderImport.POST("", g.OwnedKBOrAdmin(), g.KBAccessWrite("id"), handler.StartFolderImport)
++	folderImport.POST("/:folder_id/retry", g.OwnedKBOrAdmin(), g.KBAccessWrite("id"), handler.RetryFolderImport)
++	folderImport.With(apiKeyRetrieve(apiKeyFullAccess())).GET("", g.Viewer(), g.KBAccessRead("id"), handler.ListFolderImports)
++
+ 	// Image gallery: list every image asset of a KB (read-only, Viewer+).
+ 	// Lives directly under /knowledge-bases/:id so it parallels /knowledge,
+ 	// /faq and /tags rather than nesting under /knowledge (documents).
+diff --git a/internal/router/task.go b/internal/router/task.go
+index b2fdffb..147a5bc 100644
+--- a/internal/router/task.go
++++ b/internal/router/task.go
+@@ -268,6 +268,7 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
+ 
+ 	// Register document processing handler
+ 	mux.HandleFunc(types.TypeDocumentProcess, params.KnowledgeService.ProcessDocument)
++	mux.HandleFunc(service.FolderImportTask, params.KnowledgeService.ProcessFolderImport)
+ 	mux.HandleFunc(types.TypeTemporaryDocumentProcess, params.TemporaryDocument.Process)
+ 
+ 	// Register manual knowledge processing handler (cleanup + re-indexing)
+diff --git a/internal/types/interfaces/knowledge.go b/internal/types/interfaces/knowledge.go
+index 361674c..4eb8ab5 100644
+--- a/internal/types/interfaces/knowledge.go
++++ b/internal/types/interfaces/knowledge.go
+@@ -11,6 +11,10 @@ import (
+ 
+ // KnowledgeService defines the interface for knowledge services.
+ type KnowledgeService interface {
++	StartFolderImport(ctx context.Context, tenant uint64, kb string, archive []byte, manifest string) (any, error)
++	ListFolderImports(ctx context.Context, tenant uint64, kb string) (any, error)
++	RetryFolderImport(ctx context.Context, tenant uint64, kb, id string) (any, error)
++	ProcessFolderImport(ctx context.Context, task *asynq.Task) error
+ 	// ReplaceKnowledgeFromDataSource atomically retires the previous row and inserts
+ 	// its replacement before enqueueing parsing or deleting the previous resources.
+ 	ReplaceKnowledgeFromDataSource(ctx context.Context, knowledgeID string, item *types.FetchedItem,
+diff --git a/internal/types/knowledge.go b/internal/types/knowledge.go
+index aad0fbf..7748c0f 100644
+--- a/internal/types/knowledge.go
++++ b/internal/types/knowledge.go
+@@ -547,6 +547,7 @@ func (k *Knowledge) SetProcessOverrides(o *KnowledgeProcessOverrides) error {
+ 
+ // KnowledgeCheckParams defines parameters used to check if knowledge already exists.
+ type KnowledgeCheckParams struct {
++	FolderImportPath *string
+ 	// ExcludeKnowledgeID ignores only the row being replaced during duplicate checks.
+ 	ExcludeKnowledgeID string
+ 	// File parameters
+diff --git a/migrations/versioned/000136_folder_imports.down.sql b/migrations/versioned/000136_folder_imports.down.sql
+new file mode 100644
+index 0000000..c01183e
+--- /dev/null
++++ b/migrations/versioned/000136_folder_imports.down.sql
+@@ -0,0 +1 @@
++DROP TABLE IF EXISTS knowledge_folder_imports;
+diff --git a/migrations/versioned/000136_folder_imports.up.sql b/migrations/versioned/000136_folder_imports.up.sql
+new file mode 100644
+index 0000000..2a1a9dd
+--- /dev/null
++++ b/migrations/versioned/000136_folder_imports.up.sql
+@@ -0,0 +1,16 @@
++CREATE TABLE knowledge_folder_imports (
++    id VARCHAR(36) PRIMARY KEY,
++    knowledge_base_id VARCHAR(36) NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
++    tenant_id BIGINT NOT NULL,
++    request_id VARCHAR(36) NOT NULL,
++    name VARCHAR(128) NOT NULL,
++    digest VARCHAR(64) NOT NULL,
++    manifest JSONB NOT NULL,
++    entries JSONB NOT NULL,
++    archive BYTEA,
++    expires_at TIMESTAMPTZ NOT NULL,
++    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
++    status VARCHAR(24) NOT NULL,
++    UNIQUE (knowledge_base_id, request_id),
++    UNIQUE (knowledge_base_id, name)
++);

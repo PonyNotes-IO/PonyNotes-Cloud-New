@@ -24,6 +24,11 @@ pub fn knowledge_scope() -> Scope {
         .app_data(MultipartFormConfig::default().total_limit(51 * 1024 * 1024))
         .route(web::post().to(upload_file)),
     )
+    .service(
+      web::resource("/{workspace_id}/{base_id}/upload_folder")
+        .app_data(MultipartFormConfig::default().total_limit(202 * 1024 * 1024))
+        .route(web::post().to(upload_folder)),
+    )
     .route("/{action}", web::post().to(knowledge))
 }
 
@@ -84,6 +89,77 @@ async fn upload_file(
       form.file.size as u64,
     )
     .await
+  }
+  .await;
+  Ok(match result {
+    Ok(data) => success(data),
+    Err(error) => failure(library::status(&error)),
+  })
+}
+
+#[derive(MultipartForm)]
+#[multipart(duplicate_field = "deny")]
+struct KnowledgeFolderUpload {
+  #[multipart(limit = "200 MiB")]
+  archive: TempFile,
+  #[multipart(limit = "1 MiB")]
+  manifest: Text<String>,
+}
+
+async fn upload_folder(
+  auth: Authorization,
+  path: web::Path<(Uuid, Uuid)>,
+  request: HttpRequest,
+  payload: web::Payload,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  use actix_web::FromRequest;
+
+  if !ponynotes_weknora::enabled() {
+    return Ok(failure(503));
+  }
+  let user = auth.uuid()?;
+  let uid = state.user_cache.get_user_uid(&user).await?;
+  let (workspace, base) = path.into_inner();
+  if state
+    .workspace_access_control
+    .enforce_action(&uid, &workspace, Action::Write)
+    .await
+    .is_err()
+  {
+    return Ok(failure(403));
+  }
+  let authorized = async {
+    let session = library::Session::authenticate(&client, user, uid, &auth.token).await?;
+    library::FolderUpload::authorize(
+      &state.pg_pool,
+      &session,
+      &json!({"workspace_id":workspace,"base_id":base}),
+    )
+    .await
+  }
+  .await;
+  let upload = match authorized {
+    Ok(upload) => upload,
+    Err(error) => return Ok(failure(library::status(&error))),
+  };
+  let MultipartForm(form) =
+    match MultipartForm::<KnowledgeFolderUpload>::from_request(&request, &mut payload.into_inner())
+      .await
+    {
+      Ok(form) => form,
+      Err(error) => return Ok(failure(error.as_response_error().status_code().as_u16())),
+    };
+  let manifest: Value = match serde_json::from_str(&form.manifest.0) {
+    Ok(manifest) => manifest,
+    Err(_) => return Ok(failure(400)),
+  };
+  let result = async {
+    let archive = tokio::fs::File::from_std(form.archive.file.reopen()?);
+    upload
+      .send(&client, manifest, archive, form.archive.size as u64)
+      .await
   }
   .await;
   Ok(match result {
@@ -161,6 +237,8 @@ async fn knowledge(
         | "download_document"
         | "import_url"
         | "web_import_options"
+        | "folder_import_options"
+        | "retry_folder_import"
         | "data_source"
         | "workspace_sync"
         | "wiki_enable"

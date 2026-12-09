@@ -46,6 +46,9 @@ pub const ACTIONS: &[&str] = &[
   "gallery_image",
   "search",
   "web_import_options",
+  "folder_import_options",
+  "folder_imports",
+  "retry_folder_import",
   "import_url",
   "data_source",
   "workspace_sync",
@@ -235,6 +238,12 @@ pub async fn execute(
 ) -> Result<Value> {
   require(ACTIONS.contains(&action), 404)?;
   require(payload.is_object(), 400)?;
+  if matches!(
+    action,
+    "folder_import_options" | "folder_imports" | "retry_folder_import"
+  ) {
+    return crate::content::folder_imports(pool, client, session, action, payload).await;
+  }
   if matches!(
     action,
     "models"
@@ -636,7 +645,7 @@ pub(crate) fn read_base<'a>(
   Ok((info, mapping))
 }
 
-pub use crate::content::upload_file;
+pub use crate::content::{upload_file, FolderUpload};
 
 fn downloadable(entry: &Value) -> bool {
   entry["type"] == "manual"

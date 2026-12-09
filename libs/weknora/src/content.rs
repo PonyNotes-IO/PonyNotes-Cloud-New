@@ -20,8 +20,12 @@ struct Target {
 }
 
 async fn target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
+  session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
+  readable_target(pool, session, payload).await
+}
+
+async fn readable_target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
   let workspace = uuid(payload, "workspace_id")?.to_string();
-  session.can_write(&workspace)?;
   let base = base_id(payload, &workspace)?;
   let mut connection = pool.acquire().await?;
   let (state, config) = load(&mut connection, false).await?;
@@ -85,6 +89,130 @@ pub async fn upload_file(
     "upload base mismatch"
   );
   Ok(json!({"document_id":text(&entry["data"], "id")?}))
+}
+
+const MAX_FOLDER_ARCHIVE: u64 = 200 * 1024 * 1024;
+
+pub struct FolderUpload(Target);
+
+impl FolderUpload {
+  pub async fn authorize(pool: &PgPool, session: &Session, payload: &Value) -> Result<Self> {
+    Ok(Self(target(pool, session, payload).await?))
+  }
+
+  pub async fn send(
+    self,
+    client: &Client,
+    manifest: Value,
+    archive: tokio::fs::File,
+    size: u64,
+  ) -> Result<Value> {
+    let target = self.0;
+    require(size > 0, 400)?;
+    require(size <= MAX_FOLDER_ARCHIVE, 413)?;
+    uuid(&manifest, "request_id")?;
+    let name = manifest["name"]
+      .as_str()
+      .ok_or_else(|| anyhow!(Rejected(400)))?;
+    require(
+      name.len() <= 128 && name.trim() == name && !name.contains('/') && valid_folder_path(name),
+      400,
+    )?;
+    let entries = manifest["entries"]
+      .as_array()
+      .ok_or_else(|| anyhow!(Rejected(400)))?;
+    require(entries.len() <= 1000, 413)?;
+    let labels = manifest["tag_ids"]
+      .as_array()
+      .ok_or_else(|| anyhow!(Rejected(400)))?;
+    require(labels.len() <= 100, 400)?;
+    if !labels.is_empty() {
+      let tags = crate::web_import::tags(client, &target.key, &target.base).await?;
+      require(
+        labels
+          .iter()
+          .all(|id| id.is_string() && tags.iter().any(|tag| tag["id"] == *id)),
+        400,
+      )?;
+    }
+    let archive = multipart::Part::stream_with_length(reqwest::Body::from(archive), size)
+      .file_name("folder.zip")
+      .mime_str("application/zip")?;
+    let response = client
+      .http
+      .post(format!(
+        "{}knowledge-bases/{}/folder-imports",
+        client.base, target.base
+      ))
+      .header("X-API-Key", &target.key)
+      .timeout(std::time::Duration::from_secs(300))
+      .multipart(
+        multipart::Form::new()
+          .text("manifest", manifest.to_string())
+          .part("archive", archive),
+      )
+      .send()
+      .await
+      .map_err(|_| anyhow!("knowledge folder upload upstream unavailable"))?;
+    let result = Client::decode_response(response).await?;
+    folder_import_result(result, &target)
+  }
+}
+
+fn folder_import_result(result: Value, target: &Target) -> Result<Value> {
+  ensure!(
+    result["data"]["knowledge_base_id"] == target.base,
+    "folder import base mismatch"
+  );
+  Ok(result["data"].clone())
+}
+
+pub(crate) async fn folder_imports(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  action: &str,
+  payload: &Value,
+) -> Result<Value> {
+  let target = if action == "folder_imports" {
+    readable_target(pool, session, payload).await?
+  } else {
+    target(pool, session, payload).await?
+  };
+  let path = format!("knowledge-bases/{}/folder-imports", target.base);
+  match action {
+    "folder_import_options" => {
+      Ok(json!({"tags":crate::web_import::tags(client, &target.key, &target.base).await?}))
+    },
+    "folder_imports" => {
+      let result = client
+        .weknora(&target.key, &path, Method::GET, None)
+        .await?;
+      let folders = result["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("invalid folder import list"))?;
+      ensure!(
+        folders
+          .iter()
+          .all(|folder| folder["knowledge_base_id"] == target.base),
+        "folder import base mismatch"
+      );
+      Ok(json!({"folders":folders}))
+    },
+    "retry_folder_import" => {
+      let folder = uuid(payload, "folder_id")?;
+      let result = client
+        .weknora(
+          &target.key,
+          &format!("{path}/{folder}/retry"),
+          Method::POST,
+          None,
+        )
+        .await?;
+      folder_import_result(result, &target)
+    },
+    _ => unreachable!(),
+  }
 }
 
 fn valid_folder_path(path: &str) -> bool {
@@ -454,6 +582,41 @@ mod tests {
     }
     target.private = true;
     assert!(can_import_note(&folder[2], &target));
+  }
+
+  #[tokio::test]
+  async fn folder_upload_forwards_one_archive_to_the_target_library() {
+    let base = Uuid::new_v4().to_string();
+    let request = Uuid::new_v4();
+    let (client, server, recorded) = crate::tests::mock_recorded(vec![(
+      format!("POST /api/v1/knowledge-bases/{base}/folder-imports "),
+      200,
+      json!({"success":true,"data":{"knowledge_base_id":base,"id":request,"status":"queued"}}),
+    )]);
+    let target = FolderUpload(Target {
+      workspace: Uuid::new_v4().to_string(),
+      base,
+      key: "test-key".into(),
+      private: false,
+    });
+    let lock = std::env::temp_dir().join(format!("ponynotes-folder-test-{request}.zip"));
+    tokio::fs::write(&lock, b"archive").await.unwrap();
+    let archive = tokio::fs::File::open(&lock).await.unwrap();
+    let result = target
+      .send(
+        &client,
+        json!({"request_id":request,"name":"Empty","tag_ids":[],"entries":[]}),
+        archive,
+        7,
+      )
+      .await;
+    tokio::fs::remove_file(&lock).await.unwrap();
+    assert_eq!(result.unwrap()["status"], "queued");
+    server.join().unwrap();
+    let requests = recorded.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].1["raw_body"].as_str().unwrap();
+    assert!(body.contains("name=\"manifest\"") && body.contains("name=\"archive\""));
   }
 
   #[test]
