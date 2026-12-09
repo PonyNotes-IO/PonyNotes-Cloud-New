@@ -29,6 +29,9 @@ pub const ACTIONS: &[&str] = &[
   "document",
   "download_document",
   "add_document_tag",
+  "edit_document_tags",
+  "manage_documents",
+  "document_move_targets",
   "regenerate_summary",
   "sources",
   "wiki",
@@ -260,7 +263,7 @@ pub async fn execute(
     action,
     "base_settings" | "save_base_settings" | "settings_catalog" | "base_activity"
   ) {
-    return crate::base_settings::execute(pool, client, session, action, payload).await;
+    return crate::base_settings::execute(pool, client, session, action, payload, &[]).await;
   }
   if action == "wiki_enable" {
     let wid = uuid(payload, "workspace_id")?.to_string();
@@ -276,7 +279,13 @@ pub async fn execute(
   if matches!(action, "rename" | "icon" | "delete") {
     return manage_base(pool, client, session, action, payload).await;
   }
-  if matches!(action, "regenerate_summary" | "add_document_tag") {
+  if matches!(action, "manage_documents" | "document_move_targets") {
+    return crate::document_actions::manage(pool, client, session, token, action, payload).await;
+  }
+  if matches!(
+    action,
+    "regenerate_summary" | "add_document_tag" | "edit_document_tags"
+  ) {
     session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
     let id = uuid(payload, "document_id")?;
     let mut tx = pool.begin().await?;
@@ -476,6 +485,15 @@ async fn create(
   )
   .to_string();
   let mut expected = json!({"id":bid,"workspace_id":wid,"owner_uuid":session.uid,"name":name,"visibility":visibility});
+  // Older clients and records omit the type for document bases.
+  if !duplicate {
+    match payload.get("type").and_then(Value::as_str) {
+      Some("faq") => expected["type"] = json!("faq"),
+      Some("document") => {},
+      None if payload.get("type").is_none() => {},
+      _ => require(false, 400)?,
+    }
+  }
   if let Some(source) = &source {
     expected["copied_from"] = json!(source);
   }
@@ -485,6 +503,7 @@ async fn create(
   if let Some(record) = config["bases"].get(&bid) {
     require(
       record.get("copied_from") == expected.get("copied_from")
+        && record.get("type") == expected.get("type")
         && expected
           .as_object()
           .unwrap()
@@ -508,6 +527,15 @@ async fn create(
       };
       expected["icon"] = config[group][source]["icon"].clone();
       expected["model_bindings"] = config[group][source]["model_bindings"].clone();
+      if crate::knowledge_chat::alias(
+        &config[group][source]["knowledge_chat"],
+        &expected["model_bindings"]["summary_model_id"],
+      )
+      .is_some()
+      {
+        expected["model_bindings"]["summary_model_id"] =
+          state["service"]["summary_model_id"].clone();
+      }
     }
     config["bases"][&bid] = expected;
     config["bases"][&bid]["ready"] = json!(false);
@@ -532,7 +560,7 @@ async fn create(
     {
       Ok(response) => response["data"].clone(),
       Err(error) if not_found(&error) => {
-        let mut body = json!({"id":bid,"name":record["name"],"type":"document",
+        let mut body = json!({"id":bid,"name":record["name"],"type":record["type"].as_str().unwrap_or("document"),
           "embedding_model_id":embedding,"summary_model_id":state["service"]["summary_model_id"].as_str().unwrap_or(""),
           "description":"小马笔记知识库"});
         if let Some(source) = &source {
@@ -557,6 +585,8 @@ async fn create(
             "knowledge base binding mismatch"
           );
           for field in [
+            "type",
+            "faq_config",
             "description",
             "chunking_config",
             "summary_model_id",
@@ -571,6 +601,21 @@ async fn create(
             if let Some(value) = original["data"].get(field).filter(|value| !value.is_null()) {
               body[field] = value.clone();
             }
+          }
+          // Proxy credentials belong to the source library.
+          let group = if source == &wid {
+            "workspaces"
+          } else {
+            "bases"
+          };
+          let links = &config[group][source]["knowledge_chat"];
+          if crate::knowledge_chat::alias(links, &body["summary_model_id"]).is_some() {
+            body["summary_model_id"] = state["service"]["summary_model_id"].clone();
+          }
+          if crate::knowledge_chat::alias(links, &body["wiki_config"]["synthesis_model_id"])
+            .is_some()
+          {
+            body["wiki_config"]["synthesis_model_id"] = json!("");
           }
         }
         client
@@ -725,6 +770,7 @@ pub(crate) async fn read(
       | "wiki_revert"
       | "regenerate_summary"
       | "add_document_tag"
+      | "edit_document_tags"
   );
   if requires_write {
     session.can_write(&wid)?;
@@ -865,7 +911,7 @@ pub(crate) async fn read(
   }
   if matches!(
     action,
-    "document" | "regenerate_summary" | "add_document_tag"
+    "document" | "regenerate_summary" | "add_document_tag" | "edit_document_tags"
   ) {
     let id = uuid(payload, "document_id")?;
     let response = client
@@ -875,35 +921,61 @@ pub(crate) async fn read(
     let mut source =
       entry_source(entry, kb, &wid, &uid, &visible).ok_or_else(|| anyhow!(Rejected(403)))?;
     require(entry["id"] == id.to_string(), 403)?;
-    if action == "add_document_tag" {
-      let name = text(payload, "name")?.trim();
+    if matches!(action, "add_document_tag" | "edit_document_tags") {
+      let current = optional_array(&entry["tags"])?;
+      let current_names = current
+        .iter()
+        .map(|tag| text(tag, "name"))
+        .collect::<Result<Vec<_>>>()?;
+      let names = if action == "add_document_tag" {
+        let mut names = current_names.clone();
+        let name = text(payload, "name")?.trim();
+        if !names.contains(&name) {
+          names.push(name);
+        }
+        names
+      } else {
+        require(payload["expected_tags"] == json!(current_names), 409)?;
+        payload["tags"]
+          .as_array()
+          .ok_or_else(|| anyhow!(Rejected(400)))?
+          .iter()
+          .map(|v| {
+            v.as_str()
+              .map(str::trim)
+              .ok_or_else(|| anyhow!(Rejected(400)))
+          })
+          .collect::<Result<Vec<_>>>()?
+      };
       require(
-        (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control),
+        names.len() <= 50
+          && names.iter().all(|name| {
+            (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control)
+          }),
         400,
       )?;
-      let current = optional_array(&entry["tags"])?;
-      if !current.iter().any(|tag| tag["name"] == name) {
-        require(current.len() < 50, 400)?;
-        let mut ids = current
-          .iter()
-          .map(|tag| text(tag, "id").map(str::to_owned))
-          .collect::<Result<Vec<_>>>()?;
+      if names != current_names {
         let catalog = crate::web_import::tags(client, key, kb).await?;
-        let tag_id = if let Some(tag) = catalog.iter().find(|tag| tag["name"] == name) {
-          text(tag, "id")?.to_owned()
-        } else {
-          require(info["can_manage"] == true, 403)?;
-          let created = client
-            .weknora(
-              key,
-              &format!("knowledge-bases/{kb}/tags"),
-              Method::POST,
-              Some(&json!({"name":name})),
-            )
-            .await?;
-          text(&created["data"], "id")?.to_owned()
-        };
-        ids.push(tag_id);
+        let mut ids = Vec::new();
+        for name in names {
+          let id = if let Some(tag) = catalog.iter().find(|tag| tag["name"] == name) {
+            text(tag, "id")?.to_owned()
+          } else {
+            require(info["can_manage"] == true, 403)?;
+            let created = client
+              .weknora(
+                key,
+                &format!("knowledge-bases/{kb}/tags"),
+                Method::POST,
+                Some(&json!({"name":name})),
+              )
+              .await?;
+            text(&created["data"], "id")?.to_owned()
+          };
+          if !ids.contains(&id) {
+            ids.push(id);
+          }
+        }
         client
           .weknora(
             key,
@@ -967,13 +1039,7 @@ pub(crate) async fn read(
         "chunks":chunks,"total":response["total"],"page_size":response["page_size"]
       }));
     }
-    for field in [
-      "type",
-      "file_type",
-      "file_size",
-      "created_at",
-      "summary_status",
-    ] {
+    for field in ["type", "file_type", "file_size", "summary_status"] {
       source[field] = entry[field].clone();
     }
     source["file_name"] = entry["file_name"].clone();
@@ -984,14 +1050,8 @@ pub(crate) async fn read(
     source["can_edit"] = json!(
       workspace_can_write(session.workspace(&wid)?) && crate::content::editable_manual(entry)
     );
-    source["summary"] = entry["description"].clone();
+    add_card_metadata(&mut source, entry);
     source["custom_metadata"] = entry["custom_metadata"].clone();
-    source["tags"] = json!(entry["tags"]
-      .as_array()
-      .into_iter()
-      .flatten()
-      .filter_map(|tag| tag["name"].as_str())
-      .collect::<Vec<_>>());
     source["has_chunks"] = json!(matches!(
       entry["parse_status"].as_str(),
       Some("completed" | "finalizing")
@@ -1030,11 +1090,34 @@ pub(crate) async fn read(
         crate::managed(entry["channel"].as_str().unwrap_or(""))
           || crate::content::note_id(&entry).is_some()
       );
+      if crate::managed(entry["channel"].as_str().unwrap_or("")) {
+        if let Some((location, _)) = entry["metadata"]["content"]
+          .as_str()
+          .and_then(|body| body.strip_prefix("来源：小马笔记\n\n目录："))
+          .and_then(|rest| rest.split_once("\n\n"))
+        {
+          let (parent, leaf) = location.rsplit_once(" / ").unwrap_or(("", location));
+          let title = entry["title"].as_str().unwrap_or("");
+          let folder = if title == leaf
+            || title
+              .strip_prefix(leaf)
+              .is_some_and(|suffix| suffix.starts_with('（') && suffix.ends_with('）'))
+          {
+            parent
+          } else {
+            location
+          };
+          source["note_directory"] = json!(folder.replace(" / ", "/"));
+        }
+      }
       source["folder_path"] = entry["folder_path"].clone();
       source["status"] = json!(entry["parse_status"].as_str().unwrap_or(""));
       source["summary_status"] = entry["summary_status"].clone();
       source["type"] = entry["type"].clone();
       source["file_type"] = entry["file_type"].clone();
+      source["file_name"] = entry["file_name"].clone();
+      source["can_download"] = json!(downloadable(&entry) && info["can_write"] == true);
+      add_card_metadata(&mut source, &entry);
       documents.push(source);
     }
   }
@@ -1052,6 +1135,17 @@ pub(crate) async fn visible_views(
     .into_iter()
     .map(|(view, _)| text(&view, "view_id").map(str::to_owned))
     .collect()
+}
+
+fn add_card_metadata(source: &mut Value, entry: &Value) {
+  source["summary"] = entry["description"].clone();
+  source["tags"] = json!(entry["tags"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|tag| tag["name"].as_str())
+    .collect::<Vec<_>>());
+  source["created_at"] = entry["created_at"].clone();
 }
 
 pub(crate) fn entry_source(
