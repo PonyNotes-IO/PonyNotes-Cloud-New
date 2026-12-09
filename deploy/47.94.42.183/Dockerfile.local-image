@@ -1,0 +1,19 @@
+FROM lukemathwalker/cargo-chef:latest-rust-1.86 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends clang lld cmake protobuf-compiler libprotobuf-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
+COPY . .
+ENV SQLX_OFFLINE=true CARGO_BUILD_JOBS=4 CARGO_PROFILE_RELEASE_LTO=false CARGO_NET_GIT_FETCH_WITH_CLI=true
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+RUN --mount=type=cache,id=ponynotes-cloud-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=ponynotes-cloud-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=ponynotes-cloud-release,target=/workspace/target \
+    cargo build --locked --release -p appflowy-cloud --bin appflowy_cloud \
+    && install -D -m 755 target/release/appflowy_cloud /out/appflowy_cloud
+
+FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 && rm -rf /var/lib/apt/lists/*
+FROM runtime AS image
+COPY --from=builder /out/ /usr/local/bin/
+ENV APPFLOWY_ENVIRONMENT=production
+WORKDIR /app
+CMD ["appflowy_cloud"]
