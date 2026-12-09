@@ -1650,6 +1650,17 @@ async fn mainstream_attachments_keep_bytes_mime_and_original_display_names() {
 }
 
 #[test]
+fn document_export_keeps_text_when_a_block_has_no_text_entry() {
+  let doc = json!({"page_id":"root","blocks":{
+    "root":{"ty":"page","children":"ordered"},
+    "empty":{"ty":"paragraph","external_id":"missing","external_type":"text"},
+    "non_text":{"ty":"paragraph","external_id":"array","external_type":"array"},
+    "body":{"ty":"paragraph","external_id":"body","external_type":"text"}},
+    "meta":{"children_map":{"ordered":["empty","non_text","body"]},"text_map":{"body":"正文"}}});
+  assert_eq!(document_markdown(&doc).unwrap(), "正文");
+}
+
+#[test]
 fn exports_live_blocks_and_splits_without_losing_text() {
   let mut doc = json!({"page_id":"root","blocks":{
     "root":{"ty":"page","children":"ordered"},
@@ -2259,9 +2270,17 @@ async fn native_library_permissions_import_and_connector_redaction() {
   assert_eq!(sources["sources"].as_array().unwrap().len(), 1);
   assert!(!sources.to_string().contains("never-return"));
   assert!(!sources.to_string().contains("foreign-secret"));
-  let listing = read(&client, &session, "t", "documents", &payload, &state, &config)
-    .await
-    .unwrap();
+  let listing = read(
+    &client,
+    &session,
+    "t",
+    "documents",
+    &payload,
+    &state,
+    &config,
+  )
+  .await
+  .unwrap();
   let documents = listing["documents"].as_array().unwrap();
   assert_eq!(documents.len(), 2);
   assert_eq!(documents[0]["type"], "url");

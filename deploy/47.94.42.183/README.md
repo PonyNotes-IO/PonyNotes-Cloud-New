@@ -2,6 +2,23 @@
 
 服务器目录：`/opt/ponynotes`。Cloud、Worker、Java 后端和依赖均由 Docker Compose 管理，数据保存在命名卷，仅 Nginx 的 80 端口对外发布。
 
+## 日常更新 Cloud API：本地构建并上传镜像
+
+在工作区根目录运行（Docker Desktop 使用 Linux 容器，Python 需安装 Paramiko）：
+
+```sh
+python PonyNotes-Cloud-New/deploy/47.94.42.183/deploy-cloud-image.py
+```
+
+脚本用本地 Cloud 工作区（含未提交改动）构建 `linux/amd64` 镜像，使用 SQLx 离线缓存，不读取测试库凭据。上传压缩镜像并核对 SHA-256 和镜像 ID 后，仅更新 `appflowy_cloud`；不会重建 Worker 或其他服务，也不单独运行数据库迁移。有迁移或 Worker 变更时，不用此入口代替完整部署。SSH 使用固定的测试服主机公钥；支持 `--key`、`PONYNOTES_SSH_PASSWORD` 或工作区 `deploy/.ssh_pass`。
+
+可用 `--build-only` 只构建并检查镜像，再用 `--deploy-only --release <release>` 上传对应版本。部署前的 Compose 配置和记录保存在 `/opt/ponynotes/backups/<release>/`，切换后健康检查失败会尝试自动回滚。若需要手动撤销当前版本，在测试服运行：
+
+```sh
+cd /opt/ponynotes
+bash releases/<release>/switch-cloud-image.sh <release> --rollback
+```
+
 ## 独立部署 WeKnora
 
 2026-11-06 已在测试服部署 `v0.9.0`，五个核心服务运行正常；已验证管理员登录、系统管理员权限、飞书 Wiki/云盘连接器、浏览器知识库页面，以及容器重建后账号和配置保留。网页现已开放公网访问：[http://47.94.42.183:18080](http://47.94.42.183:18080)，无需 SSH 隧道；外部直连网页和认证配置接口均返回 200，小马笔记原有三个健康检查接口也均返回 200。本地向量模型已配置并验收，问答模型由使用者另行配置，飞书应用尚未配置。
