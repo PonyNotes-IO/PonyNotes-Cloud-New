@@ -32,13 +32,16 @@ pub(crate) fn document_markdown(document: &Value) -> Result<String> {
       other => other.clone(),
     };
     let external = block["external_id"].as_str().filter(|s| !s.is_empty());
-    let mut body = if let Some(external) = external {
-      meta["text_map"][external]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing document text"))?
-        .to_owned()
-    } else {
-      String::new()
+    // Like the editor, treat missing text entries as empty and ignore non-text references.
+    let mut body = match external
+      .filter(|_| matches!(block["external_type"].as_str(), None | Some("" | "text")))
+    {
+      Some(id) => match &meta["text_map"][id] {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        _ => return Err(anyhow!("invalid document text")),
+      },
+      None => String::new(),
     };
     let kind = text(block, "ty")?;
     match kind {

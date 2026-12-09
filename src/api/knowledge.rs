@@ -138,7 +138,7 @@ async fn knowledge(
   }
   let uuid = auth.uuid()?;
   let uid = state.user_cache.get_user_uid(&uuid).await?;
-  if action.as_str() != "bases" {
+  if action.as_str() != "bases" || payload.get("workspace_id").is_some() {
     let workspace = match library::uuid(&payload, "workspace_id") {
       Ok(id) => id,
       Err(_) => return Ok(failure(400)),

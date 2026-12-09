@@ -595,19 +595,29 @@ async fn create(
 pub(crate) fn bases(session: &Session, state: &Value, config: &Value) -> Result<Vec<Value>> {
   let mut bases = Vec::new();
   for workspace in &session.workspaces {
-    let wid = text(workspace, "workspace_id")?;
-    for bid in std::iter::once(wid).chain(
-      config["bases"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.keys().map(String::as_str)),
-    ) {
-      if let Some(info) = session.base_info(workspace, bid, config, state) {
-        bases.push(info);
-      }
-    }
+    bases.extend(workspace_bases(session, workspace, state, config)?);
   }
   Ok(bases)
+}
+
+fn workspace_bases(
+  session: &Session,
+  workspace: &Value,
+  state: &Value,
+  config: &Value,
+) -> Result<Vec<Value>> {
+  let wid = text(workspace, "workspace_id")?;
+  Ok(
+    std::iter::once(wid)
+      .chain(
+        config["bases"]
+          .as_object()
+          .into_iter()
+          .flat_map(|m| m.keys().map(String::as_str)),
+      )
+      .filter_map(|bid| session.base_info(workspace, bid, config, state))
+      .collect(),
+  )
 }
 
 pub(crate) fn read_base<'a>(
@@ -706,7 +716,13 @@ pub(crate) async fn read(
   config: &Value,
 ) -> Result<Value> {
   if action == "bases" {
-    return Ok(json!({"bases":bases(session, state, config)?}));
+    let entries = if payload.get("workspace_id").is_some() {
+      let wid = uuid(payload, "workspace_id")?.to_string();
+      workspace_bases(session, session.workspace(&wid)?, state, config)?
+    } else {
+      bases(session, state, config)?
+    };
+    return Ok(json!({"bases":entries}));
   }
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
@@ -1736,6 +1752,59 @@ async fn wiki(
 mod tests {
   use super::*;
   use crate::tests::mock_recorded;
+
+  #[tokio::test]
+  async fn scoped_bases_return_only_the_requested_workspace() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let session = Session {
+      uid: Uuid::new_v4(),
+      user_id: 1,
+      workspaces: vec![
+        json!({"workspace_id":a,"workspace_name":"A","role":"Member"}),
+        json!({"workspace_id":b,"workspace_name":"B","role":"Member"}),
+      ],
+    };
+    let config = json!({"bases":{
+      "shared": {"workspace_id":b,"name":"B shared","visibility":"shared"},
+      "private": {"workspace_id":b,"name":"Other user's private","visibility":"private"},
+    }});
+    let (client, task, _) = mock_recorded(vec![]);
+    let state = json!({});
+    let list = read(
+      &client,
+      &session,
+      "",
+      "bases",
+      &json!({"workspace_id":b}),
+      &state,
+      &config,
+    )
+    .await
+    .unwrap();
+    let entries = list["bases"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries
+      .iter()
+      .all(|entry| entry["workspace_id"] == b.to_string()));
+    let list = read(&client, &session, "", "bases", &json!({}), &state, &config)
+      .await
+      .unwrap();
+    assert_eq!(list["bases"].as_array().unwrap().len(), 3);
+    let error = read(
+      &client,
+      &session,
+      "",
+      "bases",
+      &json!({"workspace_id":Uuid::new_v4()}),
+      &state,
+      &config,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status(&error), 403);
+    task.join().unwrap();
+  }
 
   #[tokio::test]
   async fn file_wiki_excludes_other_pages_and_checks_the_scope_on_read() {

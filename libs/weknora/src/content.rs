@@ -137,6 +137,29 @@ pub(crate) async fn create_manual(
   Ok(result["data"].clone())
 }
 
+fn can_import_note(view: &Value, target: &Target) -> bool {
+  view["view_id"] != target.workspace
+    && view["is_space"] != true
+    && view["layout"].as_i64() == Some(0)
+    && (target.private || view["is_private"] == false)
+}
+
+fn selected_note(notes: &[(Value, String)], id: Uuid) -> Result<&Value> {
+  let id = id.to_string();
+  notes
+    .iter()
+    .find(|(view, _)| view["view_id"] == id)
+    .map(|(view, _)| view)
+    .ok_or_else(|| anyhow!(Rejected(403)))
+}
+
+fn validate_note_source(payload: &Value, workspace: Uuid) -> Result<()> {
+  if payload.get("source_workspace_id").is_some() {
+    require(uuid(payload, "source_workspace_id")? == workspace, 400)?;
+  }
+  Ok(())
+}
+
 pub(crate) async fn execute(
   pool: &PgPool,
   client: &Client,
@@ -145,18 +168,16 @@ pub(crate) async fn execute(
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
+  if matches!(action, "note_import_options" | "import_notes") {
+    validate_note_source(payload, uuid(payload, "workspace_id")?)?;
+  }
   let target = target(pool, session, payload).await?;
   match action {
     "note_import_options" | "import_notes" => {
       let notes = client.views(token, &target.workspace).await?;
       let notes: Vec<_> = notes
         .into_iter()
-        .filter(|(view, _)| {
-          view["view_id"] != target.workspace
-            && view["is_space"] != true
-            && view["layout"].as_i64() == Some(0)
-            && (target.private || view["is_private"] == false)
-        })
+        .filter(|(view, _)| can_import_note(view, &target))
         .collect();
       if action == "note_import_options" {
         let mut entries: Vec<_> = notes
@@ -316,10 +337,7 @@ async fn import_notes(
   let mut results = Vec::with_capacity(ids.len());
   for id in ids {
     let result = async {
-      let (view, _) = notes
-        .iter()
-        .find(|(view, _)| view["view_id"] == id.to_string())
-        .ok_or_else(|| anyhow!(Rejected(403)))?;
+      let view = selected_note(notes, id)?;
       let selected = HashSet::from([id.to_string()]);
       let already_synced = entries.iter().any(|entry| {
         let channel = entry["channel"].as_str().unwrap_or("");
@@ -379,7 +397,11 @@ async fn import_notes(
     .await;
     results.push(match result {
       Ok(outcome) => json!({"id":id,"outcome":outcome}),
-      Err(error) => json!({"id":id,"error":status(&error)}),
+      Err(error) => {
+        let status = status(&error);
+        tracing::warn!(workspace = %target.workspace, note_id = %id, status, %error, "knowledge note import failed");
+        json!({"id":id,"error":status})
+      },
     });
   }
   transaction.commit().await?;
@@ -389,6 +411,50 @@ async fn import_notes(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn note_import_rejects_a_different_or_invalid_source_workspace() {
+    let workspace = Uuid::new_v4();
+    assert!(validate_note_source(&json!({}), workspace).is_ok());
+    assert!(validate_note_source(&json!({"source_workspace_id": workspace}), workspace).is_ok());
+    for source in [json!(Uuid::new_v4()), json!(null), json!("invalid")] {
+      let error =
+        validate_note_source(&json!({"source_workspace_id": source}), workspace).unwrap_err();
+      assert_eq!(status(&error), 400);
+    }
+  }
+
+  #[test]
+  fn note_import_rejects_ids_outside_the_filtered_workspace_folder() {
+    let root = Uuid::new_v4();
+    let public = Uuid::new_v4();
+    let private = Uuid::new_v4();
+    let mut target = Target {
+      workspace: root.to_string(),
+      base: "base".into(),
+      key: String::new(),
+      private: false,
+    };
+    let folder = [
+      json!({"view_id":root,"layout":0,"is_private":false}),
+      json!({"view_id":public,"layout":0,"is_private":false}),
+      json!({"view_id":private,"layout":0,"is_private":true}),
+      json!({"view_id":Uuid::new_v4(),"layout":0,"is_space":true,"is_private":false}),
+      json!({"view_id":Uuid::new_v4(),"layout":1,"is_private":false}),
+    ];
+    let notes: Vec<_> = folder
+      .iter()
+      .filter(|view| can_import_note(view, &target))
+      .map(|view| (view.clone(), String::new()))
+      .collect();
+    assert_eq!(notes.len(), 1);
+    assert!(selected_note(&notes, public).is_ok());
+    for disallowed in [root, private, Uuid::new_v4()] {
+      assert_eq!(status(&selected_note(&notes, disallowed).unwrap_err()), 403);
+    }
+    target.private = true;
+    assert!(can_import_note(&folder[2], &target));
+  }
 
   #[test]
   fn folder_paths_are_relative() {
