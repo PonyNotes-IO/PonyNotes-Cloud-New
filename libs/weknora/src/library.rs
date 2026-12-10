@@ -819,7 +819,16 @@ pub(crate) async fn read(
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
   if matches!(action, "wiki_create_folder" | "wiki_create_page") {
-    return create_wiki_item(client, key, kb, action, payload).await;
+    return create_wiki_item(
+      crate::wiki_store::scope(client, state, kb)?.as_ref(),
+      client,
+      key,
+      kb,
+      &session.uid.to_string(),
+      action,
+      payload,
+    )
+    .await;
   }
   if action == "save_answer" {
     let title = payload["title"].as_str().unwrap_or_default().trim();
@@ -883,20 +892,18 @@ pub(crate) async fn read(
     return crate::gallery::list(client, key, kb, &wid, &uid, &visible, payload).await;
   }
   if action == "wiki_enable" {
-    enable_wiki(
-      client,
-      key,
-      kb,
-      &wid,
-      &uid,
-      &visible,
-      config["wiki_backfills"][&bid] == true,
-    )
-    .await?;
+    let backfilled = config["wiki_backfills"][&bid] == true;
+    if let Some(store) = crate::wiki_store::scope(client, state, kb)? {
+      enable_wiki_with_store(Some(&store), client, key, kb, &wid, &uid, &visible, backfilled)
+        .await?;
+    } else {
+      enable_wiki(client, key, kb, &wid, &uid, &visible, backfilled).await?;
+    }
     return Ok(json!({"updated":true}));
   }
   if action == "search" {
     return search(
+      crate::wiki_store::scope(client, state, kb)?.as_ref(),
       client,
       key,
       kb,
@@ -921,18 +928,15 @@ pub(crate) async fn read(
       | "wiki_revision"
       | "wiki_revert"
   ) {
-    return wiki(
-      client,
-      key,
-      kb,
-      &wid,
-      &uid,
-      &visible,
-      config["wiki_backfills"][&bid] == true,
-      action,
-      payload,
-    )
-    .await;
+    let backfilled = config["wiki_backfills"][&bid] == true;
+    return if let Some(store) = crate::wiki_store::scope(client, state, kb)? {
+      wiki_with_store(
+        Some(&store), client, key, kb, &wid, &uid, &visible, backfilled, action, payload,
+      )
+      .await
+    } else {
+      wiki(client, key, kb, &wid, &uid, &visible, backfilled, action, payload).await
+    };
   }
   if matches!(
     action,
@@ -1209,7 +1213,8 @@ pub(crate) fn entry_source(
   Some(json!({"title":entry["title"],"url":url}))
 }
 
-async fn search(
+pub(crate) async fn search(
+  store: Option<&crate::wiki_store::WikiStore<'_>>,
   client: &Client,
   key: &str,
   kb: &str,
@@ -1235,20 +1240,46 @@ async fn search(
       Some(request),
     )
     .await?;
+  let hits = optional_array(&hits["data"])?;
+  let native_entries = if let Some(store) = store {
+    let ids: Vec<_> = hits
+      .iter()
+      .filter_map(|hit| hit["knowledge_id"].as_str())
+      .collect();
+    let entries = store.source_entries(Some(&ids)).await?;
+    Some(
+      entries
+        .into_iter()
+        .map(|entry| Ok((text(&entry, "id")?.to_owned(), entry)))
+        .collect::<Result<HashMap<_, _>>>()?,
+    )
+  } else {
+    None
+  };
   let mut sources = Vec::new();
   let mut seen = HashSet::new();
   let mut budget = 16000;
-  for hit in optional_array(&hits["data"])? {
+  for hit in hits {
     let Some(kid) = hit["knowledge_id"].as_str() else {
       continue;
     };
     if seen.contains(kid) {
       continue;
     }
-    let entry = client
-      .weknora(key, &format!("knowledge/{kid}"), Method::GET, None)
-      .await?;
-    let Some(mut source) = entry_source(&entry["data"], kb, wid, uid, visible) else {
+    let response;
+    let entry = match &native_entries {
+      Some(entries) => match entries.get(kid) {
+        Some(entry) => entry,
+        None => continue,
+      },
+      None => {
+        response = client
+          .weknora(key, &format!("knowledge/{kid}"), Method::GET, None)
+          .await?;
+        &response["data"]
+      },
+    };
+    let Some(mut source) = entry_source(entry, kb, wid, uid, visible) else {
       continue;
     };
     let chunk = hit["content"].as_str().unwrap_or("");
@@ -1334,9 +1365,11 @@ fn wiki_manual_readable(page: &Value, key: &str, kb: &str, slug: &str) -> bool {
 }
 
 async fn create_wiki_item(
+  store: Option<&crate::wiki_store::WikiStore<'_>>,
   client: &Client,
   key: &str,
   kb: &str,
+  uid: &str,
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
@@ -1352,14 +1385,18 @@ async fn create_wiki_item(
       !title.contains(['/', '\\', '｜', '|', '／']) && !matches!(title, "." | ".."),
       400,
     )?;
-    let folder = client
-      .weknora(
-        key,
-        &format!("{prefix}/folders"),
-        Method::POST,
-        Some(&json!({"name":title, "parent_id":""})),
-      )
-      .await?;
+    let folder = if let Some(db) = store {
+      db.create_folder(title).await?
+    } else {
+      client
+        .weknora(
+          key,
+          &format!("{prefix}/folders"),
+          Method::POST,
+          Some(&json!({"name":title, "parent_id":""})),
+        )
+        .await?
+    };
     ensure!(
       folder["knowledge_base_id"] == kb,
       "wiki folder knowledge base mismatch"
@@ -1373,23 +1410,20 @@ async fn create_wiki_item(
     .as_str()
     .ok_or_else(|| anyhow!(Rejected(400)))?;
   require(content.chars().count() <= 200_000, 413)?;
-  // Sign the Markdown as WeKnora v0.9.0 stores it, without internal citation handles.
-  static CHUNK_HANDLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"[ \t]*\[c[0-9]{3,}(?:[\t\n\x0C\r ]*[,;][\t\n\x0C\r ]*c[0-9]{3,})*\]")
-      .unwrap()
-  });
-  let content = CHUNK_HANDLES.replace_all(content, "");
+  let content = crate::wiki_store::clean(content);
+  let mut body =
+    json!({"slug":slug,"title":title,"content":content,"page_type":page_type,"status":"published"});
+  let signature = wiki_manual_signature(key, kb, &body)
+    .finalize()
+    .into_bytes();
+  body["page_metadata"] = json!({"ponynotes_manual":signature.as_slice()});
   let page_path = format!("{prefix}/pages/{slug}");
-  let page = match client.weknora(key, &page_path, Method::GET, None).await {
-    Ok(existing) => existing,
-    Err(error) if not_found(&error) => {
-      let mut body = json!({"slug":slug,"title":title,"content":content,"page_type":page_type,
-        "status":"published"});
-      let signature = wiki_manual_signature(key, kb, &body)
-        .finalize()
-        .into_bytes();
-      body["page_metadata"] = json!({"ponynotes_manual":signature.as_slice()});
-      match client
+  let page = if let Some(db) = store {
+    db.create_page(&body, uid).await?
+  } else {
+    match client.weknora(key, &page_path, Method::GET, None).await {
+      Ok(existing) => existing,
+      Err(error) if not_found(&error) => match client
         .weknora(key, &format!("{prefix}/pages"), Method::POST, Some(&body))
         .await
       {
@@ -1398,9 +1432,9 @@ async fn create_wiki_item(
           .weknora(key, &page_path, Method::GET, None)
           .await
           .or(Err(error))?,
-      }
-    },
-    Err(error) => return Err(error),
+      },
+      Err(error) => return Err(error),
+    }
   };
   require(
     wiki_manual_readable(&page, key, kb, &slug)
@@ -1430,15 +1464,30 @@ pub(crate) async fn enable_wiki(
   visible: &HashSet<String>,
   backfilled: bool,
 ) -> Result<()> {
+  enable_wiki_with_store(None, client, key, kb, wid, uid, visible, backfilled).await
+}
+
+async fn enable_wiki_with_store(
+  store: Option<&crate::wiki_store::WikiStore<'_>>,
+  client: &Client,
+  key: &str,
+  kb: &str,
+  wid: &str,
+  uid: &str,
+  visible: &HashSet<String>,
+  backfilled: bool,
+) -> Result<()> {
   let path = format!("knowledge-bases/{kb}");
-  let response = client.weknora(key, &path, Method::GET, None).await?;
-  let base = &response["data"];
+  let base = match store {
+    Some(db) => db.base().await?,
+    None => client.weknora(key, &path, Method::GET, None).await?["data"].take(),
+  };
   ensure!(base["id"] == kb, "wiki knowledge base mismatch");
   let enabled = base["indexing_strategy"]["wiki_enabled"] == true;
   if enabled && backfilled {
     return Ok(());
   }
-  require(wiki_has_model(base), 422)?;
+  require(wiki_has_model(&base), 422)?;
   if !enabled {
     let mut strategy = base["indexing_strategy"].clone();
     ensure!(strategy.is_object(), "missing indexing strategy");
@@ -1490,6 +1539,21 @@ async fn wiki(
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
+  wiki_with_store(None, client, key, kb, wid, uid, visible, backfilled, action, payload).await
+}
+
+async fn wiki_with_store(
+  store: Option<&crate::wiki_store::WikiStore<'_>>,
+  client: &Client,
+  key: &str,
+  kb: &str,
+  wid: &str,
+  uid: &str,
+  visible: &HashSet<String>,
+  backfilled: bool,
+  action: &str,
+  payload: &Value,
+) -> Result<Value> {
   let document = payload
     .get("document_id")
     .map(|_| uuid(payload, "document_id").map(|id| id.to_string()))
@@ -1500,15 +1564,18 @@ async fn wiki(
     }
     result
   };
-  let base = client
-    .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
-    .await?;
-  let base = &base["data"];
+  let base = match store {
+    Some(db) => db.base().await?,
+    None => client
+      .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
+      .await?["data"]
+      .take(),
+  };
   ensure!(base["id"] == kb, "wiki knowledge base mismatch");
   let enabled = base["indexing_strategy"]["wiki_enabled"] == true;
   let status = if enabled && backfilled {
     "ready"
-  } else if wiki_has_model(base) {
+  } else if wiki_has_model(&base) {
     "wiki_setup"
   } else {
     "wiki_model_required"
@@ -1519,7 +1586,10 @@ async fn wiki(
       json!({"pages":[],"status":status,"wiki_enabled":false}),
     ));
   }
-  let entries = client.entries(key, kb).await?;
+  let entries = match store {
+    Some(db) => db.source_entries(None).await?,
+    None => client.entries(key, kb).await?,
+  };
   let sources = entries
     .iter()
     .filter_map(|entry| entry_source(entry, kb, wid, uid, visible).map(|source| (entry, source)))
@@ -1570,9 +1640,14 @@ async fn wiki(
       .unwrap()
       .extend(["knowledgebase", kb, "wiki", "pages"])
       .extend(slug.split('/'));
-    let page = client
-      .weknora(key, url.path().trim_start_matches('/'), Method::GET, None)
-      .await?;
+    let page = match store {
+      Some(db) => db.page(slug).await?,
+      None => {
+        client
+          .weknora(key, url.path().trim_start_matches('/'), Method::GET, None)
+          .await?
+      },
+    };
     require(page["slug"] == slug && readable(&page), 403)?;
     let path = url.path().trim_start_matches('/');
     let signed_manual = wiki_manual_readable(&page, key, kb, slug);
@@ -1599,21 +1674,29 @@ async fn wiki(
           .as_u64()
           .ok_or_else(|| anyhow!(Rejected(409)))?;
         require(version < latest, 409)?;
-        let rev = client
-          .weknora(
-            key,
-            &format!("{history_path}?version={version}"),
-            Method::GET,
-            None,
-          )
-          .await?;
+        let rev = match store {
+          Some(db) => db.revision(&page, version).await?,
+          None => {
+            client
+              .weknora(
+                key,
+                &format!("{history_path}?version={version}"),
+                Method::GET,
+                None,
+              )
+              .await?
+          },
+        };
         require(rev["version"] == version && eligible(&rev), 403)?;
         if action == "wiki_revert" {
           require(!signed_manual && payload["expected_version"] == latest, 409)?;
           let endpoint = format!("knowledgebase/{kb}/wiki/revert");
-          let restored = client.weknora(key, &endpoint, Method::POST, Some(&json!({
-            "slug":slug, "version":version, "expected_page_id":page_id, "expected_version":latest
-          }))).await?;
+          let restored = match store {
+            Some(db) => db.change(&page, &rev, true, uid).await?,
+            None => client.weknora(key, &endpoint, Method::POST, Some(&json!({
+              "slug":slug, "version":version, "expected_page_id":page_id, "expected_version":latest
+            }))).await?,
+          };
           require(
             restored["id"] == page_id
               && restored["knowledge_base_id"] == kb
@@ -1629,9 +1712,14 @@ async fn wiki(
           "content":body.chars().take(200000).collect::<String>(),"truncated":body.chars().count()>200000}),
         );
       }
-      let history = client
-        .weknora(key, &format!("{history_path}?limit=200"), Method::GET, None)
-        .await?;
+      let history = match store {
+        Some(db) => db.history(&page).await?,
+        None => {
+          client
+            .weknora(key, &format!("{history_path}?limit=200"), Method::GET, None)
+            .await?
+        },
+      };
       // The native list and page are separate reads. Avoid comparing two different heads.
       require(
         history["current_version"].is_null() || history["current_version"] == page["version"],
@@ -1662,7 +1750,11 @@ async fn wiki(
       require(payload["version"].as_u64().is_some_and(|v| v > 0), 400)?;
       require(payload["version"] == page["version"], 409)?;
       if action == "wiki_delete_page" {
-        client.weknora(key, path, Method::DELETE, None).await?;
+        if let Some(db) = store {
+          db.delete(&page, uid).await?;
+        } else {
+          client.weknora(key, path, Method::DELETE, None).await?;
+        }
       } else {
         // The native update API cannot replace a manual page's content-bound signature.
         require(!signed_manual, 409)?;
@@ -1680,9 +1772,13 @@ async fn wiki(
           require(summary.is_string(), 400)?;
           update["summary"] = summary.clone();
         }
-        client
-          .weknora(key, path, Method::PUT, Some(&update))
-          .await?;
+        if let Some(db) = store {
+          db.change(&page, &update, false, uid).await?;
+        } else {
+          client
+            .weknora(key, path, Method::PUT, Some(&update))
+            .await?;
+        }
       }
       return Ok(json!({"id":slug}));
     }
@@ -1713,38 +1809,46 @@ async fn wiki(
       "truncated":content.chars().count()>200000
     })));
   }
-  let mut pages = Vec::new();
-  let mut seen = HashSet::new();
-  for number in 1.. {
-    let response = client
-      .weknora(
-        key,
-        &format!("knowledgebase/{kb}/wiki/pages?status=published&page={number}&page_size=100"),
-        Method::GET,
-        None,
-      )
-      .await?;
-    let batch = optional_array(&response["pages"])?;
-    let total = response["total"]
-      .as_u64()
-      .ok_or_else(|| anyhow!("missing wiki total"))? as usize;
-    for page in &batch {
+  let mut pages = if let Some(db) = store {
+    db.pages().await?
+  } else {
+    let mut pages = Vec::new();
+    let mut seen = HashSet::new();
+    for number in 1.. {
+      let response = client
+        .weknora(
+          key,
+          &format!("knowledgebase/{kb}/wiki/pages?status=published&page={number}&page_size=100"),
+          Method::GET,
+          None,
+        )
+        .await?;
+      let batch = optional_array(&response["pages"])?;
+      let total = response["total"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("missing wiki total"))? as usize;
+      for page in &batch {
+        ensure!(
+          seen.insert(text(page, "slug")?.to_owned()),
+          "unstable wiki pagination"
+        );
+        pages.push((*page).clone());
+      }
+      if pages.len() == total {
+        break;
+      }
       ensure!(
-        seen.insert(text(page, "slug")?.to_owned()),
-        "unstable wiki pagination"
+        !batch.is_empty() && pages.len() < total,
+        "incomplete wiki listing"
       );
-      pages.push((*page).clone());
     }
-    if pages.len() == total {
-      break;
-    }
-    ensure!(
-      !batch.is_empty() && pages.len() < total,
-      "incomplete wiki listing"
-    );
-  }
+    pages
+  };
   pages.retain(readable);
   if action == "wiki_graph" {
+    if store.is_some() {
+      return crate::wiki_graph::render(&pages, status, payload);
+    }
     let subjects = pages
       .iter()
       .map(|page| {
@@ -1831,6 +1935,10 @@ async fn wiki(
     .collect::<Vec<_>>();
   let mut result = json!({"pages":pages,"status":status,"wiki_enabled":true});
   if document.is_none() && payload["include_folders"] == true {
+    if let Some(db) = store {
+      result["empty_folders"] = json!(db.empty_folders().await?);
+      return Ok(with_document(result));
+    }
     let response = client
       .weknora(
         key,

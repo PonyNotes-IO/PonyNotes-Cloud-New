@@ -18,6 +18,8 @@ mod notes;
 pub mod references;
 pub mod sync;
 mod web_import;
+mod wiki_graph;
+mod wiki_store;
 
 use anyhow::{anyhow, ensure, Result};
 use reqwest::{Client as HttpClient, Method, StatusCode};
@@ -32,6 +34,7 @@ pub fn enabled() -> bool {
 
 #[derive(Clone)]
 pub struct Client {
+  wiki_db: Option<sqlx::PgPool>,
   http: HttpClient,
   base: String,
   cloud: String,
@@ -117,11 +120,23 @@ impl Client {
     )?;
     client.ollama = std::env::var("PONYNOTES_WEKNORA_OLLAMA_URL")
       .unwrap_or_else(|_| "http://host.docker.internal:11434".into());
+    if let Some(url) = std::env::var_os("PONYNOTES_WIKI_DATABASE_URL") {
+      let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_lazy(
+          url
+            .to_str()
+            .ok_or_else(|| anyhow!("invalid Wiki database URL"))?,
+        )
+        .map_err(|_| anyhow!("invalid Wiki database URL"))?;
+      client.wiki_db = Some(pool);
+    }
     Ok(client)
   }
 
   pub fn new(base: String, cloud: String) -> Result<Self> {
     Ok(Self {
+      wiki_db: None,
       http: HttpClient::builder()
         .timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::none())

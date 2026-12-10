@@ -156,9 +156,18 @@ pub(crate) async fn history_sources_with_state(
     return Ok(sources);
   }
 
-  let key = text(&state["service"], "api_key")?;
   let no_notes = HashSet::new();
-  for entry in client.knowledge_batch(key, ids, None).await? {
+  let authorized_bases: Vec<_> = eligible.keys().copied().collect();
+  let entries =
+    match crate::wiki_store::history_sources(client, state, &authorized_bases, ids).await? {
+      Some(entries) => entries,
+      None => {
+        client
+          .knowledge_batch(text(&state["service"], "api_key")?, ids, None)
+          .await?
+      },
+    };
+  for entry in entries {
     let id = text(&entry, "id")?;
     let kb = text(&entry, "knowledge_base_id")?;
     let Some(&(workspace, bid)) = eligible.get(kb) else {
