@@ -64,6 +64,7 @@ pub(crate) async fn catalog_with_state(
       config,
     )
     .await?;
+    let (_, mapping) = library::read_base(session, wid, bid, state, config)?;
     let mut ids = vec![];
     for doc in optional_array(&response["documents"])? {
       let id = text(doc, "id")?;
@@ -73,7 +74,8 @@ pub(crate) async fn catalog_with_state(
       if doc["is_note"] == true || doc["status"] != "completed" {
         continue;
       }
-      let source = library_source(doc.clone(), id, wid, bid);
+      let mut source = library_source(doc.clone(), id, wid, bid);
+      source["native_base_id"] = mapping["id"].clone();
       ensure!(
         catalog
           .sources

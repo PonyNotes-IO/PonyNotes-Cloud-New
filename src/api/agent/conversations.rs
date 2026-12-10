@@ -34,10 +34,17 @@ pub(super) async fn knowledge_account(
   auth: &Authorization,
   state: &AppState,
 ) -> actix_web::Result<Value> {
+  knowledge_account_for(auth.uuid()?, &state.pg_pool).await
+}
+
+pub(super) async fn knowledge_account_for<'a>(
+  user: Uuid,
+  executor: impl sqlx::PgExecutor<'a>,
+) -> actix_web::Result<Value> {
   let account: Option<Value> =
     sqlx::query_scalar("SELECT state->'users'->$1 FROM af_weknora_sync_state WHERE singleton")
-      .bind(auth.uuid()?.to_string())
-      .fetch_optional(&state.pg_pool)
+      .bind(user.to_string())
+      .fetch_optional(executor)
       .await
       .map_err(unavailable)?
       .flatten();
@@ -163,13 +170,15 @@ pub(super) async fn agent_catalog(
     .agent_scope(&account, &session, &auth.token, *workspace, None)
     .await
     .map_err(unavailable)?;
-  let runtime_ids: Vec<String> = sqlx::query_scalar(
-    "SELECT state->>'agent_id' FROM af_weknora_agent_sessions WHERE uid=$1 AND state->>'agent_id' IS NOT NULL")
+  let internal_ids: Vec<String> = sqlx::query_scalar(
+    "SELECT state->>'agent_id' FROM af_weknora_agent_sessions WHERE uid=$1 AND state->>'agent_id' IS NOT NULL
+     UNION ALL SELECT weknora_agent_id::text FROM af_workspace_agent WHERE uid=$1 AND weknora_agent_id IS NOT NULL")
     .bind(uid).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
-  let items = client
-    .agent_catalog(&scope.token, &runtime_ids)
+  let mut items = client
+    .agent_catalog(&scope.token, &internal_ids)
     .await
     .map_err(unavailable)?;
+  items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace).await?);
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -1203,7 +1212,10 @@ fn validate(payload: &Send) -> actix_web::Result<()> {
       .len()
       != payload.references.len()
     || !matches!(payload.mode.as_str(), "smart-reasoning" | "quick-answer")
-    || payload.agent.as_ref().is_some_and(|agent| !agent.valid())
+    || payload
+      .agent
+      .as_ref()
+      .is_some_and(|agent| !agent.valid() && workspace_agent_id(agent).is_none())
   {
     return Err(error::ErrorBadRequest("问题、模型或附件参数无效"));
   }
@@ -1316,6 +1328,13 @@ async fn check_active_model(
   ))
 }
 
+fn workspace_agent_id(selection: &Selection) -> Option<Uuid> {
+  if selection.source_tenant_id.is_some() {
+    return None;
+  }
+  Uuid::parse_str(selection.id.strip_prefix("workspace-")?).ok()
+}
+
 async fn send(
   auth: Authorization,
   path: Document,
@@ -1332,13 +1351,31 @@ async fn send(
   });
   let shared_agent = selection.source_tenant_id.is_some();
   validate_model_scope(&ctx, &payload.model, shared_agent)?;
-  let preset = client
-    .selected_agent(&ctx.scope.token, &selection)
-    .await
-    .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
-  let selected_agent = agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?;
+  let mapped_id = workspace_agent_id(&selection);
+  let (selected_agent, mut preset) = if let Some(id) = mapped_id {
+    super::workspace_agents::resolve(
+      &state, &client, ctx.uid, ctx.workspace, id, ctx.independent && !ctx.shared,
+    ).await?
+  } else {
+    if let Ok(id) = Uuid::parse_str(&selection.id) {
+      let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM af_workspace_agent WHERE weknora_agent_id=$1)")
+        .bind(id).fetch_one(&state.pg_pool).await.map_err(unavailable)?;
+      if mapped {
+        return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
+      }
+    }
+    let preset = client
+      .selected_agent(&ctx.scope.token, &selection)
+      .await
+      .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
+    (agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?, preset)
+  };
   if selected_agent["mode"] != payload.mode {
     return Err(error::ErrorBadRequest("智能体模式已变化，请重新选择"));
+  }
+  if mapped_id.is_some() {
+    payload.web_search &= selected_agent["web_search"] == true;
   }
   let mut custom_config = None;
   if let Some(id) = payload.model.custom_model_id.filter(|_| !shared_agent) {
@@ -1372,10 +1409,17 @@ async fn send(
   let mut local_note_sources = serde_json::Map::new();
   let mut note_material = String::new();
   let mut library_sources = ctx.catalog.as_ref().unwrap().sources.clone();
+  let workspace = ctx.workspace.to_string();
   // Explicit references override the preset; implicit retrieval keeps its configured scope.
   library_sources.retain(|_, source| {
     !shared_agent
-      && ponynotes_weknora::agent_catalog::permits_document(&preset["config"], source, None)
+      && (mapped_id.is_none() || source["workspace_id"] == workspace)
+      && preset["config"]["retrieve_kb_only_when_mentioned"] != true
+      && ponynotes_weknora::agent_catalog::permits_document(
+        &preset["config"],
+        source,
+        mapped_id.and_then(|_| source["native_base_id"].as_str()),
+      )
   });
   if !payload.references.is_empty() {
     let catalog = ctx.catalog.as_ref().unwrap();
@@ -1715,6 +1759,12 @@ async fn send(
     } else {
       None
     };
+    if mapped_id.is_some() {
+      // These IDs belong to the preset owner's WeKnora tenant. Cloud runs
+      // the conversation with the current caller's authorized resources.
+      preset["config"]["sandbox_config_id"] = json!("");
+      preset["config"]["web_search_provider_id"] = json!("");
+    }
     let mut config = client
       .agent_config_from(
         &ctx.scope.token,

@@ -17,6 +17,7 @@ mod automations;
 pub(crate) mod custom_models;
 mod note_tools;
 mod provisioning;
+mod workspace_agents;
 
 const SESSION_SECONDS: u64 = 86400;
 
@@ -208,6 +209,7 @@ pub fn agent_scope() -> Scope {
       "/conversations/{workspace_id}/references/{knowledge_id}",
       web::get().to(conversations::reference_file),
     )
+    .service(workspace_agents::scope())
     .service(conversations::scope())
     .service(conversations::collection_scope())
     .route("/automations", web::get().to(automations::list_personal))
