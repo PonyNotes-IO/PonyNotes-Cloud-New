@@ -209,7 +209,7 @@ fn verify_update(updated: &Value, body: &Value, changes: &Value) -> Result<()> {
   Ok(())
 }
 
-async fn tenant_login(client: &Client, state: &Value) -> Result<Value> {
+pub(crate) async fn tenant_login(client: &Client, state: &Value) -> Result<Value> {
   let login = sync::admin_login(client).await?;
   require(
     !state["service"]["tenant_id"].is_null()

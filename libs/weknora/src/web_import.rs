@@ -131,6 +131,15 @@ fn short_text(value: &Value, max: usize) -> Result<()> {
 }
 
 pub(crate) fn validate(config: &Value, base: &Value, service: &Value) -> Result<Value> {
+  validate_for(config, base, service, None)
+}
+
+pub(crate) fn validate_for(
+  config: &Value,
+  base: &Value,
+  service: &Value,
+  format: Option<&Value>,
+) -> Result<Value> {
   only(
     config,
     &[
@@ -161,19 +170,51 @@ pub(crate) fn validate(config: &Value, base: &Value, service: &Value) -> Result<
     )?;
   }
   let rules = array(&config["parser_engine_rules"]).map_err(|_| anyhow!(Rejected(400)))?;
-  require(rules.len() == 1, 400)?;
-  only(&rules[0], &["file_types", "engine"])?;
-  require(rules[0]["file_types"] == json!(["html"]), 400)?;
-  let engine = rules[0]["engine"]
-    .as_str()
-    .ok_or_else(|| anyhow!(Rejected(400)))?;
-  require(
-    engine.is_empty()
-      || service["parse_engines"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|e| e["id"] == engine)),
-    400,
-  )?;
+  if let Some(format) = format {
+    let ext = text(format, "extension")?;
+    require(rules.len() <= 1, 400)?;
+    let engine = if let Some(rule) = rules.first() {
+      only(rule, &["file_types", "engine"])?;
+      require(rule["file_types"] == json!([ext]), 400)?;
+      let engine = rule["engine"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!(Rejected(400)))?;
+      engine
+    } else {
+      file_default_engine(base, format)
+    };
+    require(
+      service["parse_engines"].as_array().is_some_and(|items| {
+        items.iter().any(|e| {
+          e["id"] == engine
+            && e["file_types"]
+              .as_array()
+              .is_some_and(|types| types.iter().any(|t| t == ext))
+        })
+      }),
+      424,
+    )?;
+    match format["kind"].as_str() {
+      Some("image") => require(config["vlm_config"]["enabled"] == true, 422)?,
+      Some("audio") => require(config["asr_config"]["enabled"] == true, 422)?,
+      _ => {},
+    }
+  } else {
+    require(rules.len() == 1, 400)?;
+    only(&rules[0], &["file_types", "engine"])?;
+    require(rules[0]["file_types"] == json!(["html"]), 400)?;
+    let engine = rules[0]["engine"]
+      .as_str()
+      .ok_or_else(|| anyhow!(Rejected(400)))?;
+    require(
+      engine.is_empty()
+        || service["parse_engines"]
+          .as_array()
+          .is_some_and(|items| items.iter().any(|e| e["id"] == engine)),
+      400,
+    )?;
+  }
   let chunk = &config["chunking_config"];
   only(
     chunk,
@@ -247,6 +288,151 @@ pub(crate) fn validate(config: &Value, base: &Value, service: &Value) -> Result<
   Ok(output)
 }
 
+fn file_default_engine<'a>(base: &'a Value, format: &'a Value) -> &'a str {
+  let ext = format["extension"].as_str().unwrap_or_default();
+  base["chunking_config"]["parser_engine_rules"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .find(|rule| {
+      rule["file_types"].as_array().is_some_and(|types| {
+        types.iter().any(|t| {
+          t.as_str()
+            .is_some_and(|t| t.trim().trim_start_matches('.').eq_ignore_ascii_case(ext))
+        })
+      })
+    })
+    .and_then(|rule| rule["engine"].as_str())
+    .map(|id| {
+      if id.is_empty() {
+        if format["engine"] == "simple" {
+          "simple"
+        } else {
+          "builtin"
+        }
+      } else {
+        id
+      }
+    })
+    .or_else(|| format["engine"].as_str())
+    .unwrap_or_default()
+}
+
+pub(crate) async fn file_catalog(client: &Client, state: &Value, workspace: &str) -> Result<Value> {
+  use crate::{base_settings::tenant_login, models, sync::admin};
+
+  let login = tenant_login(client, state).await?;
+  let (readers, models) = tokio::try_join!(
+    admin(client, &login, "system/parser-engines", Method::GET, None),
+    admin(client, &login, "models", Method::GET, None),
+  )?;
+  // Do not advertise guessed extensions when the running knowledge service is older.
+  let formats = readers["upload_formats"]
+    .as_array()
+    .ok_or_else(|| anyhow!(Rejected(426)))?;
+  Ok(json!({
+    "formats": formats,
+    "max_file_bytes": readers["max_file_bytes"].as_u64().unwrap_or(50 * 1024 * 1024).min(50 * 1024 * 1024),
+    "parse_engines": array(&readers["data"])?.iter().filter(|e| e["Available"] == true)
+      .map(|e| json!({"id":e["Name"],"name":e["Name"],"file_types":e["FileTypes"]})).collect::<Vec<_>>(),
+    "parse_models": array(&models["data"])?.iter().filter(|m| models::visible(m,workspace,state)
+      && m["status"].as_str().unwrap_or("active") == "active"
+      && matches!(m["type"].as_str(),Some("VLLM" | "ASR"))
+      && m["audio_upload"]["available"] != false)
+      .map(|m| json!({"id":m["id"],"name":m["display_name"].as_str().filter(|v| !v.is_empty())
+        .or_else(|| m["name"].as_str()).unwrap_or(""),"type":m["type"],
+        "audio_formats":m["audio_upload"]["formats"],"max_audio_bytes":m["audio_upload"]["max_bytes"]})).collect::<Vec<_>>()
+  }))
+}
+
+pub(crate) fn validate_audio_file(
+  catalog: &Value,
+  model: &Value,
+  ext: &str,
+  size: u64,
+) -> Result<()> {
+  let entry = array(&catalog["parse_models"])?
+    .iter()
+    .find(|entry| entry["id"] == *model && entry["type"] == "ASR")
+    .ok_or_else(|| anyhow!(Rejected(422)))?;
+  require(
+    entry["audio_formats"]
+      .as_array()
+      .is_none_or(|formats| formats.is_empty() || formats.iter().any(|format| format == ext)),
+    406,
+  )?;
+  require(
+    entry["max_audio_bytes"]
+      .as_u64()
+      .is_none_or(|limit| limit == 0 || size <= limit),
+    413,
+  )
+}
+
+pub(crate) async fn load_base(client: &Client, key: &str, kb: &str) -> Result<Value> {
+  Ok(
+    client
+      .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
+      .await?["data"]
+      .clone(),
+  )
+}
+
+pub(crate) async fn file_options(
+  client: &Client,
+  key: &str,
+  kb: &str,
+  state: &Value,
+  workspace: &str,
+) -> Result<Value> {
+  let (base, catalog, tags) = tokio::try_join!(
+    load_base(client, key, kb),
+    file_catalog(client, state, workspace),
+    tags(client, key, kb),
+  )?;
+  let mut config = defaults(&base, &catalog);
+  config["parser_engine_rules"] = json!([]);
+  let formats = array(&catalog["formats"])?
+    .iter()
+    .map(|f| {
+      json!({
+        "extension": f["extension"], "kind": f["kind"], "engine": file_default_engine(&base, f)
+      })
+    })
+    .collect::<Vec<_>>();
+  Ok(json!({
+    "process_config":config, "formats":formats, "tags":tags, "engines":catalog["parse_engines"],
+    "max_file_bytes":catalog["max_file_bytes"],
+    "models":catalog["parse_models"], "summary_available":config["summary_enabled"]
+  }))
+}
+
+pub(crate) async fn validate_tags(
+  client: &Client,
+  key: &str,
+  kb: &str,
+  ids: &Value,
+) -> Result<Vec<String>> {
+  let ids = ids.as_array().ok_or_else(|| anyhow!(Rejected(400)))?;
+  require(ids.len() <= 100 && ids.iter().all(Value::is_string), 400)?;
+  let distinct: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
+  require(distinct.len() == ids.len(), 400)?;
+  if !ids.is_empty() {
+    let allowed = tags(client, key, kb).await?;
+    require(
+      ids.iter().all(|id| allowed.iter().any(|t| t["id"] == *id)),
+      403,
+    )?;
+  }
+  Ok(
+    ids
+      .iter()
+      .filter_map(Value::as_str)
+      .map(str::to_owned)
+      .collect(),
+  )
+}
+
 pub(crate) async fn execute(
   client: &Client,
   key: &str,
@@ -303,20 +489,7 @@ pub(crate) async fn execute(
   let mut request = json!({"url":url});
   if let Some(config) = payload.get("process_config") {
     request["process_config"] = validate(config, base, service)?;
-    let ids = payload["tag_ids"]
-      .as_array()
-      .ok_or_else(|| anyhow!(Rejected(400)))?;
-    require(ids.len() <= 100 && ids.iter().all(Value::is_string), 400)?;
-    let distinct: HashSet<_> = ids.iter().map(|v| v.as_str().unwrap()).collect();
-    require(distinct.len() == ids.len(), 400)?;
-    if !ids.is_empty() {
-      let allowed = tags(client, key, kb).await?;
-      require(
-        ids.iter().all(|id| allowed.iter().any(|t| t["id"] == *id)),
-        403,
-      )?;
-    }
-    request["tag_ids"] = json!(ids);
+    request["tag_ids"] = json!(validate_tags(client, key, kb, &payload["tag_ids"]).await?);
   } else {
     // Older clients still explicitly confirm their three splitting choices.
     let mut config = defaults;
@@ -351,4 +524,55 @@ pub(crate) async fn execute(
     )
     .await?;
   Ok(json!({"document_id":text(&entry["data"],"id")?}))
+}
+
+#[cfg(test)]
+mod file_tests {
+  use super::*;
+  use crate::library::status;
+
+  #[test]
+  fn file_import_uses_only_eligible_engines_and_media_models() {
+    let base = json!({"chunking_config":{"chunk_overlap":80,"separators":["\n"],"parser_engine_rules":[
+      {"file_types":["pdf"],"engine":"offline"}]}});
+    let service = json!({
+      "parse_engines":[{"id":"builtin","file_types":["pdf"]},{"id":"simple","file_types":["ogg"]}],
+      "parse_models":[{"id":"speech","type":"ASR","audio_formats":["ogg"],"max_audio_bytes":100}]
+    });
+    let pdf = json!({"extension":"pdf","kind":"document","engine":"builtin"});
+    let audio = json!({"extension":"ogg","kind":"audio","engine":"simple"});
+    let mut config = defaults(&base, &service);
+    config["parser_engine_rules"] = json!([]);
+    assert_eq!(
+      status(&validate_for(&config, &base, &service, Some(&pdf)).unwrap_err()),
+      424
+    );
+    assert_eq!(
+      status(&validate_for(&config, &base, &service, Some(&audio)).unwrap_err()),
+      422
+    );
+    config["parser_engine_rules"] = json!([{"file_types":["pdf"],"engine":"builtin"}]);
+    config["chunking_config"]["chunk_overlap"] = json!(0);
+    let forwarded = validate_for(&config, &base, &service, Some(&pdf)).unwrap();
+    assert_eq!(forwarded["chunking_config"]["chunk_overlap"], 0);
+    assert_eq!(forwarded["chunking_config"]["separators"], json!(["\n"]));
+    assert_eq!(forwarded["replace_defaults"], true);
+    assert_eq!(
+      status(&validate_for(&config, &base, &service, Some(&audio)).unwrap_err()),
+      400
+    );
+    config["parser_engine_rules"] = json!([]);
+    config["asr_config"]["enabled"] = json!(true);
+    config["asr_config"]["model_id"] = json!("speech");
+    assert!(validate_for(&config, &base, &service, Some(&audio)).is_ok());
+    assert!(validate_audio_file(&service, &json!("speech"), "ogg", 100).is_ok());
+    assert_eq!(
+      status(&validate_audio_file(&service, &json!("speech"), "wav", 100).unwrap_err()),
+      406
+    );
+    assert_eq!(
+      status(&validate_audio_file(&service, &json!("speech"), "ogg", 101).unwrap_err()),
+      413
+    );
+  }
 }

@@ -50,6 +50,7 @@ pub const ACTIONS: &[&str] = &[
   "gallery_image",
   "search",
   "web_import_options",
+  "file_import_options",
   "folder_import_options",
   "folder_imports",
   "retry_folder_import",
@@ -789,6 +790,7 @@ pub(crate) async fn read(
   let requires_write = matches!(
     action,
     "web_import_options"
+      | "file_import_options"
       | "import_url"
       | "data_source"
       | "save_answer"
@@ -854,6 +856,9 @@ pub(crate) async fn read(
   }
   if action == "data_source" {
     return crate::data_source::execute(client, key, kb, payload).await;
+  }
+  if action == "file_import_options" {
+    return crate::web_import::file_options(client, key, kb, state, &wid).await;
   }
   if matches!(action, "web_import_options" | "import_url") {
     return crate::web_import::execute(client, key, kb, &state["service"], action, payload).await;
@@ -1095,6 +1100,25 @@ pub(crate) async fn read(
     source["file_name"] = entry["file_name"].clone();
     source["can_download"] = json!(info["can_write"] == true && downloadable(entry));
     source["status"] = entry["parse_status"].clone();
+    if entry["parse_status"] == "failed" {
+      let error = entry["error_message"].as_str().unwrap_or_default().to_ascii_lowercase();
+      let reason = if error.contains("unsupported file type") {
+        "unsupported_format"
+      } else if error.starts_with("document parsing service is not configured")
+        || error.starts_with("cannot connect to the document parsing service") {
+        "parser_unavailable"
+      } else if error.starts_with("document parsing service timed out") {
+        "parser_timeout"
+      } else if error.starts_with("asr model is not configured")
+        || error.starts_with("failed to get asr model") {
+        "speech_model_unavailable"
+      } else if error.starts_with("audio transcription failed") {
+        "transcription_failed"
+      } else {
+        "failed"
+      };
+      source["parse_failure_reason"] = json!(reason);
+    }
     source["can_generate_summary"] =
       json!(info["can_write"] == true && entry["parse_status"] == "completed");
     source["can_edit"] = json!(

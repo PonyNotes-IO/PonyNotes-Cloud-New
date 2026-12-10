@@ -42,6 +42,8 @@ struct KnowledgeUpload {
   name: Text<String>,
   #[multipart(limit = "1024 B")]
   relative_path: Option<Text<String>>,
+  #[multipart(limit = "16 KiB")]
+  options: Option<Text<String>>,
 }
 
 async fn upload_file(
@@ -78,6 +80,13 @@ async fn upload_file(
       Ok(form) => form,
       Err(error) => return Ok(failure(error.as_response_error().status_code().as_u16())),
     };
+  let options = match form.options {
+    Some(value) => match serde_json::from_str::<Value>(&value.0) {
+      Ok(value) if value.is_object() => Some(value),
+      _ => return Ok(failure(400)),
+    },
+    None => None,
+  };
   let result = async {
     let file = tokio::fs::File::from_std(form.file.file.reopen()?);
     library::upload_file(
@@ -85,7 +94,8 @@ async fn upload_file(
       &client,
       &session,
       &json!({"workspace_id":workspace,"base_id":base,"name":form.name.0,
-        "relative_path":form.relative_path.map(|path| path.0)}),
+        "relative_path":form.relative_path.map(|path| path.0),
+        "options":options}),
       file,
       form.file.size as u64,
     )
@@ -192,10 +202,13 @@ fn failure(status: u16) -> HttpResponse {
     401 => "登录已过期，请重新登录。",
     403 => "你没有此知识库的访问或管理权限。",
     404 => "知识库接口不存在。",
+    406 => "所选语音识别模型不支持此音频格式。",
     409 => "操作冲突，请刷新知识库状态后重试。",
     413 => "内容超过大小限制。",
     415 => "暂不支持此文件格式。",
-    422 => "请先为知识库配置生成模型。",
+    422 => "请检查知识库的模型配置。",
+    424 => "此文件格式的解析引擎不可用。",
+    426 => "当前知识库服务版本不支持读取文件解析能力。",
     _ => "知识库暂时不可用，请稍后重试。",
   };
   HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap())
@@ -245,6 +258,7 @@ async fn knowledge(
         | "download_document"
         | "import_url"
         | "web_import_options"
+        | "file_import_options"
         | "folder_import_options"
         | "retry_folder_import"
         | "data_source"

@@ -25,18 +25,29 @@ async fn target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Tar
 }
 
 async fn readable_target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
+  Ok(target_state(pool, session, payload).await?.0)
+}
+
+async fn target_state(
+  pool: &PgPool,
+  session: &Session,
+  payload: &Value,
+) -> Result<(Target, Value)> {
   let workspace = uuid(payload, "workspace_id")?.to_string();
   let base = base_id(payload, &workspace)?;
   let mut connection = pool.acquire().await?;
   let (state, config) = load(&mut connection, false).await?;
   let (info, mapping) = read_base(session, &workspace, &base, &state, &config)?;
   require(mapping["ready"] == true, 503)?;
-  Ok(Target {
-    workspace,
-    base: text(mapping, "id")?.to_owned(),
-    key: text(&state["service"], "api_key")?.to_owned(),
-    private: info["visibility"] == "private",
-  })
+  Ok((
+    Target {
+      workspace,
+      base: text(mapping, "id")?.to_owned(),
+      key: text(&state["service"], "api_key")?.to_owned(),
+      private: info["visibility"] == "private",
+    },
+    state,
+  ))
 }
 
 pub async fn upload_file(
@@ -47,7 +58,9 @@ pub async fn upload_file(
   file: tokio::fs::File,
   size: u64,
 ) -> Result<Value> {
-  let target = target(pool, session, payload).await?;
+  use crate::web_import::{file_catalog, load_base, validate_for, validate_tags};
+  session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
+  let (target, state) = target_state(pool, session, payload).await?;
   require(size > 0, 400)?;
   require(size <= 50 * 1024 * 1024, 413)?;
   let name = payload["name"]
@@ -68,6 +81,37 @@ pub async fn upload_file(
   let part =
     multipart::Part::stream_with_length(reqwest::Body::from(file), size).file_name(name.to_owned());
   let mut form = multipart::Form::new().part("file", part);
+  if let Some(options) = payload.get("options").filter(|o| !o.is_null()) {
+    let ext = name.rsplit_once('.').unwrap().1.to_ascii_lowercase();
+    let (base, catalog) = tokio::try_join!(
+      load_base(client, &target.key, &target.base),
+      file_catalog(client, &state, &target.workspace),
+    )?;
+    require(
+      catalog["max_file_bytes"]
+        .as_u64()
+        .is_some_and(|limit| size <= limit),
+      413,
+    )?;
+    let format = crate::array(&catalog["formats"])?
+      .iter()
+      .find(|f| f["extension"] == ext)
+      .ok_or_else(|| anyhow!(Rejected(415)))?;
+    let process = validate_for(&options["process_config"], &base, &catalog, Some(format))?;
+    if format["kind"] == "audio" {
+      crate::web_import::validate_audio_file(
+        &catalog,
+        &process["asr_config"]["model_id"],
+        &ext,
+        size,
+      )?;
+    }
+    let tags = validate_tags(client, &target.key, &target.base, &options["tag_ids"]).await?;
+    form = form.text("process_config", process.to_string());
+    if !tags.is_empty() {
+      form = form.text("tag_ids", tags.join(","));
+    }
+  }
   if let Some(folder) = payload["relative_path"].as_str() {
     require(valid_folder_path(folder), 400)?;
     form = form.text("fileName", format!("{folder}/{name}"));
