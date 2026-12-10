@@ -1076,6 +1076,22 @@ pub(crate) async fn read(
     for field in ["type", "file_type", "file_size", "summary_status"] {
       source[field] = entry[field].clone();
     }
+    if entry["summary_status"] == "failed" {
+      let path = format!("knowledge/{id}/spans");
+      if let Ok(Ok(spans)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.weknora(key, &path, Method::GET, None),
+      )
+      .await
+      {
+        let data = &spans["data"];
+        if data["knowledge_id"] == entry["id"] {
+          if let Some(reason) = summary_failure_reason(&data["trace"]) {
+            source["summary_failure_reason"] = json!(reason);
+          }
+        }
+      }
+    }
     source["file_name"] = entry["file_name"].clone();
     source["can_download"] = json!(info["can_write"] == true && downloadable(entry));
     source["status"] = entry["parse_status"].clone();
@@ -1301,6 +1317,43 @@ pub(crate) async fn search(
     }
   }
   Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}))
+}
+
+fn summary_failure_reason(trace: &Value) -> Option<&'static str> {
+  // WeKnora returns sibling spans in insertion order, including successive summary retries.
+  let mut pending = vec![trace];
+  while let Some(span) = pending.pop() {
+    if span["name"] != "postprocess.summary" {
+      if let Some(children) = span["children"].as_array() {
+        pending.extend(children);
+      }
+      continue;
+    }
+    match span["output"]["skipped"].as_str() {
+      Some("no_summary_model") => return Some("model_missing"),
+      Some("no_text_chunks") => return Some("insufficient_text"),
+      _ => {},
+    }
+    if span["status"] != "failed" {
+      return None;
+    }
+    let message = span["error_message"].as_str()?.to_ascii_lowercase();
+    return [
+      ("insufficient_balance", "insufficient_balance"),
+      ("insufficient balance", "insufficient_balance"),
+      ("insufficient_quota", "quota_exceeded"),
+      ("status 402", "payment_required"),
+      ("invalid_api_key", "authentication"),
+      ("status 401", "authentication"),
+      ("status 429", "rate_limited"),
+      ("deadline exceeded", "timeout"),
+      ("timed out", "timeout"),
+      ("insufficient text content", "insufficient_text"),
+    ]
+    .into_iter()
+    .find_map(|(pattern, reason)| message.contains(pattern).then_some(reason));
+  }
+  None
 }
 
 fn wiki_edit_source(value: &Value) -> Option<&str> {
