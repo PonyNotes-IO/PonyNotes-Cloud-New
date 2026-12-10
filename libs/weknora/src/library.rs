@@ -16,6 +16,7 @@ pub const ACTIONS: &[&str] = &[
   "manual_edit",
   "save_manual",
   "base_settings",
+  "preview_chunking",
   "save_base_settings",
   "settings_catalog",
   "base_activity",
@@ -270,7 +271,11 @@ pub async fn execute(
   }
   if matches!(
     action,
-    "base_settings" | "save_base_settings" | "settings_catalog" | "base_activity"
+    "base_settings"
+      | "save_base_settings"
+      | "settings_catalog"
+      | "base_activity"
+      | "preview_chunking"
   ) {
     return crate::base_settings::execute(pool, client, session, action, payload, &[]).await;
   }

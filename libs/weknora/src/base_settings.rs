@@ -281,6 +281,23 @@ async fn apply_update(
   Ok(updated["data"].clone())
 }
 
+async fn preview_chunking(client: &Client, key: &str, input: &Value) -> Result<Value> {
+  let sample = input["text"]
+    .as_str()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  require(!sample.trim().is_empty(), 400)?;
+  require(sample.chars().count() <= 65536, 413)?;
+  let config = input["chunking_config"]
+    .as_object()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  let body = json!({"text":sample,"chunking_config":config});
+  let result = client
+    .weknora(key, "chunker/preview", Method::POST, Some(&body))
+    .await?;
+  ensure!(result["data"]["chunks"].is_array(), "invalid chunk preview");
+  Ok(result["data"].clone())
+}
+
 pub async fn execute(
   pool: &PgPool,
   client: &Client,
@@ -310,6 +327,10 @@ pub async fn execute(
   let key = text(&state["service"], "api_key")?;
   let group = if wid == bid { "workspaces" } else { "bases" };
   let private = info["visibility"] == "private";
+  if action == "preview_chunking" {
+    tx.commit().await?;
+    return preview_chunking(client, key, input).await;
+  }
   if action == "models" {
     let options = chat::options(&mut tx, &wid, session.user_id, private, builtins).await?;
     tx.commit().await?;
