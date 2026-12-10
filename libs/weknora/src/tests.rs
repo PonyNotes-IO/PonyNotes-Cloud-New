@@ -157,8 +157,10 @@ async fn document_status_batch_only_returns_requested_visible_entries_in_the_map
       format!("GET /api/v1/knowledge/batch?kb_id={kb}&ids={pdf}&ids={foreign}&ids={hidden} "),
       200,
       json!({"data":[
-        {"id":pdf,"knowledge_base_id":kb,"type":"file","parse_status":"completed"},
-        {"id":foreign,"knowledge_base_id":wid,"type":"file"},
+        {"id":pdf,"knowledge_base_id":kb,"type":"file","parse_status":"completed",
+          "created_at":"2026-10-30T15:41:00Z","description":"文".repeat(301),
+          "tags":[{"id":"tag-id","name":"Review"}]},
+        {"id":foreign,"knowledge_base_id":wid,"type":"file","description":"outside scope"},
         {"id":hidden,"knowledge_base_id":kb,"type":"manual","channel":format!("pn:{}", "a".repeat(40))},
         {"id":Uuid::new_v4(),"knowledge_base_id":kb,"type":"file"}
       ]}),
@@ -179,6 +181,9 @@ async fn document_status_batch_only_returns_requested_visible_entries_in_the_map
   assert_eq!(entries.len(), 1);
   assert_eq!(entries[0]["id"], pdf.to_string());
   assert_eq!(entries[0]["status"], "completed");
+  assert_eq!(entries[0]["created_at"], "2026-10-30T15:41:00Z");
+  assert_eq!(entries[0]["summary"], "文".repeat(300));
+  assert_eq!(entries[0]["tags"], json!(["Review"]));
   task.join().unwrap();
 }
 

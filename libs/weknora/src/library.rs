@@ -1168,6 +1168,9 @@ pub(crate) async fn read(
       source["file_name"] = entry["file_name"].clone();
       source["can_download"] = json!(downloadable(&entry) && info["can_write"] == true);
       add_card_metadata(&mut source, &entry);
+      source["summary"] = json!(entry["description"]
+        .as_str()
+        .map(|summary| summary.chars().take(300).collect::<String>()));
       documents.push(source);
     }
   }
