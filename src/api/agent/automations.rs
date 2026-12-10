@@ -444,8 +444,11 @@ async fn create(
     .ok_or_else(|| unavailable("missing automation"))?
     .to_owned();
   sqlx::query(
-    "INSERT INTO af_agent_automations (automation_id, uid, workspace_id, name, model_id) \
-     VALUES ($1, $2, $3, $4, $5)",
+    "WITH created AS (\
+       INSERT INTO af_agent_automations (automation_id, uid, workspace_id, name, model_id) \
+       VALUES ($1, $2, $3, $4, $5) RETURNING uid\
+     ) INSERT INTO af_automation_notification_sync (uid) SELECT uid FROM created \
+       ON CONFLICT (uid) DO NOTHING",
   )
   .bind(&id)
   .bind(ctx.uid)

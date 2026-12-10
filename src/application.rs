@@ -146,6 +146,10 @@ pub async fn run_actix_server(
   let realtime_server_actor = Supervisor::start(|_| RealtimeServerActor(realtime_server));
   let knowledge_client = Data::new(ponynotes_weknora::Client::from_env()?);
   if ponynotes_weknora::enabled() {
+    actix_web::rt::spawn(ponynotes_weknora::automation_notifications::run(
+      state.pg_pool.clone(),
+      knowledge_client.get_ref().clone(),
+    ));
     actix_web::rt::spawn(crate::api::knowledge::note_sync::run(
       state.clone(),
       knowledge_client.get_ref().clone(),

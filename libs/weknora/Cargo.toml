@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-chrono.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
-sqlx = { workspace = true, default-features = false, features = ["postgres", "runtime-tokio-rustls", "json", "uuid"] }
+sqlx = { workspace = true, default-features = false, features = ["postgres", "runtime-tokio-rustls", "json", "uuid", "chrono"] }
 tokio = { workspace = true, features = ["time", "fs", "macros", "rt-multi-thread"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "v5", "serde"] }

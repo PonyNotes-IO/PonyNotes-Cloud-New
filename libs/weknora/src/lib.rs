@@ -3,6 +3,7 @@ pub mod agent;
 pub mod agent_catalog;
 pub mod agent_library;
 pub mod attachments;
+pub mod automation_notifications;
 pub mod base_settings;
 mod content;
 pub mod conversations;
