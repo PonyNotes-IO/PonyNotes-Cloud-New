@@ -1,5 +1,6 @@
 mod additions;
 mod schedule;
+mod toggles;
 pub(crate) use schedule::run;
 pub(super) use schedule::{interval, remove_schedule, save_schedule, schedule_minutes};
 
@@ -19,7 +20,6 @@ use collab::util::MapExt;
 use collab_document::{
   blocks::{BlockType, DocumentData},
   document::Document,
-  importer::md_importer::MDImporter,
 };
 use collab_entity::CollabType;
 use collab_rt_entity::user::RealtimeUser;
@@ -427,13 +427,24 @@ fn refresh_document(
   let previous: String = root
     .get_with_txn(&txn, WORKSPACE_SYNC_REVISION)
     .unwrap_or_default();
-  if revision == previous {
+  let same_source = revision == previous;
+  if same_source && !markdown.contains("<details") {
     return Ok(None);
   }
   let expected: Option<String> = root.get_with_txn(&txn, WORKSPACE_SYNC_SNAPSHOT);
   let current = body.get_document_data(&txn)?;
+  let clean = expected.as_deref() == Some(digest_data(&current)?.as_str());
+  let has_toggles = |data: &DocumentData| {
+    data.blocks.values().any(|block| block.ty == BlockType::ToggleList.as_str())
+  };
+  if same_source && (!clean || has_toggles(&current)) {
+    return Ok(None);
+  }
   let incoming = parse(id, markdown)?;
-  let source_blocks = if expected.as_deref() == Some(digest_data(&current)?.as_str()) {
+  if same_source && !has_toggles(&incoming) {
+    return Ok(None);
+  }
+  let source_blocks = if clean {
     body.reset_with_data(&mut txn, Some(incoming))?;
     let updated = body.get_document_data(&txn)?;
     root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, digest_data(&updated)?);
@@ -485,7 +496,7 @@ fn digest_data(data: &DocumentData) -> Result<String> {
 }
 
 fn parse(id: Uuid, markdown: String) -> Result<DocumentData> {
-  let mut data = MDImporter::new(None).import(&id.to_string(), markdown)?;
+  let mut data = toggles::import(&id.to_string(), markdown)?;
   for block in data
     .blocks
     .values_mut()
@@ -521,6 +532,40 @@ mod tests {
   use super::*;
   use collab::preclude::{updates::decoder::Decode, Update};
   use collab_folder::CollabOrigin;
+
+  #[test]
+  fn re_sync_upgrades_unchanged_legacy_toggles_and_preserves_local_edits() {
+    let id = Uuid::new_v4();
+    let markdown = "<details><summary>Links</summary>\n\n- Child\n\n</details>";
+    let legacy = collab_document::importer::md_importer::MDImporter::new(None)
+      .import(&id.to_string(), markdown.into())
+      .unwrap();
+    let mut note = Document::create(&id.to_string(), legacy, default_client_id()).unwrap();
+    let snapshot = digest_data(&note.get_document_data().unwrap()).unwrap();
+    let root = note.data.clone();
+    {
+      let mut txn = note.transact_mut();
+      root.insert(&mut txn, WORKSPACE_SYNC_SNAPSHOT, snapshot);
+      root.insert(&mut txn, WORKSPACE_SYNC_REVISION, digest(markdown));
+    }
+    let encoded = note.encode_collab().unwrap();
+    let open = || {
+      Document::open_with_options(
+        CollabOrigin::Empty,
+        encoded.clone().into(),
+        &id.to_string(),
+        default_client_id(),
+      ).unwrap()
+    };
+    let mut edited = open();
+    let data = edited.get_document_data().unwrap();
+    edited.delete_block(&data.meta.children_map[&data.blocks[&data.page_id].children][0]).unwrap();
+    assert!(refresh_document(edited, id, markdown.into(), digest(markdown), true).unwrap().is_none());
+    let update = refresh_document(open(), id, markdown.into(), digest(markdown), true).unwrap().unwrap();
+    note.transact_mut().apply_update(Update::decode_v1(&update).unwrap()).unwrap();
+    assert!(note.get_document_data().unwrap().blocks.values().any(|block| block.ty == "toggle_list"));
+    assert!(refresh_document(note, id, markdown.into(), digest(markdown), true).unwrap().is_none());
+  }
 
   #[test]
   fn repeated_sync_updates_the_same_collab_and_rejects_local_edits() {
