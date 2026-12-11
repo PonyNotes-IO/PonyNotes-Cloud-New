@@ -697,6 +697,79 @@ pub(crate) fn read_base<'a>(
   Ok((info, mapping))
 }
 
+/// Resolve business library IDs against the caller's current workspace.
+pub async fn workspace_agent_bases(
+  connection: &mut PgConnection,
+  session: &Session,
+  workspace: Uuid,
+) -> Result<Vec<(Value, String)>> {
+  let (state, config) = load(connection, false).await?;
+  agent_bases_with_state(session, workspace, &state, &config)
+}
+
+fn agent_bases_with_state(
+  session: &Session,
+  workspace: Uuid,
+  state: &Value,
+  config: &Value,
+) -> Result<Vec<(Value, String)>> {
+  let wid = workspace.to_string();
+  let workspace = session.workspace(&wid)?;
+  let mut items = Vec::new();
+  for bid in std::iter::once(wid.as_str()).chain(
+    config["bases"]
+      .as_object()
+      .into_iter()
+      .flat_map(|bases| bases.keys().map(String::as_str)),
+  ) {
+    let Some(info) = session.base_info(workspace, bid, config, state) else {
+      continue;
+    };
+    if info["ready"] != true {
+      continue;
+    }
+    let (_, binding) = read_base(session, &wid, bid, state, config)?;
+    let native_id = text(binding, "id")?;
+    Uuid::parse_str(native_id)?;
+    items.push((info, native_id.to_owned()));
+  }
+  Ok(items)
+}
+
+pub async fn workspace_agent_base_choices(
+  pool: &PgPool,
+  client: &Client,
+  session: &Session,
+  workspace: Uuid,
+) -> Result<Vec<Value>> {
+  let (state, config) = load(&mut *pool.acquire().await?, false).await?;
+  let mut items = Vec::new();
+  for (mut info, id) in agent_bases_with_state(session, workspace, &state, &config)? {
+    let key = text(&state["service"], "api_key")?;
+    match client
+      .weknora(key, &format!("knowledge-bases/{id}"), Method::GET, None)
+      .await
+    {
+      Ok(response) => {
+        let base = &response["data"];
+        ensure!(base["id"] == id, "knowledge base binding mismatch");
+        let strategy = &base["indexing_strategy"];
+        info["faq_enabled"] = json!(base["type"] == "faq");
+        info["rag_enabled"] =
+          json!(strategy["vector_enabled"] == true || strategy["keyword_enabled"] == true);
+        info["wiki_enabled"] = json!(strategy["wiki_enabled"] == true || base["type"] == "wiki");
+        if info["visibility"] == "private" {
+          info["knowledge_count"] = base["knowledge_count"].clone();
+        }
+      },
+      Err(err) if status(&err) == 404 => continue,
+      Err(err) => return Err(err),
+    }
+    items.push(info);
+  }
+  Ok(items)
+}
+
 pub use crate::content::{upload_file, FolderUpload};
 
 fn downloadable(entry: &Value) -> bool {

@@ -86,7 +86,7 @@ pub(crate) async fn catalog_with_state(
       ids.push(id.to_owned());
       catalog.items.push(
         json!({"kind":"file","id":id,"name":source["title"],"subtitle":info["name"],
-        "visibility":info["visibility"],"workspace_id":wid,"library_id":bid,"knowledge_ids":[id]}),
+        "visibility":info["visibility"],"workspace_id":wid,"library_id":bid,"file_type":source["file_type"],"knowledge_ids":[id]}),
       );
     }
     catalog.items.push(

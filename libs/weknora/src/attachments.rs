@@ -13,6 +13,20 @@ pub const CODE_EXTENSIONS: &[&str] = &[
   "toml", "ini", "cfg",
 ];
 
+pub fn allows_file_type(config: &Value, extension: &str) -> bool {
+  config["supported_file_types"]
+    .as_array()
+    .is_none_or(|types| {
+      types.is_empty()
+        || types.iter().filter_map(Value::as_str).any(|kind| {
+          kind
+            .trim()
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(extension)
+        })
+    })
+}
+
 pub fn upload_name(name: &str) -> Result<String> {
   ensure!(
     !name.is_empty()
