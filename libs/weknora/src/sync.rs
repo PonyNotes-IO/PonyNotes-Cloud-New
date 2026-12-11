@@ -219,7 +219,7 @@ async fn provision(
   service["parse_models"] = json!(models.iter()
     .filter(|m| m["status"].as_str().unwrap_or("active") == "active")
     .filter(|m| matches!(m["type"].as_str(), Some("VLLM" | "ASR")))
-    .map(|m| json!({"id":m["id"],"name":m["display_name"].as_str().filter(|s|!s.is_empty()).or_else(||m["name"].as_str()).unwrap_or(""),"type":m["type"]}))
+    .map(|m| json!({"id":m["id"],"name":m["display_name"].as_str().filter(|s|!s.is_empty()).or_else(||m["name"].as_str()).unwrap_or(""),"type":m["type"],"ponynotes_builtin":crate::models::builtin_media(m)}))
     .collect::<Vec<_>>());
   if let Ok(response) = admin(client, &login, "system/parser-engines", Method::GET, None).await {
     service["parse_engines"] = json!(array(&response["data"])?

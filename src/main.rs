@@ -9,6 +9,14 @@ async fn main() -> anyhow::Result<()> {
 
   // Load environment variables from .env file
   dotenvy::dotenv().ok();
+  if std::env::args().nth(1).as_deref() == Some("--configure-weknora-media-models") {
+    anyhow::ensure!(
+      ponynotes_weknora::enabled(),
+      "WeKnora integration is disabled"
+    );
+    return ponynotes_weknora::configure_builtin_media(&ponynotes_weknora::Client::from_env()?)
+      .await;
+  }
 
   let conf =
     get_configuration().map_err(|e| anyhow::anyhow!("Failed to read configuration: {}", e))?;

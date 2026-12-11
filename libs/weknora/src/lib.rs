@@ -14,6 +14,7 @@ mod gallery;
 pub mod knowledge_chat;
 pub mod library;
 mod models;
+pub use models::configure_builtin_media;
 pub mod note_source;
 mod notes;
 pub mod references;

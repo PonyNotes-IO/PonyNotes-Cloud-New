@@ -10,6 +10,96 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 
 const TYPES: &[&str] = &["KnowledgeQA", "Embedding", "Rerank", "VLLM", "ASR"];
+const BUILTIN_VISION: &str = "PonyNotes builtin vision";
+const BUILTIN_SPEECH: &str = "PonyNotes builtin speech";
+
+pub(crate) fn builtin_media(model: &Value) -> bool {
+  (model["type"] == "VLLM" && model["description"] == BUILTIN_VISION)
+    || (model["type"] == "ASR" && model["description"] == BUILTIN_SPEECH)
+}
+
+fn builtin_embedding(model: &Value, wid: &str) -> bool {
+  model["type"] == "Embedding"
+    && model["description"] == format!("PonyNotes workspace embedding {wid}")
+}
+
+/// Operator command: reuse Cloud's DashScope configuration, without exporting the key.
+pub async fn configure_builtin_media(client: &Client) -> Result<()> {
+  let key = std::env::var("AI_CHAT_QWEN_API_KEY")
+    .ok()
+    .filter(|key| !key.trim().is_empty())
+    .ok_or_else(|| anyhow!("Cloud Qwen credential is not configured"))?;
+  let base = std::env::var("AI_CHAT_QWEN_API_BASE")
+    .unwrap_or_else(|_| "https://dashscope.aliyuncs.com/compatible-mode/v1".into());
+  let base = reqwest::Url::parse(&base).map_err(|_| anyhow!("invalid DashScope base URL"))?;
+  anyhow::ensure!(
+    base.scheme() == "https"
+      && base.username().is_empty()
+      && base.password().is_none()
+      && base.query().is_none()
+      && base.fragment().is_none()
+      && base.path().trim_end_matches('/') == "/compatible-mode/v1"
+      && base.host_str().is_some_and(|host| matches!(
+        host,
+        "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
+      ) || host.ends_with(".maas.aliyuncs.com")),
+    "Cloud Qwen endpoint is not a supported DashScope OpenAI-compatible URL"
+  );
+  let vision =
+    std::env::var("AI_CHAT_QWEN3_VL_PLUS_MODEL").unwrap_or_else(|_| "qwen3-vl-plus".into());
+  anyhow::ensure!(
+    !vision.trim().is_empty(),
+    "Cloud Qwen vision model is not configured"
+  );
+  let login = sync::admin_login(client).await?;
+  let tenant = &login["active_tenant"]["id"];
+  anyhow::ensure!(
+    tenant.is_number() || tenant.is_string(),
+    "missing service tenant"
+  );
+  let all = sync::admin(client, &login, "models", Method::GET, None).await?;
+  for (kind, name, label, marker) in [
+    (
+      "VLLM",
+      vision.as_str(),
+      "通义千问 · 图片解析",
+      BUILTIN_VISION,
+    ),
+    (
+      "ASR",
+      "qwen3-asr-flash",
+      "通义千问 · 音频转写",
+      BUILTIN_SPEECH,
+    ),
+  ] {
+    let mut matching = array(&all["data"])?
+      .iter()
+      .filter(|model| model["tenant_id"] == *tenant && model["description"] == marker);
+    let existing = matching.next();
+    anyhow::ensure!(
+      matching.next().is_none() && existing.is_none_or(|model| model["type"] == kind),
+      "conflicting managed media model"
+    );
+    let body = json!({"type":kind,"source":"remote","name":name,"display_name":label,
+      "description":marker,"parameters":{"provider":"aliyun","interface_type":"openai",
+      "base_url":base.as_str().trim_end_matches('/'),"api_key":key}});
+    let saved = save_model(
+      client,
+      &login,
+      &body,
+      existing.and_then(|m| m["id"].as_str()),
+      "",
+    )
+    .await?;
+    anyhow::ensure!(
+      saved["model"]["type"] == kind && saved["model"]["name"] == name,
+      "knowledge service did not save the media model"
+    );
+    println!("Configured {kind}: {name}");
+  }
+  Ok(())
+}
+
 fn marker(wid: &str) -> String {
   format!("PonyNotes library model {wid}")
 }
@@ -59,7 +149,8 @@ pub(crate) fn public_model(model: &Value, wid: &str) -> Value {
       result[field] = value.clone();
     }
   }
-  result["is_builtin"] = json!(model["is_builtin"] == true);
+  result["is_builtin"] =
+    json!(model["is_builtin"] == true || builtin_embedding(model, wid) || builtin_media(model));
   result["can_edit"] = json!(owned(model, wid) && model["is_builtin"] != true);
   let mut parameters = json!({});
   let fields: &[&str] = match model["type"].as_str() {
@@ -78,7 +169,11 @@ pub(crate) fn public_model(model: &Value, wid: &str) -> Value {
       parameters[field] = v.clone();
     }
   }
-  parameters["provider"] = model["parameters"]["provider"].clone();
+  parameters["provider"] = if builtin_embedding(model, wid) {
+    json!("ollama")
+  } else {
+    model["parameters"]["provider"].clone()
+  };
   if owned(model, wid) {
     parameters["base_url"] = model["parameters"]["base_url"].clone();
   }
@@ -649,6 +744,25 @@ mod tests {
     assert_eq!(body["apiKey"], "saved-key");
     assert!(body.get("modelId").is_none());
   }
+  #[test]
+  fn ponynotes_managed_models_appear_as_read_only_builtins() {
+    let mut embedding = model("Embedding");
+    embedding["description"] = json!("PonyNotes workspace embedding workspace");
+    assert_eq!(public_model(&embedding, "workspace")["is_builtin"], true);
+    assert_eq!(public_model(&embedding, "workspace")["can_edit"], false);
+    assert!(!visible(&embedding, "other", &json!({})));
+    assert_eq!(public_model(&embedding, "other")["is_builtin"], false);
+    let mut asr = model("ASR");
+    asr["description"] = json!(BUILTIN_SPEECH);
+    assert_eq!(public_model(&asr, "workspace")["is_builtin"], true);
+    assert_eq!(public_model(&asr, "workspace")["can_edit"], false);
+    assert!(!public_model(&asr, "workspace")
+      .to_string()
+      .contains("private-key"));
+    asr["description"] = json!("ordinary ASR");
+    assert_eq!(public_model(&asr, "workspace")["is_builtin"], false);
+  }
+
   #[test]
   fn model_categories_validate_their_own_fields_and_keep_secrets_out_of_responses() {
     let mut embedding = model("Embedding");

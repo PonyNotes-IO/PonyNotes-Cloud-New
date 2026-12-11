@@ -57,12 +57,24 @@ pub(crate) fn defaults(base: &Value, service: &Value) -> Value {
   let chunk = &base["chunking_config"];
   let model = |field: &str, kind: &str| {
     let value = &base[field];
-    let id = if choice(service, &value["model_id"], kind) {
+    let mut id = if choice(service, &value["model_id"], kind) {
       value["model_id"].as_str().unwrap_or("")
     } else {
       ""
     };
-    json!({"enabled":value["enabled"] == true && !id.is_empty(),"model_id":id})
+    let enabled = value["enabled"] == true && !id.is_empty();
+    // Suggest the built-in without turning on paid processing for ordinary documents.
+    if value["model_id"].as_str().unwrap_or_default().is_empty() {
+      if let Some(default) = service["parse_models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|model| model["type"] == kind && model["ponynotes_builtin"] == true)
+      {
+        id = default["id"].as_str().unwrap_or_default();
+      }
+    }
+    json!({"enabled":enabled,"model_id":id})
   };
   let mut vlm = model("vlm_config", "VLLM");
   for field in ["description_language", "custom_instructions"] {
@@ -341,6 +353,7 @@ pub(crate) async fn file_catalog(client: &Client, state: &Value, workspace: &str
       && m["audio_upload"]["available"] != false)
       .map(|m| json!({"id":m["id"],"name":m["display_name"].as_str().filter(|v| !v.is_empty())
         .or_else(|| m["name"].as_str()).unwrap_or(""),"type":m["type"],
+        "ponynotes_builtin":models::builtin_media(m),
         "audio_formats":m["audio_upload"]["formats"],"max_audio_bytes":m["audio_upload"]["max_bytes"]})).collect::<Vec<_>>()
   }))
 }
@@ -530,6 +543,23 @@ pub(crate) async fn execute(
 mod file_tests {
   use super::*;
   use crate::library::status;
+
+  #[test]
+  fn media_defaults_suggest_builtins_without_enabling_or_replacing_a_binding() {
+    let catalog = json!({"parse_models":[
+      {"id":"vision","type":"VLLM","ponynotes_builtin":true},
+      {"id":"speech","type":"ASR","ponynotes_builtin":true},
+      {"id":"custom","type":"ASR"}
+    ]});
+    let config = defaults(
+      &json!({"asr_config":{"enabled":true,"model_id":"custom"}}),
+      &catalog,
+    );
+    assert_eq!(config["vlm_config"]["model_id"], "vision");
+    assert_eq!(config["enable_multimodel"], false);
+    assert_eq!(config["asr_config"]["model_id"], "custom");
+    assert_eq!(config["asr_config"]["enabled"], true);
+  }
 
   #[test]
   fn file_import_uses_only_eligible_engines_and_media_models() {
