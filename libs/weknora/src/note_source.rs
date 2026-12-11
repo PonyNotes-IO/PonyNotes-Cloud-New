@@ -18,14 +18,14 @@ pub const WORKSPACE_SYNC_SNAPSHOT: &str = "ponynotes_feishu_snapshot";
 
 const STAGING_NAME: &str = "PonyNotes workspace sync (internal)";
 
-fn supported(kind: &Value) -> bool {
+pub(crate) fn supported(kind: &Value) -> bool {
   matches!(
     kind.as_str(),
     Some("feishu" | "notion" | "yuque" | "gitlab")
   )
 }
 
-fn gitlab_base_url(payload: &Value) -> Result<&str> {
+pub(crate) fn gitlab_base_url(payload: &Value) -> Result<&str> {
   let base = payload["credentials"]["base_url"]
     .as_str()
     .ok_or_else(|| anyhow!(crate::library::Rejected(400)))?
@@ -44,7 +44,7 @@ fn gitlab_base_url(payload: &Value) -> Result<&str> {
   Ok(base)
 }
 
-fn gitlab_scope(payload: &mut Value) -> Result<()> {
+pub(crate) fn gitlab_scope(payload: &mut Value) -> Result<()> {
   let projects = array(&payload["settings"]["projects"])?;
   // ponytail: one immutable project/ref/directory scope per workspace connection.
   // A new scope needs a new connector so its incremental cursor starts cleanly.
@@ -175,26 +175,10 @@ impl WorkspaceNoteSources {
     match payload["operation"].as_str() {
       Some("types") => {
         let result = data_source::execute(&self.client, &self.key, &self.staging, &payload).await?;
-        let mut types = array(&result["types"])?.clone();
-        types.retain(|kind| supported(&kind["type"]));
-        for kind in &mut types {
-          if kind["type"] != "gitlab" {
-            if let Some(fields) = kind["fields"].as_array_mut() {
-              fields.retain(|field| field["key"] != "base_url");
-            }
-          }
-        }
-        return Ok(json!({"types": types}));
+        return data_source::import_types(result);
       },
       Some("create" | "test") => {
-        require(supported(&payload["type"]), 400)?;
-        if gitlab_setup {
-          if payload["operation"] == "test" && payload["settings"].get("projects").is_none() {
-            payload["credentials"]["base_url"] = json!(gitlab_base_url(&payload)?);
-          } else {
-            gitlab_scope(&mut payload).map_err(|_| anyhow!(crate::library::Rejected(400)))?;
-          }
-        }
+        data_source::prepare_import_setup(&mut payload)?;
       },
       Some("save") => {
         payload["sync_schedule"] = json!("");

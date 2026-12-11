@@ -262,6 +262,7 @@ async fn knowledge(
         | "folder_import_options"
         | "retry_folder_import"
         | "data_source"
+        | "base_sync"
         | "workspace_sync"
         | "wiki_enable"
         | "wiki_create_folder"

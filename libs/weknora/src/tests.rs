@@ -656,7 +656,7 @@ async fn data_source_management_uses_library_ownership_and_workspace_write_acces
   ] {
     session.workspaces[0]["owner_uid"] = json!(owner);
     session.workspaces[0]["role"] = json!(role);
-    for action in ["data_source", "wiki_enable"] {
+    for action in ["data_source", "base_sync", "wiki_enable"] {
       let result = library::read(
         &client,
         &session,
@@ -980,6 +980,107 @@ async fn data_source_native_lifecycle_redacts_secrets_and_preserves_explicit_sco
   assert!(patch.get("credentials").is_none() && patch.get("status").is_none());
   let rss = &requests[2].1;
   assert_eq!(rss["credentials"]["feed_urls"], "https://example.test/feed");
+}
+
+#[tokio::test]
+async fn data_source_import_uses_the_bound_base_and_reports_native_progress() {
+  use crate::data_source::execute_import;
+  let kb = Uuid::new_v4().to_string();
+  let sid = Uuid::new_v4();
+  let actor = Uuid::new_v4();
+  let page = Uuid::new_v4();
+  let path = format!("/api/v1/datasource/{sid}");
+  let source = json!({
+    "id":sid,"knowledge_base_id":kb,"type":"notion","status":"active",
+    "config":{"resource_ids":[page],"settings":{"ponynotes_note_scope":true}},
+    "sync_schedule":"@every 30m"
+  });
+  let mut finished = source.clone();
+  finished["latest_sync_log"] = json!({"status":"partial","items_failed":1,
+    "finished_at":"2026-12-11T02:00:00Z","result":{"errors":[{"title":"Page","code":"ingest_failed",
+      "message":"private upstream error"}],"next_cursor":"private cursor"}});
+  let (client, task, requests) = mock_recorded(vec![
+    (format!("GET {path} "), 200, source.clone()),
+    (format!("GET {path}/logs?limit=1&offset=0 "), 200, json!([])),
+    (format!("PATCH {path}/sync-settings "), 200, source.clone()),
+    (format!("GET {path} "), 200, source),
+    (format!("GET {path}/logs?limit=1&offset=0 "), 200, json!([])),
+    (
+      format!("POST {path}/sync "),
+      200,
+      json!({"status":"running"}),
+    ),
+    (
+      format!("GET /api/v1/datasource?kb_id={kb} "),
+      200,
+      json!([finished]),
+    ),
+    (
+      format!("GET {path} "),
+      200,
+      json!({"knowledge_base_id":Uuid::new_v4()}),
+    ),
+  ]);
+  let saved = execute_import(
+    &client,
+    "server-key",
+    &kb,
+    actor,
+    &json!({
+      "operation":"save","source_id":sid,"resource_ids":[page],"sync_interval_minutes":30,
+      "sync_mode":"full","conflict_strategy":"skip","sync_deletions":false,
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(saved["source"]["sync_interval_minutes"], 30);
+  let run = execute_import(
+    &client,
+    "server-key",
+    &kb,
+    actor,
+    &json!({"operation":"note_sync","source_id":sid,"actor_user_id":"forged"}),
+  )
+  .await
+  .unwrap();
+  assert_eq!(run["status"], "running");
+  let list = execute_import(
+    &client,
+    "server-key",
+    &kb,
+    actor,
+    &json!({"operation":"list"}),
+  )
+  .await
+  .unwrap();
+  assert_eq!(list["sources"][0]["note_sync"]["status"], "partial");
+  assert_eq!(
+    list["sources"][0]["note_sync"]["issues"],
+    json!([{"title":"Page","reason":"save_failed"}])
+  );
+  assert!(!list.to_string().contains("private"));
+  assert_eq!(
+    crate::library::status(
+      &execute_import(
+        &client,
+        "server-key",
+        &kb,
+        actor,
+        &json!({"operation":"delete","source_id":sid})
+      )
+      .await
+      .unwrap_err()
+    ),
+    403
+  );
+  task.join().unwrap();
+  let recorded = requests.lock().unwrap();
+  assert_eq!(recorded[2].1["sync_schedule"], "@every 30m");
+  assert_eq!(recorded[2].1["ponynotes_note_scope"], true);
+  assert!(recorded[5]
+    .0
+    .to_ascii_lowercase()
+    .contains(&format!("x-ponynotes-audit-actor: {actor}")));
 }
 
 #[tokio::test]

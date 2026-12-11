@@ -129,7 +129,8 @@ fn activity_event(event: &Value) -> Value {
   };
   json!({
     "action": event["action"], "outcome": event["outcome"], "created_at": event["created_at"],
-    "actor_user_id": event["actor_user_id"], "target_type": event["target_type"], "target_name": title,
+    "actor_user_id": event["actor_user_id"], "actor_name": event["actor_name"],
+    "target_type": event["target_type"], "target_name": title,
     "item_count": details["total"].as_u64().or_else(|| details["count"].as_u64()),
   })
 }
@@ -342,6 +343,7 @@ pub async fn execute(
     return Ok(catalog);
   }
   if action == "base_activity" {
+    tx.commit().await?;
     let query = activity_query(input)?;
     let login = tenant_login(client, &state).await?;
     let response = sync::admin(
@@ -352,11 +354,43 @@ pub async fn execute(
       None,
     )
     .await?;
-    let events = crate::optional_array(&response["data"])?
+    let mut events = crate::optional_array(&response["data"])?
       .into_iter()
       .filter(|v| v["scope_type"] == "knowledge_base" && v["scope_id"] == kb)
-      .map(|v| activity_event(&v))
+      .map(|v| {
+        let mut event = activity_event(&v);
+        if let Some(id) = v["actor_user_id"].as_str() {
+          if let Some(name) = response["actor_names"].get(id) {
+            event["actor_name"] = name.clone();
+          }
+        }
+        event
+      })
       .collect::<Vec<_>>();
+    let ids: Vec<uuid::Uuid> = events
+      .iter()
+      .filter_map(|event| event["actor_user_id"].as_str()?.parse().ok())
+      .collect();
+    if !ids.is_empty() {
+      let users: std::collections::HashMap<uuid::Uuid, String> =
+        sqlx::query_as::<_, (uuid::Uuid, String)>(
+          "SELECT uuid, name FROM af_user WHERE uuid = ANY($1) AND deleted_at IS NULL AND btrim(name) <> ''",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+      for event in &mut events {
+        if let Some(name) = event["actor_user_id"]
+          .as_str()
+          .and_then(|id| id.parse::<uuid::Uuid>().ok())
+          .and_then(|id| users.get(&id))
+        {
+          event["actor_name"] = json!(name);
+        }
+      }
+    }
     return Ok(json!({"events":events,"next_cursor":response["next_cursor"]}));
   }
   let response = client.weknora(key, &path, Method::GET, None).await?;

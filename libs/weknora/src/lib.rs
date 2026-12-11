@@ -7,7 +7,7 @@ pub mod automation_notifications;
 pub mod base_settings;
 mod content;
 pub mod conversations;
-mod data_source;
+pub mod data_source;
 mod document_actions;
 pub mod embedding;
 mod gallery;
@@ -209,6 +209,24 @@ impl Client {
         payload,
       )
       .await
+  }
+
+  pub(crate) async fn weknora_with_actor(
+    &self,
+    key: &str,
+    path: &str,
+    actor: uuid::Uuid,
+  ) -> Result<Value> {
+    let response = self
+      .http
+      .post(self.base.clone() + path)
+      .header("X-API-Key", key)
+      .header("X-PonyNotes-Audit-Actor", actor.to_string())
+      .json(&json!({}))
+      .send()
+      .await
+      .map_err(|_| anyhow!("knowledge upstream unavailable"))?;
+    Self::decode_response(response).await
   }
 
   pub(crate) async fn knowledge_batch(

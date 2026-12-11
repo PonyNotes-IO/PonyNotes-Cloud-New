@@ -3,20 +3,14 @@ use crate::state::AppState;
 use access_control::act::Action;
 use anyhow::Result;
 use collab_rt_entity::user::RealtimeUser;
-use ponynotes_weknora::{library::Rejected, note_source::WorkspaceNoteSources, Client};
+use ponynotes_weknora::{note_source::WorkspaceNoteSources, Client};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
 pub(in crate::api::knowledge) fn interval(payload: &Value) -> Result<Option<i32>> {
-  match payload.get("sync_interval_minutes") {
-    None => Ok(None),
-    Some(value) => match value.as_i64() {
-      Some(minutes @ (30 | 60 | 360 | 720 | 1440)) => Ok(Some(minutes as i32)),
-      _ => Err(Rejected(400).into()),
-    },
-  }
+  ponynotes_weknora::data_source::import_interval(payload)
 }
 
 pub(in crate::api::knowledge) async fn save_schedule(

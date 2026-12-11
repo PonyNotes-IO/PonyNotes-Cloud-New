@@ -56,6 +56,7 @@ pub const ACTIONS: &[&str] = &[
   "retry_folder_import",
   "import_url",
   "data_source",
+  "base_sync",
   "workspace_sync",
   "models",
   "model_providers",
@@ -793,6 +794,7 @@ pub(crate) async fn read(
       | "file_import_options"
       | "import_url"
       | "data_source"
+      | "base_sync"
       | "save_answer"
       | "wiki_enable"
       | "wiki_create_folder"
@@ -807,7 +809,10 @@ pub(crate) async fn read(
   if requires_write {
     session.can_write(&wid)?;
   }
-  if matches!(action, "data_source" | "save_answer" | "wiki_enable") {
+  if matches!(
+    action,
+    "data_source" | "base_sync" | "save_answer" | "wiki_enable"
+  ) {
     require(info["can_manage"] == true, 403)?;
   }
   if action == "search" {
@@ -854,6 +859,9 @@ pub(crate) async fn read(
     .await?;
     return Ok(json!({"id":text(&entry, "id")?}));
   }
+  if action == "base_sync" {
+    return crate::data_source::execute_import(client, key, kb, session.uid, payload).await;
+  }
   if action == "data_source" {
     return crate::data_source::execute(client, key, kb, payload).await;
   }
@@ -886,12 +894,12 @@ pub(crate) async fn read(
       .iter()
       .filter(|s| s["knowledge_base_id"] == kb)
       .map(|s| {
-        Value::Object(
-          fields
-            .iter()
-            .map(|k| (k.to_string(), s[k].clone()))
-            .collect(),
-        )
+        let mut info: serde_json::Map<String, Value> = fields
+          .iter()
+          .map(|k| (k.to_string(), s[k].clone()))
+          .collect();
+        info.insert("sync_status".into(), s["latest_sync_log"]["status"].clone());
+        Value::Object(info)
       })
       .collect::<Vec<_>>();
     return Ok(json!({"sources":sources,"status":"ready"}));

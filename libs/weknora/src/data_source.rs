@@ -1,6 +1,6 @@
 //! Library-scoped access to WeKnora's native connectors and sync jobs.
 use crate::library::{require, uuid, Rejected};
-use crate::{array, not_found, optional_array, Client};
+use crate::{array, not_found, note_source, optional_array, Client};
 use anyhow::{anyhow, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -66,6 +66,7 @@ const SETTINGS: &[&str] = &[
   "username",
   "feed_urls",
   "projects",
+  "ponynotes_note_scope",
 ];
 
 fn pick(value: &Value, fields: &[&str]) -> Value {
@@ -93,6 +94,13 @@ fn log_info(log: &Value) -> Value {
       "items_failed",
     ],
   );
+  if let Some(details) = log["result"]["errors"].as_array() {
+    result["result"]["errors"] = json!(details
+      .iter()
+      .take(20)
+      .map(|item| pick(item, &["title", "code"]))
+      .collect::<Vec<_>>());
+  }
   // Upstream error messages and cursors can contain credentials.
   result["has_error"] = json!(log["error_message"].as_str().is_some_and(|s| !s.is_empty()));
   result
@@ -204,6 +212,215 @@ fn config(payload: &Value) -> Result<Value> {
   )?;
   // Connector-specific settings and scope validation belong to WeKnora.
   Ok(json!({"settings":settings,"resource_ids":ids}))
+}
+
+pub(crate) fn import_types(result: Value) -> Result<Value> {
+  let mut types = array(&result["types"])?.clone();
+  types.retain(|kind| note_source::supported(&kind["type"]));
+  for kind in &mut types {
+    if kind["type"] != "gitlab" {
+      if let Some(fields) = kind["fields"].as_array_mut() {
+        fields.retain(|field| field["key"] != "base_url");
+      }
+    }
+  }
+  Ok(json!({"types":types}))
+}
+
+pub(crate) fn prepare_import_setup(payload: &mut Value) -> Result<()> {
+  require(note_source::supported(&payload["type"]), 400)?;
+  if payload["type"] == "gitlab" {
+    if payload["operation"] == "test" && payload["settings"].get("projects").is_none() {
+      payload["credentials"]["base_url"] = json!(note_source::gitlab_base_url(payload)?);
+    } else {
+      note_source::gitlab_scope(payload).map_err(|_| anyhow!(Rejected(400)))?;
+    }
+  }
+  Ok(())
+}
+
+const INTERVALS: [(i32, &str, &str); 5] = [
+  (30, "@every 30m", "0 */30 * * * *"),
+  (60, "@every 1h", "0 0 * * * *"),
+  (360, "@every 6h", "0 0 */6 * * *"),
+  (720, "@every 12h", "0 0 */12 * * *"),
+  (1440, "@every 24h", "0 0 0 * * *"),
+];
+
+pub fn import_interval(payload: &Value) -> Result<Option<i32>> {
+  let Some(interval) = payload.get("sync_interval_minutes") else {
+    return Ok(None);
+  };
+  INTERVALS
+    .iter()
+    .find(|(minutes, _, _)| interval.as_i64() == Some(i64::from(*minutes)))
+    .map(|(minutes, _, _)| Some(*minutes))
+    .ok_or_else(|| anyhow!(Rejected(400)))
+}
+
+fn import_log(log: &Value, last_sync: &Value) -> Value {
+  let finished = log["finished_at"].as_str().or_else(|| last_sync.as_str());
+  let issues = log["result"]["errors"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .take(20)
+    .map(|issue| {
+      let reason = match issue["code"].as_str() {
+        Some("deletion_lookup_failed" | "deletion_failed") => "delete_failed",
+        Some("ingest_failed") => "save_failed",
+        _ => "read_failed",
+      };
+      json!({"title":issue["title"].as_str().unwrap_or(""), "reason":reason})
+    })
+    .collect::<Vec<_>>();
+  json!({
+    "status":log["status"].as_str().unwrap_or(if finished.is_some() {"success"} else {"idle"}),
+    "finished_at":finished,
+    "deleted":log["items_deleted"],
+    "failed":log["items_failed"].as_u64().unwrap_or(0).max(u64::from(log["status"] == "failed")),
+    "issues":issues,
+  })
+}
+
+fn import_source(source: &mut Value, log: &Value) {
+  source["sync_interval_minutes"] =
+    json!(INTERVALS.iter().find_map(|(minutes, schedule, legacy)| {
+      (source["sync_schedule"] == *schedule || source["sync_schedule"] == *legacy)
+        .then_some(*minutes)
+    }));
+  source["note_sync"] = import_log(log, &source["last_sync_at"]);
+}
+
+// Keep native ingestion/indexing attached to the resolved knowledge base.
+pub(crate) async fn execute_import(
+  client: &Client,
+  key: &str,
+  kb: &str,
+  actor: Uuid,
+  payload: &Value,
+) -> Result<Value> {
+  let operation = payload["operation"]
+    .as_str()
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  let mut input = payload.clone();
+  match operation {
+    "types" => return import_types(execute(client, key, kb, &input).await?),
+    "list" => {
+      let mut result = execute(client, key, kb, &input).await?;
+      if let Some(sources) = result["sources"].as_array_mut() {
+        sources.retain(|source| note_source::supported(&source["type"]));
+        for source in sources {
+          let log = source["latest_sync_log"].clone();
+          import_source(source, &log);
+        }
+      }
+      return Ok(result);
+    },
+    "test" | "create" => {
+      if input["type"] != "gitlab" {
+        require(
+          input["credentials"].get("base_url").is_none()
+            && input["settings"].get("base_url").is_none(),
+          400,
+        )?;
+      }
+      prepare_import_setup(&mut input)?;
+      // The wizard starts with credentials only; existing API callers keep their native scope.
+      if operation == "create" {
+        if input["type"] != "gitlab" {
+          require(
+            input["resource_ids"].as_array().is_none_or(Vec::is_empty),
+            400,
+          )?;
+        }
+        input["settings"]["ponynotes_note_scope"] = json!(true);
+      }
+      return execute(client, key, kb, &input).await;
+    },
+    "save" | "resources" | "credentials" | "validate" | "delete" | "note_sync" => (),
+    _ => return Err(anyhow!(Rejected(400))),
+  }
+  let sid = uuid(&input, "source_id")?;
+  let path = format!("datasource/{sid}");
+  let source = client.weknora(key, &path, Method::GET, None).await?;
+  require(source["knowledge_base_id"] == kb, 403)?;
+  require(note_source::supported(&source["type"]), 400)?;
+  if operation == "credentials" {
+    if let Some(base_url) = input["credentials"].get("base_url") {
+      require(
+        source["type"] == "gitlab" && base_url == &source["config"]["settings"]["base_url"],
+        400,
+      )?;
+    }
+  }
+  if matches!(operation, "save" | "note_sync" | "delete") {
+    ensure_idle(client, key, &path).await?;
+  }
+  if operation == "note_sync" {
+    require(
+      source["config"]["resource_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty()),
+      400,
+    )?;
+    let log = client
+      .weknora_with_actor(key, &format!("{path}/sync"), actor)
+      .await?;
+    return Ok(import_log(&log, &source["last_sync_at"]));
+  }
+  if operation == "save" {
+    let minutes = import_interval(&input)?.ok_or_else(|| anyhow!(Rejected(400)))?;
+    let schedule = INTERVALS.iter().find(|it| it.0 == minutes).unwrap().1;
+    input["sync_schedule"] = json!(schedule);
+    // Knowledge documents currently have no recoverable trash destination.
+    require(input["sync_deletions"] == false, 400)?;
+    if source["type"] == "notion" {
+      require(
+        array(&input["resource_ids"])?
+          .iter()
+          .all(|id| id.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok())),
+        400,
+      )?;
+    }
+    let mut result =
+      execute_for_source(client, key, &path, operation, source, &input, true).await?;
+    require(
+      result["source"]["config"]["settings"]["ponynotes_note_scope"] == true,
+      426,
+    )?;
+    if result["source"]["status"] == "paused" {
+      execute(
+        client,
+        key,
+        kb,
+        &json!({"operation":"resume", "source_id":sid}),
+      )
+      .await?;
+      result["source"]["status"] = json!("active");
+    }
+    let log = result["source"]["latest_sync_log"].clone();
+    import_source(&mut result["source"], &log);
+    return Ok(result);
+  }
+  execute_for_source(client, key, &path, operation, source, &input, true).await
+}
+
+async fn ensure_idle(client: &Client, key: &str, path: &str) -> Result<()> {
+  let logs = client
+    .weknora(
+      key,
+      &format!("{path}/logs?limit=1&offset=0"),
+      Method::GET,
+      None,
+    )
+    .await?;
+  require(
+    optional_array(&logs)?
+      .first()
+      .is_none_or(|log| log["status"] != "running"),
+    409,
+  )
 }
 
 pub(crate) async fn execute(
@@ -334,6 +551,18 @@ pub(crate) async fn execute(
   let path = format!("datasource/{sid}");
   let source = client.weknora(key, &path, Method::GET, None).await?;
   require(source["knowledge_base_id"] == kb, 403)?;
+  execute_for_source(client, key, &path, operation, source, payload, false).await
+}
+
+async fn execute_for_source(
+  client: &Client,
+  key: &str,
+  path: &str,
+  operation: &str,
+  source: Value,
+  payload: &Value,
+  import_flow: bool,
+) -> Result<Value> {
   if operation == "save" {
     let config = config(payload)?;
     require(!array(&config["resource_ids"])?.is_empty(), 400)?;
@@ -354,10 +583,21 @@ pub(crate) async fn execute(
         && payload["sync_deletions"].is_boolean(),
       400,
     )?;
-    let result = client.weknora(key, &format!("{path}/sync-settings"), Method::PATCH, Some(&json!({
+    let mut body = json!({
       "resource_ids":config["resource_ids"],"sync_schedule":schedule,"sync_mode":payload["sync_mode"],
       "conflict_strategy":payload["conflict_strategy"],"sync_deletions":payload["sync_deletions"],
-    }))).await?;
+    });
+    if import_flow {
+      body["ponynotes_note_scope"] = json!(true);
+    }
+    let result = client
+      .weknora(
+        key,
+        &format!("{path}/sync-settings"),
+        Method::PATCH,
+        Some(&body),
+      )
+      .await?;
     return Ok(json!({"source":source_info(&result)}));
   }
   if operation == "credentials" {
@@ -422,23 +662,10 @@ pub(crate) async fn execute(
     )?;
   }
   if operation == "sync" {
-    let result = client
-      .weknora(
-        key,
-        &format!("{path}/logs?limit=1&offset=0"),
-        Method::GET,
-        None,
-      )
-      .await?;
-    require(
-      optional_array(&result)?
-        .first()
-        .is_none_or(|log| log["status"] != "running"),
-      409,
-    )?;
+    ensure_idle(client, key, path).await?;
   }
   if operation == "delete" {
-    client.weknora(key, &path, Method::DELETE, None).await?;
+    client.weknora(key, path, Method::DELETE, None).await?;
     return Ok(json!({"deleted":true}));
   }
   let result = client
