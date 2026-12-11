@@ -1,18 +1,27 @@
 use super::conversations::{knowledge_account_for, unavailable, workspace_user};
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
-use actix_web::{error, web, HttpResponse, Scope};
+use actix_web::{HttpResponse, Scope, error, web};
 use database_entity::dto::AFRole;
-use ponynotes_weknora::conversations::{create_on, Visibility};
-use ponynotes_weknora::{agent_catalog::metadata, library, Client};
+use ponynotes_weknora::conversations::{Visibility, create_on};
+use ponynotes_weknora::{
+  Client,
+  agent_catalog::{Selection, marked_workspace_description, metadata, workspace_agent_description},
+  library,
+};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgConnection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub fn scope() -> Scope {
   web::scope("/conversations/{workspace_id}/workspace-agents")
     .route("", web::get().to(list))
+    .route("/type-presets", web::get().to(type_presets))
+    .route("/knowledge-bases", web::get().to(knowledge_bases))
+    .route("/settings-options/{kind}", web::get().to(settings_options))
+    .route("/folders/{folder}", web::put().to(create_folder))
+    .route("/{id}/folder", web::put().to(move_to_folder))
     .service(
       web::resource("/{id}")
         .route(web::get().to(settings))
@@ -27,14 +36,18 @@ struct Mapping {
   id: Uuid,
   uid: i64,
   owner: Uuid,
+  creator_name: String,
+  creator_avatar_url: Option<String>,
   visibility: String,
   name: String,
   instructions: String,
   weknora_agent_id: Option<Uuid>,
+  folder_id: Option<Uuid>,
 }
 
 const VISIBLE: &str =
-  "SELECT a.id,a.uid,u.uuid AS owner,a.visibility,a.name,a.instructions,a.weknora_agent_id
+  "SELECT a.id,a.uid,u.uuid AS owner,u.name AS creator_name,u.metadata->>'icon_url' AS creator_avatar_url,
+          a.visibility,a.name,a.instructions,a.weknora_agent_id,a.folder_id
    FROM af_workspace_agent a JOIN af_user u ON u.uid=a.uid
    WHERE a.workspace_id=$2 AND a.deleted_at IS NULL AND (a.uid=$1 OR a.visibility='shared')
    AND EXISTS(SELECT 1 FROM af_workspace_member WHERE uid=$1 AND workspace_id=$2)
@@ -52,8 +65,37 @@ impl Mapping {
       .unwrap_or(&self.instructions);
     profile["id"] = json!(format!("workspace-{}", self.id));
     profile["group"] = json!(self.visibility);
+    profile["creator_name"] = json!(self.creator_name);
+    profile["creator_avatar_url"] = json!(self.creator_avatar_url);
+    profile["folder_id"] = json!(self.folder_id);
     profile["can_edit"] = json!(self.uid == uid);
-    profile["description"] = json!(prompt);
+    profile["description"] = json!(agent.map(workspace_agent_description).unwrap_or(""));
+    profile["instructions"] = json!(prompt);
+    profile["supported_file_types"] = agent
+      .and_then(|a| a["config"]["supported_file_types"].as_array())
+      .map_or(json!([]), |types| json!(types));
+    if let Some(starters) =
+      agent.and_then(|a| a["config"]["question_suggestions"]["starters"].as_object())
+    {
+      let count = starters
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .min(8);
+      let enabled = starters.get("enabled") == Some(&Value::Bool(true));
+      let curated = starters.get("mode").and_then(Value::as_str) != Some("knowledge");
+      profile["starter_prompts"] = json!(
+        starters
+          .get("items")
+          .and_then(Value::as_array)
+          .into_iter()
+          .flatten()
+          .filter_map(Value::as_str)
+          .filter(|item| enabled && curated && !item.trim().is_empty())
+          .take(count as usize)
+          .collect::<Vec<_>>()
+      );
+    }
     Ok(profile)
   }
 }
@@ -97,6 +139,7 @@ pub(super) async fn visible(
     .map_err(unavailable)?;
   let mut profiles = Vec::new();
   let mut tokens = HashMap::new();
+  let mut models = HashMap::new();
   for row in rows {
     let Some(id) = row.weknora_agent_id else {
       profiles.push(row.profile(uid, None)?);
@@ -110,7 +153,18 @@ pub(super) async fn visible(
       .await
       .map_err(upstream)?
     {
-      profiles.push(row.profile(uid, Some(&agent))?);
+      let mut profile = row.profile(uid, Some(&agent))?;
+      if let Some(model_id) = agent["config"]["model_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+      {
+        if let std::collections::hash_map::Entry::Vacant(entry) = models.entry(row.owner) {
+          entry.insert(client.agent_model_names(&tokens[&row.owner]).await);
+        }
+        profile["model_configured"] = json!(true);
+        profile["model_name"] = json!(models[&row.owner].get(model_id));
+      }
+      profiles.push(profile);
     }
   }
   profiles.sort_by(|a, b| {
@@ -213,11 +267,125 @@ async fn list(
 ) -> actix_web::Result<HttpResponse> {
   let uid = workspace_user(&auth, *workspace, &state).await?;
   let items = visible(&state, &client, uid, *workspace).await?;
+  let folders: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
+    "SELECT id,name,private_uid FROM af_workspace_agent_folder
+     WHERE workspace_id=$1 AND (private_uid IS NULL OR private_uid=$2)
+     ORDER BY name,id",
+  )
+  .bind(*workspace)
+  .bind(uid)
+  .fetch_all(&state.pg_pool)
+  .await
+  .map_err(unavailable)?;
+  let folders: Vec<_> = folders
+    .into_iter()
+    .map(|(id, name, owner)| {
+      let group = if owner.is_some() { "private" } else { "shared" };
+      json!({"id":id,"name":name,"group":group})
+    })
+    .collect();
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
-      .json(json!({"items":items})),
+      .json(json!({"items":items,"folders":folders})),
   )
+}
+
+#[derive(Deserialize)]
+struct FolderSettings {
+  name: String,
+  visibility: Visibility,
+}
+
+async fn create_folder(
+  auth: Authorization,
+  path: web::Path<(Uuid, Uuid)>,
+  state: web::Data<AppState>,
+  body: web::Json<FolderSettings>,
+) -> actix_web::Result<HttpResponse> {
+  let (workspace, id) = *path;
+  let uid = workspace_user(&auth, workspace, &state).await?;
+  require_editor(&state, uid, workspace).await?;
+  let name = body.name.trim();
+  if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+    return Err(error::ErrorBadRequest("文件夹名称无效"));
+  }
+  let private_uid = (body.visibility.as_str() == "private").then_some(uid);
+  let result = sqlx::query(
+    "INSERT INTO af_workspace_agent_folder AS f (id,workspace_id,private_uid,name)
+     VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name
+     WHERE f.workspace_id=EXCLUDED.workspace_id AND f.name=EXCLUDED.name
+       AND f.private_uid IS NOT DISTINCT FROM EXCLUDED.private_uid",
+  )
+  .bind(id)
+  .bind(workspace)
+  .bind(private_uid)
+  .bind(name)
+  .execute(&state.pg_pool)
+  .await
+  .map_err(unavailable)?;
+  if result.rows_affected() == 0 {
+    return Err(error::ErrorConflict("文件夹状态已变化，请重试"));
+  }
+  Ok(HttpResponse::NoContent().finish())
+}
+
+async fn check_folder(
+  connection: &mut PgConnection,
+  workspace: Uuid,
+  uid: i64,
+  visibility: &str,
+  folder: Option<Uuid>,
+) -> actix_web::Result<()> {
+  if let Some(folder) = folder {
+    let private_uid = (visibility == "private").then_some(uid);
+    let matched: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM af_workspace_agent_folder
+       WHERE id=$1 AND workspace_id=$2 AND private_uid IS NOT DISTINCT FROM $3)",
+    )
+    .bind(folder)
+    .bind(workspace)
+    .bind(private_uid)
+    .fetch_one(connection)
+    .await
+    .map_err(unavailable)?;
+    if !matched {
+      return Err(error::ErrorNotFound("文件夹不存在或无权使用"));
+    }
+  }
+  Ok(())
+}
+
+#[derive(Deserialize)]
+struct FolderPlacement {
+  #[serde(deserialize_with = "Deserialize::deserialize")]
+  folder_id: Option<Uuid>,
+}
+
+async fn move_to_folder(
+  auth: Authorization,
+  path: web::Path<(Uuid, Uuid)>,
+  state: web::Data<AppState>,
+  body: web::Json<FolderPlacement>,
+) -> actix_web::Result<HttpResponse> {
+  let (workspace, id) = *path;
+  let uid = workspace_user(&auth, workspace, &state).await?;
+  require_editor(&state, uid, workspace).await?;
+  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
+  lock(&mut tx, id).await?;
+  let row = lookup(&mut tx, uid, workspace, id).await?;
+  if row.uid != uid {
+    return Err(error::ErrorForbidden("无权移动此智能体"));
+  }
+  check_folder(&mut tx, workspace, uid, &row.visibility, body.folder_id).await?;
+  sqlx::query("UPDATE af_workspace_agent SET folder_id=$2 WHERE id=$1")
+    .bind(id)
+    .bind(body.folder_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+  tx.commit().await.map_err(unavailable)?;
+  Ok(HttpResponse::NoContent().finish())
 }
 
 async fn settings(
@@ -243,22 +411,318 @@ async fn settings(
   } else {
     None
   };
+  let mut profile = row.profile(uid, agent.as_ref())?;
+  if row.uid == uid {
+    let config = agent.as_ref().map(|a| &a["config"]).unwrap_or(&Value::Null);
+    if profile["knowledge_scope"] == "selected" {
+      let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
+        .await
+        .map_err(unavailable)?;
+      let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
+      let available = library::workspace_agent_bases(&mut connection, &session, workspace)
+        .await
+        .map_err(unavailable)?;
+      let selected = config["knowledge_bases"].as_array();
+      profile["knowledge_base_ids"] = json!(
+        available
+          .into_iter()
+          .filter(|(base, native)| selected.is_some_and(
+            |ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())
+          ))
+          .map(|(base, _)| base["id"].clone())
+          .collect::<Vec<_>>()
+      );
+    }
+    profile["retrieve_kb_only_when_mentioned"] =
+      json!(config["retrieve_kb_only_when_mentioned"] == true);
+    profile["advanced_settings"] = Value::Object(
+      ADVANCED_FIELDS
+        .iter()
+        .filter_map(|&field| {
+          config
+            .get(field)
+            .filter(|value| !value.is_null())
+            .map(|value| (field.to_owned(), value.clone()))
+        })
+        .collect(),
+    );
+  }
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
-      .json(row.profile(uid, agent.as_ref())?),
+      .json(profile),
   )
+}
+
+async fn knowledge_bases(
+  auth: Authorization,
+  workspace: web::Path<Uuid>,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
+    .await
+    .map_err(unavailable)?;
+  let items = library::workspace_agent_base_choices(&state.pg_pool, &client, &session, *workspace)
+    .await
+    .map_err(unavailable)?;
+  Ok(
+    HttpResponse::Ok()
+      .insert_header(("Cache-Control", "no-store"))
+      .json(json!({"items":items})),
+  )
+}
+
+async fn type_presets(
+  auth: Authorization,
+  workspace: web::Path<Uuid>,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  workspace_user(&auth, *workspace, &state).await?;
+  let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+  let items = client.agent_type_presets(&token).await.map_err(upstream)?;
+  Ok(HttpResponse::Ok().json(json!({"items":items})))
+}
+
+#[derive(Deserialize)]
+struct SettingsOptions {
+  sandbox_config_id: Option<Uuid>,
+}
+
+async fn settings_options(
+  auth: Authorization,
+  path: web::Path<(Uuid, String)>,
+  query: web::Query<SettingsOptions>,
+  state: web::Data<AppState>,
+  client: web::Data<Client>,
+) -> actix_web::Result<HttpResponse> {
+  let (workspace, kind) = path.into_inner();
+  let uid = workspace_user(&auth, workspace, &state).await?;
+  require_editor(&state, uid, workspace).await?;
+  let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+  let items = client
+    .workspace_agent_options(&token, &kind, query.sandbox_config_id)
+    .await
+    .map_err(upstream)?;
+  Ok(
+    HttpResponse::Ok()
+      .insert_header(("Cache-Control", "no-store"))
+      .json(json!({"items":items})),
+  )
+}
+
+const ADVANCED_FIELDS: &[&str] = &[
+  "system_prompt_id",
+  "context_template",
+  "context_template_id",
+  "rewrite_prompt_system",
+  "rewrite_prompt_user",
+  "fallback_strategy",
+  "fallback_response",
+  "fallback_prompt",
+  "model_id",
+  "rerank_model_id",
+  "query_understand_model_id",
+  "temperature",
+  "max_completion_tokens",
+  "reasoning_effort",
+  "citation_enabled",
+  "max_iterations",
+  "llm_call_timeout",
+  "retain_retrieval_history",
+  "history_turns",
+  "enable_rewrite",
+  "faq_priority_enabled",
+  "faq_direct_answer_threshold",
+  "faq_score_boost",
+  "question_suggestions",
+  "web_search_provider_id",
+  "web_search_max_results",
+  "web_fetch_enabled",
+  "web_fetch_top_n",
+  "image_upload_enabled",
+  "vlm_model_id",
+  "attachment_image_understanding",
+  "attachment_ocr_max_pages",
+  "image_storage_provider",
+  "audio_upload_enabled",
+  "asr_model_id",
+  "attachment_parse_wait_timeout_sec",
+  "chat_parser_engine_rules",
+  "allowed_tools",
+  "mcp_selection_mode",
+  "mcp_services",
+  "mcp_auth_wait_timeout",
+  "access_level",
+  "sandbox_config_id",
+  "skills_selection_mode",
+  "selected_skills",
+];
+
+fn valid_advanced(field: &str, value: &Value) -> bool {
+  if !ADVANCED_FIELDS.contains(&field) {
+    return false;
+  }
+  let text = |limit| {
+    value
+      .as_str()
+      .is_some_and(|s| s.chars().count() <= limit && !s.contains('\0'))
+  };
+  let integer = |min, max| value.as_i64().is_some_and(|n| (min..=max).contains(&n));
+  let list = |limit: usize, width: usize| {
+    value.as_array().is_some_and(|items| {
+      items.len() <= limit
+        && items.iter().all(|item| {
+          item
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= width && !s.contains('\0'))
+        })
+    })
+  };
+  match field {
+    "temperature" => value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
+    "max_iterations" => value.as_i64() == Some(-1) || integer(2, 50),
+    "max_completion_tokens" => value.as_i64() == Some(0) || integer(100, 100_000),
+    "llm_call_timeout" | "mcp_auth_wait_timeout" => integer(0, 3600),
+    "attachment_parse_wait_timeout_sec" => integer(0, 600),
+    "history_turns" => integer(1, 100),
+    "attachment_ocr_max_pages" => integer(0, 64),
+    "web_search_max_results" | "web_fetch_top_n" => integer(1, 10),
+    "faq_direct_answer_threshold" => value.as_f64().is_some_and(|v| (0.7..=1.0).contains(&v)),
+    "faq_score_boost" => value.as_f64().is_some_and(|v| (1.0..=2.0).contains(&v)),
+    "fallback_strategy" => matches!(value.as_str(), Some("fixed" | "model")),
+    "sandbox_config_id" => value
+      .as_str()
+      .is_some_and(|s| s.is_empty() || Uuid::parse_str(s).is_ok()),
+    "context_template"
+    | "rewrite_prompt_system"
+    | "rewrite_prompt_user"
+    | "fallback_response"
+    | "fallback_prompt" => text(64_000),
+    "allowed_tools" | "mcp_services" => list(256, 200),
+    "selected_skills" => list(50, 200),
+    "skills_selection_mode" | "mcp_selection_mode" => {
+      matches!(value.as_str(), Some("all" | "selected" | "none"))
+    },
+    "access_level" => matches!(value.as_str(), Some("read_only" | "confirm" | "auto_write")),
+    "reasoning_effort" => matches!(
+      value.as_str(),
+      Some("" | "off" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+    ),
+    "question_suggestions" => valid_suggestions(value),
+    "chat_parser_engine_rules" => value.as_array().is_some_and(|rules| {
+      rules.len() <= 96
+        && rules.iter().all(|rule| {
+          rule.as_object().is_some_and(|row| {
+            row.keys().all(|k| {
+              matches!(
+                k.as_str(),
+                "file_types" | "engine" | "xlsx_first_row_as_header"
+              )
+            }) && rule["engine"]
+              .as_str()
+              .is_some_and(|engine| !engine.is_empty() && engine.len() <= 100)
+              && rule["file_types"].as_array().is_some_and(|types| {
+                !types.is_empty()
+                  && types.len() <= 96
+                  && types.iter().all(|kind| {
+                    kind
+                      .as_str()
+                      .is_some_and(|s| s.len() <= 32 && !s.contains('\0'))
+                  })
+              })
+              && (rule["xlsx_first_row_as_header"].is_null()
+                || rule["xlsx_first_row_as_header"].is_boolean())
+          })
+        })
+    }),
+    "system_prompt_id"
+    | "context_template_id"
+    | "model_id"
+    | "rerank_model_id"
+    | "query_understand_model_id"
+    | "web_search_provider_id"
+    | "vlm_model_id"
+    | "asr_model_id"
+    | "image_storage_provider" => text(200),
+    _ => value.is_boolean(),
+  }
+}
+
+fn valid_suggestions(value: &Value) -> bool {
+  let Some(sections) = value.as_object() else {
+    return false;
+  };
+  !sections.is_empty()
+    && sections.iter().all(|(section, settings)| {
+      let starter = match section.as_str() {
+        "starters" => true,
+        "follow_ups" => false,
+        _ => return false,
+      };
+      settings.as_object().is_some_and(|settings| {
+        settings.iter().all(|(key, v)| match key.as_str() {
+          "enabled" => v.is_boolean(),
+          "suppress_on_fallback"
+          | "suppress_when_answer_asks_question"
+          | "knowledge_fallback"
+          | "allow_regenerate"
+            if !starter =>
+          {
+            v.is_boolean()
+          },
+          "mode" => {
+            matches!(v.as_str(), Some("knowledge" | "hybrid"))
+              || (starter && v == "curated")
+              || (!starter && v == "generated")
+          },
+          "count" => v
+            .as_u64()
+            .is_some_and(|n| (1..=if starter { 8 } else { 5 }).contains(&n)),
+          "items" if starter => v.as_array().is_some_and(|items| {
+            items.len() <= 8
+              && items.iter().all(|i| {
+                i.as_str().is_some_and(|s| {
+                  !s.trim().is_empty() && s.chars().count() <= 200 && !s.contains('\0')
+                })
+              })
+          }),
+          "model_id" | "additional_instruction" if !starter => v.as_str().is_some_and(|s| {
+            s.chars().count() <= if key == "model_id" { 200 } else { 2000 } && !s.contains('\0')
+          }),
+          "max_context_turns" if !starter => v.as_u64().is_some_and(|n| (1..=5).contains(&n)),
+          "categories" if !starter => v.as_array().is_some_and(|items| {
+            (1..=3).contains(&items.len())
+              && items
+                .iter()
+                .all(|i| matches!(i.as_str(), Some("clarify" | "deepen" | "action")))
+          }),
+          _ => false,
+        })
+      })
+    })
 }
 
 #[derive(Deserialize)]
 struct Settings {
   name: String,
   instructions: String,
+  description: Option<String>,
+  agent_type: Option<String>,
+  memory_enabled: Option<bool>,
   visibility: Visibility,
+  folder_id: Option<Uuid>,
   mode: Option<String>,
   knowledge_scope: Option<String>,
+  knowledge_base_ids: Option<Vec<Uuid>>,
+  supported_file_types: Option<Vec<String>>,
+  retrieve_kb_only_when_mentioned: Option<bool>,
   multi_turn: Option<bool>,
   web_search: Option<bool>,
+  #[serde(default)]
+  advanced_settings: serde_json::Map<String, Value>,
 }
 
 async fn require_editor(state: &AppState, uid: i64, workspace: Uuid) -> actix_web::Result<()> {
@@ -282,16 +746,103 @@ async fn ensure_native(
     .await
     .map_err(upstream)?
   {
-    client
-      .update_workspace_agent(token, native, patch)
-      .await
-      .map_err(upstream)?;
+    update_native(client, token, id, native, patch).await?;
     return Ok(native);
   }
+  validate_skill_settings(client, token, &Value::Null, patch).await?;
   client
     .create_workspace_agent(token, id, patch)
     .await
     .map_err(upstream)
+}
+
+async fn validate_skill_settings(
+  client: &Client,
+  token: &str,
+  current: &Value,
+  patch: &Value,
+) -> actix_web::Result<()> {
+  let keys = [
+    "sandbox_config_id",
+    "skills_selection_mode",
+    "selected_skills",
+  ];
+  if keys.iter().all(|key| patch.get(*key).is_none()) {
+    return Ok(());
+  }
+  let setting = |key: &str| patch.get(key).unwrap_or(&current[key]);
+  let sandbox = setting("sandbox_config_id")
+    .as_str()
+    .and_then(|id| Uuid::parse_str(id).ok());
+  if !matches!(
+    setting("skills_selection_mode").as_str(),
+    Some("all" | "selected")
+  ) {
+    return Ok(());
+  }
+  let sandbox = sandbox.ok_or_else(|| error::ErrorBadRequest("请先为智能体选择沙箱"))?;
+  if setting("skills_selection_mode") == "selected" {
+    if let Some(names) = setting("selected_skills")
+      .as_array()
+      .filter(|names| !names.is_empty())
+    {
+      let items = client
+        .workspace_agent_options(token, "skills", Some(sandbox))
+        .await
+        .map_err(upstream)?;
+      if names
+        .iter()
+        .any(|name| !items.iter().any(|item| item["id"] == *name))
+      {
+        return Err(error::ErrorBadRequest(
+          "部分技能在所选沙箱中不可用，请重新选择",
+        ));
+      }
+    }
+  }
+  Ok(())
+}
+
+async fn update_native(
+  client: &Client,
+  token: &str,
+  id: Uuid,
+  native: Uuid,
+  settings: &Value,
+) -> actix_web::Result<()> {
+  let mut patch = settings.clone();
+  if let Some(description) = settings["description"].as_str() {
+    patch["description"] = json!(marked_workspace_description(id, description));
+  }
+  if [
+    "agent_type",
+    "memory_enabled",
+    "supported_file_types",
+    "retrieve_kb_only_when_mentioned",
+  ]
+  .iter()
+  .any(|field| patch.get(field).is_some())
+    || ADVANCED_FIELDS
+      .iter()
+      .any(|field| patch.get(*field).is_some())
+  {
+    // The native PATCH handler does not accept these config fields.
+    let current = client
+      .workspace_agent(token, native)
+      .await
+      .map_err(upstream)?
+      .ok_or_else(missing)?;
+    validate_skill_settings(client, token, &current["config"], &patch).await?;
+    client
+      .replace_workspace_agent_settings(token, &current, &patch)
+      .await
+      .map_err(upstream)
+  } else {
+    client
+      .update_workspace_agent(token, native, &patch)
+      .await
+      .map_err(upstream)
+  }
 }
 
 async fn save(
@@ -311,42 +862,125 @@ async fn save(
     || body.instructions.chars().count() > 4000
     || body.instructions.contains('\0')
     || body
+      .description
+      .as_deref()
+      .is_some_and(|description| description.chars().count() > 1000 || description.contains('\0'))
+    || body
+      .agent_type
+      .as_deref()
+      .is_some_and(|agent_type| agent_type.is_empty() || agent_type.len() > 64)
+    || body
       .mode
       .as_deref()
       .is_some_and(|mode| !matches!(mode, "quick-answer" | "smart-reasoning"))
     || body
       .knowledge_scope
       .as_deref()
-      .is_some_and(|scope| !matches!(scope, "all" | "none"))
+      .is_some_and(|scope| !matches!(scope, "all" | "selected" | "none"))
+    || match (&body.knowledge_base_ids, body.knowledge_scope.as_deref()) {
+      (Some(ids), Some("selected")) => {
+        ids.is_empty() || ids.len() > 50 || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+      },
+      (None, Some("selected")) | (Some(_), _) => true,
+      _ => false,
+    }
+    || body.supported_file_types.as_ref().is_some_and(|types| {
+      let supported = ponynotes_weknora::attachments::NATIVE_EXTENSIONS;
+      types.len() > supported.len() || types.iter().any(|kind| !supported.contains(&kind.as_str()))
+    })
+    || body
+      .advanced_settings
+      .iter()
+      .any(|(field, value)| !valid_advanced(field, value))
   {
     return Err(error::ErrorBadRequest("智能体设置无效"));
   }
-  let mut patch = json!({"name":name,"system_prompt":body.instructions.trim()});
-  for (field, value) in [
-    ("agent_mode", json!(body.mode)),
-    ("kb_selection_mode", json!(body.knowledge_scope)),
-    ("multi_turn_enabled", json!(body.multi_turn)),
-    ("web_search_enabled", json!(body.web_search)),
-  ] {
-    if !value.is_null() {
-      patch[field] = value;
-    }
-  }
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   lock(&mut tx, id).await?;
-  sqlx::query("INSERT INTO af_workspace_agent(id,workspace_id,uid,visibility,name,instructions) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+  check_folder(
+    &mut tx,
+    workspace,
+    uid,
+    body.visibility.as_str(),
+    body.folder_id,
+  )
+  .await?;
+  sqlx::query("INSERT INTO af_workspace_agent(id,workspace_id,uid,visibility,name,instructions,folder_id) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
     .bind(id).bind(workspace).bind(uid).bind(body.visibility.as_str()).bind(name).bind(body.instructions.trim())
+    .bind(body.folder_id)
     .execute(&mut *tx).await.map_err(unavailable)?;
   let row = lookup(&mut tx, uid, workspace, id).await?;
   if row.uid != uid || row.visibility != body.visibility.as_str() {
     return Err(error::ErrorForbidden("无权修改此智能体"));
   }
-  let token = owner_token(&mut *tx, &client, row.owner).await?;
-  if let Some(native) = row.weknora_agent_id {
-    client
-      .update_workspace_agent(&token, native, &patch)
+  let knowledge_bases = if let Some(ids) = &body.knowledge_base_ids {
+    let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
       .await
-      .map_err(upstream)?;
+      .map_err(unavailable)?;
+    let available = library::workspace_agent_bases(&mut tx, &session, workspace)
+      .await
+      .map_err(unavailable)?;
+    let native_ids = ids
+      .iter()
+      .map(|id| {
+        available
+          .iter()
+          .find(|(base, _)| base["id"] == id.to_string())
+          .map(|(_, native)| native)
+          .ok_or_else(|| error::ErrorForbidden("所选知识库已删除或无权访问，请重新选择"))
+      })
+      .collect::<actix_web::Result<Vec<_>>>()?;
+    json!(native_ids)
+  } else if body.knowledge_scope.is_some() {
+    json!([])
+  } else {
+    Value::Null
+  };
+  let token = owner_token(&mut *tx, &client, row.owner).await?;
+  let mut patch = json!({});
+  if let Some(agent_type) = &body.agent_type {
+    let presets = client.agent_type_presets(&token).await.map_err(upstream)?;
+    let preset = presets
+      .iter()
+      .find(|preset| preset["id"] == agent_type.as_str())
+      .ok_or_else(|| error::ErrorBadRequest("智能体类型已不可用，请重新选择"))?;
+    if let Some(config) = preset["config"].as_object() {
+      patch = json!(config);
+      if patch.get("supported_file_types").is_none() {
+        patch["supported_file_types"] = json!([]);
+      }
+    }
+    patch["agent_type"] = json!(agent_type);
+  }
+  patch["name"] = json!(name);
+  patch["system_prompt"] = json!(body.instructions.trim());
+  for (field, value) in [
+    (
+      "description",
+      json!(body.description.as_deref().map(str::trim)),
+    ),
+    ("agent_mode", json!(body.mode)),
+    ("kb_selection_mode", json!(body.knowledge_scope)),
+    ("knowledge_bases", knowledge_bases),
+    ("supported_file_types", json!(body.supported_file_types)),
+    (
+      "retrieve_kb_only_when_mentioned",
+      json!(body.retrieve_kb_only_when_mentioned),
+    ),
+    ("multi_turn_enabled", json!(body.multi_turn)),
+    ("web_search_enabled", json!(body.web_search)),
+    ("memory_enabled", json!(body.memory_enabled)),
+  ] {
+    if !value.is_null() {
+      patch[field] = value;
+    }
+  }
+  patch
+    .as_object_mut()
+    .unwrap()
+    .extend(body.advanced_settings.clone());
+  if let Some(native) = row.weknora_agent_id {
+    update_native(&client, &token, id, native, &patch).await?;
   } else {
     let native = ensure_native(&client, &token, id, &patch).await?;
     link(&mut tx, id, native).await?;
@@ -405,13 +1039,32 @@ async fn delete(
 
 async fn start(
   auth: Authorization,
-  path: web::Path<(Uuid, Uuid, Uuid)>,
+  path: web::Path<(Uuid, String, Uuid)>,
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let (workspace, id, chat) = *path;
+  let (workspace, id, chat) = path.into_inner();
   let uid = workspace_user(&auth, workspace, &state).await?;
-  let (agent, _) = resolve(&state, &client, uid, workspace, id, true).await?;
+  let agent = if let Ok(id) = Uuid::parse_str(&id) {
+    resolve(&state, &client, uid, workspace, id, true).await?.0
+  } else {
+    let selection = Selection {
+      id,
+      source_tenant_id: None,
+    };
+    if !selection.id.starts_with("builtin-") || !selection.valid() {
+      return Err(missing());
+    }
+    let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+    let native = client
+      .selected_agent(&token, &selection)
+      .await
+      .map_err(upstream)?;
+    if native["id"] != selection.id || native["is_builtin"] != true {
+      return Err(missing());
+    }
+    metadata(&native, None).map_err(unavailable)?
+  };
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   let row = create_on(
     &mut tx,
