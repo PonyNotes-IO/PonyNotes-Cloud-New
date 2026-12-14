@@ -81,7 +81,9 @@ pub(crate) async fn list(
       Some(json!({
         "id":id,"document_id":source_id,"title":allowed[source_id],
         "caption":asset["caption"].as_str().unwrap_or_default(),
-        "ocr_text":asset["ocr_text"].as_str().unwrap_or_default()
+        "ocr_text":asset["ocr_text"].as_str().unwrap_or_default(),
+        "created_at":asset["created_at"].as_str(),
+        "is_enabled":asset["is_enabled"].as_bool()
       }))
     })
     .collect();
@@ -262,7 +264,8 @@ mod tests {
         "POST /api/v1/knowledge-bases/kb/images ".into(),
         200,
         json!({"total":25,"data":[
-          {"id":"asset","knowledge_id":doc,"url":"resource://stored-image","caption":"Diagram"},
+          {"id":"asset","knowledge_id":doc,"url":"resource://stored-image","caption":"Diagram","ocr_text":"Page 1",
+            "created_at":"2026-10-30T07:38:35Z","is_enabled":true},
           {"id":"private","knowledge_id":private,"url":"resource://private"},
           {"id":"remote","knowledge_id":doc,"url":"https://example.com/tracker.jpg"}
         ]}),
@@ -284,7 +287,8 @@ mod tests {
     assert_eq!(
       result,
       json!({
-        "images":[{"id":"asset","document_id":doc,"title":"Guide","caption":"Diagram"}],
+        "images":[{"id":"asset","document_id":doc,"title":"Guide","caption":"Diagram","ocr_text":"Page 1",
+            "created_at":"2026-10-30T07:38:35Z","is_enabled":true}],
         "next":{"batch":0,"page":2},"status":"ready"
       })
     );
