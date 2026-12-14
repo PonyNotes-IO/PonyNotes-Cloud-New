@@ -60,6 +60,7 @@ use crate::api::data_import::data_import_scope;
 use crate::api::file_storage::file_storage_scope;
 use crate::api::guest::sharing_scope;
 use crate::api::integrations::baidu::baidu_scope;
+use crate::api::integrations::workbuddy::workbuddy_scope;
 use crate::api::internal::internal_scope;
 use crate::api::invite_code::invite_code_scope;
 use crate::api::invite_landing;
@@ -177,6 +178,7 @@ pub async fn run_actix_server(
       .service(ws_scope())
       .service(file_storage_scope())
       .service(baidu_scope())
+      .service(workbuddy_scope())
       .service(metrics_scope())
       .service(search_scope())
       .service(template_scope())

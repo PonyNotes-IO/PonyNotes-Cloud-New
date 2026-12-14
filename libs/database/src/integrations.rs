@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use tracing::instrument;
 use serde_json::Value;
 
-#[instrument(skip(pool), err)]
+#[instrument(skip(pool, access_token, refresh_token, meta), err)]
 pub async fn upsert_user_cloud_integration(
   pool: &PgPool,
   user_uid: i64,
