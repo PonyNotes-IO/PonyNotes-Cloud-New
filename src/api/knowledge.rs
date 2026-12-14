@@ -193,6 +193,10 @@ pub fn knowledge_embedding_scope() -> Scope {
       "/{workspace_id}/{base_id}/v1/chat/completions",
       web::post().to(chat::completion),
     )
+    .route(
+      "/agent-model/{workspace_id}/{uid}/{visibility}/v1/chat/completions",
+      web::post().to(chat::agent_model_completion),
+    )
     .route("/{workspace_id}/v1/embeddings", web::post().to(embeddings))
 }
 

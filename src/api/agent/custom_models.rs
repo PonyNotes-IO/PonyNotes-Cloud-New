@@ -6,6 +6,7 @@ use aes_gcm::{
   Aes256Gcm, Nonce,
 };
 use hmac::{Hmac, Mac};
+use ponynotes_weknora::conversations::Visibility;
 use rand::RngCore;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -73,6 +74,24 @@ fn cipher(secret: &str) -> Aes256Gcm {
   let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC key");
   mac.update(b"ponynotes.agent.custom-models.v1");
   Aes256Gcm::new(&mac.finalize().into_bytes())
+}
+
+pub(crate) fn workspace_agent_model_mac(
+  secret: &str,
+  workspace: Uuid,
+  uid: i64,
+  visibility: Visibility,
+  model: Uuid,
+) -> Hmac<Sha256> {
+  let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC key");
+  mac.update(
+    format!(
+      "ponynotes.workspace-agent.model.v1/{workspace}/{uid}/{}/{model}",
+      visibility.as_str()
+    )
+    .as_bytes(),
+  );
+  mac
 }
 
 fn encrypt(secret: &str, id: Uuid, key: &str) -> actix_web::Result<Vec<u8>> {

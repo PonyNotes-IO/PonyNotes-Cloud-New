@@ -1,7 +1,11 @@
 use super::*;
 use crate::api::agent;
 use actix_web::error;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
+use hmac::Mac;
+use ponynotes_weknora::conversations::Visibility;
+use secrecy::ExposeSecret;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -43,12 +47,7 @@ pub(super) async fn completion(
     .as_str()
     .ok_or_else(|| error::ErrorBadRequest("missing model"))?
     .to_owned();
-  let token = request
-    .headers()
-    .get("authorization")
-    .and_then(|v| v.to_str().ok())
-    .and_then(|s| s.strip_prefix("Bearer "))
-    .ok_or_else(|| error::ErrorUnauthorized("missing model credential"))?;
+  let token = bearer(&request)?;
   let (uid, private) = match ponynotes_weknora::knowledge_chat::authorize(
     &state.pg_pool,
     workspace,
@@ -69,10 +68,80 @@ pub(super) async fn completion(
     .strip_prefix("custom:")
     .and_then(|s| Uuid::parse_str(s).ok())
     .ok_or_else(|| error::ErrorBadRequest("invalid model"))?;
-  let shared = agent::custom_models::resolve(&state, uid, workspace, id, false).await;
+  custom_completion(&state, workspace, uid, private, id, body).await
+}
+
+fn bearer(request: &HttpRequest) -> actix_web::Result<&str> {
+  request
+    .headers()
+    .get("authorization")
+    .and_then(|v| v.to_str().ok())
+    .and_then(|s| s.strip_prefix("Bearer "))
+    .ok_or_else(|| error::ErrorUnauthorized("missing model credential"))
+}
+
+pub(super) async fn agent_model_completion(
+  request: HttpRequest,
+  path: web::Path<(Uuid, i64, Visibility)>,
+  payload: web::Json<Value>,
+  state: web::Data<AppState>,
+) -> actix_web::Result<HttpResponse> {
+  if !ponynotes_weknora::enabled() {
+    return Ok(failure(503));
+  }
+  let (workspace, uid, visibility) = path.into_inner();
+  let id = payload["model"]
+    .as_str()
+    .and_then(|s| s.strip_prefix("custom:"))
+    .and_then(|s| Uuid::parse_str(s).ok())
+    .ok_or_else(|| error::ErrorBadRequest("invalid model"))?;
+  let token = URL_SAFE_NO_PAD
+    .decode(bearer(&request)?)
+    .map_err(|_| error::ErrorUnauthorized("invalid model credential"))?;
+  agent::custom_models::workspace_agent_model_mac(
+    state.config.gotrue.jwt_secret.expose_secret(),
+    workspace,
+    uid,
+    visibility,
+    id,
+  )
+  .verify_slice(&token)
+  .map_err(|_| error::ErrorUnauthorized("invalid model credential"))?;
+  let active: bool = sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM af_workspace_member m JOIN af_workspace w USING(workspace_id)
+     WHERE m.workspace_id=$1 AND m.uid=$2 AND w.deleted_at IS NULL)",
+  )
+  .bind(workspace)
+  .bind(uid)
+  .fetch_one(&state.pg_pool)
+  .await
+  .map_err(|_| error::ErrorServiceUnavailable("model unavailable"))?;
+  if !active {
+    return Err(error::ErrorForbidden("workspace access denied"));
+  }
+  custom_completion(
+    &state,
+    workspace,
+    uid,
+    visibility == Visibility::Private,
+    id,
+    payload.into_inner(),
+  )
+  .await
+}
+
+async fn custom_completion(
+  state: &AppState,
+  workspace: Uuid,
+  uid: i64,
+  private: bool,
+  id: Uuid,
+  mut body: Value,
+) -> actix_web::Result<HttpResponse> {
+  let shared = agent::custom_models::resolve(state, uid, workspace, id, false).await;
   let (config, key) = match shared {
     Err(e) if private && e.as_response_error().status_code().as_u16() == 403 => {
-      agent::custom_models::resolve(&state, uid, workspace, id, true).await?
+      agent::custom_models::resolve(state, uid, workspace, id, true).await?
     },
     result => result?,
   };
