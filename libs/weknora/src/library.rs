@@ -777,6 +777,36 @@ fn downloadable(entry: &Value) -> bool {
     || (entry["type"] == "file" && entry["file_path"].as_str().is_some_and(|p| !p.is_empty()))
 }
 
+const DOCUMENT_PREVIEW_CHARS: usize = 200_000;
+
+async fn notion_markdown_preview(client: &Client, key: &str, id: Uuid) -> Result<String> {
+  // Read the original Markdown, because search chunks may split or repeat a fold.
+  let mut response = client
+    .http
+    .get(format!("{}knowledge/{id}/preview", client.base))
+    .header("X-API-Key", key)
+    .timeout(std::time::Duration::from_secs(3))
+    .send()
+    .await?
+    .error_for_status()?;
+  const BYTE_LIMIT: usize = (DOCUMENT_PREVIEW_CHARS + 1) * 4;
+  let mut bytes = Vec::new();
+  while let Some(chunk) = response.chunk().await? {
+    let remaining = BYTE_LIMIT - bytes.len();
+    bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    if bytes.len() == BYTE_LIMIT {
+      // The byte cap may fall in the middle of the last UTF-8 character.
+      if let Err(error) = std::str::from_utf8(&bytes) {
+        if error.error_len().is_none() {
+          bytes.truncate(error.valid_up_to());
+        }
+      }
+      break;
+    }
+  }
+  Ok(String::from_utf8(bytes)?)
+}
+
 pub async fn download_document(
   pool: &PgPool,
   client: &Client,
@@ -1212,13 +1242,36 @@ pub(crate) async fn read(
       Some("completed" | "finalizing")
     ));
     let mut content = entry["metadata"]["content"].as_str().unwrap_or("");
+    let original = if content.trim().is_empty()
+      && entry["channel"] == "notion"
+      && entry["file_type"] == "md"
+      && entry["type"] == "file"
+      && downloadable(entry)
+    {
+      match notion_markdown_preview(client, key, id).await {
+        Ok(markdown) if markdown.contains("<details") => Some(markdown),
+        Ok(_) => None,
+        Err(_) => {
+          tracing::debug!(document_id = %id, "Notion Markdown preview unavailable");
+          None
+        },
+      }
+    } else {
+      None
+    };
+    if let Some(markdown) = original.as_deref() {
+      content = markdown.trim_start_matches('\u{feff}');
+    }
     if crate::managed(entry["channel"].as_str().unwrap_or(""))
       && content.starts_with("来源：小马笔记\n\n")
     {
       content = content.splitn(4, "\n\n").last().unwrap_or("");
     }
-    source["content"] = json!(content.chars().take(200000).collect::<String>());
-    source["truncated"] = json!(content.chars().count() > 200000);
+    source["content"] = json!(content
+      .chars()
+      .take(DOCUMENT_PREVIEW_CHARS)
+      .collect::<String>());
+    source["truncated"] = json!(content.chars().count() > DOCUMENT_PREVIEW_CHARS);
     return Ok(source);
   }
   require(action == "documents", 404)?;

@@ -1505,12 +1505,23 @@ type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 pub(super) fn mock_recorded(
   responses: Vec<(String, u16, Value)>,
 ) -> (Client, thread::JoinHandle<()>, Requests) {
+  mock_http(
+    responses
+      .into_iter()
+      .map(|(path, status, payload)| (path, status, "application/json", payload.to_string()))
+      .collect(),
+  )
+}
+
+fn mock_http(
+  responses: Vec<(String, u16, &'static str, String)>,
+) -> (Client, thread::JoinHandle<()>, Requests) {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let address = format!("http://{}", listener.local_addr().unwrap());
   let requests: Requests = Default::default();
   let captured = requests.clone();
   let task = thread::spawn(move || {
-    for (expected, status, payload) in responses {
+    for (expected, status, content_type, response_body) in responses {
       let (mut stream, _) = listener.accept().unwrap();
       stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1543,12 +1554,8 @@ pub(super) fn mock_recorded(
         serde_json::from_slice(&body)
           .unwrap_or_else(|_| json!({"raw_body":String::from_utf8_lossy(&body),"raw_bytes":body})),
       ));
-      let body = if status == 204 {
-        String::new()
-      } else {
-        payload.to_string()
-      };
-      write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+      let body = if status == 204 { "" } else { &response_body };
+      write!(stream,"HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     }
   });
   (
@@ -2196,6 +2203,86 @@ async fn document_details_and_chunks_use_the_same_library_access() {
   .await
   .unwrap_err();
   assert_eq!(library::status(&denied), 403);
+  task.join().unwrap();
+}
+
+#[tokio::test]
+async fn notion_document_preview_preserves_a_fold_split_across_search_chunks() {
+  let uid = Uuid::new_v4();
+  let wid = Uuid::new_v4();
+  let bid = Uuid::new_v4();
+  let doc = Uuid::new_v4();
+  let session = library::Session {
+    uid,
+    user_id: 2,
+    workspaces: vec![
+      json!({"workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Guest"}),
+    ],
+  };
+  let state = json!({"service":{"api_key":"secret"}});
+  let config = json!({"bases":{bid.to_string():{"id":bid,"workspace_id":wid,"visibility":"shared","owner_uuid":Uuid::new_v4(),"ready":true}}});
+  let payload = json!({"workspace_id":wid,"base_id":bid,"document_id":doc});
+  let folder = (
+    format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+    200,
+    "application/json",
+    json!({"data":{"view_id":wid,"name":"Space","children":[]}}).to_string(),
+  );
+  let details = (
+    format!("GET /api/v1/knowledge/{doc} "),
+    200,
+    "application/json",
+    json!({"data":{
+      "id":doc,"knowledge_base_id":bid,"title":"Notion","type":"file","file_type":"md",
+      "channel":"notion","parse_status":"completed","file_path":"private-storage"
+    }})
+    .to_string(),
+  );
+  let bullet = "- [Marketplace](https://notion.com/marketplace)";
+  let first = format!("<details><summary>实用链接</summary>\n\n{bullet}");
+  let tail = "\n  了解模板\n- [帮助](https://notion.com/help)\n\n</details>";
+  let second = format!("{bullet}{tail}");
+  let original = format!("{first}{tail}\n\n折叠之后\n");
+  let (client, task, _) = mock_http(vec![
+    folder.clone(),
+    details.clone(),
+    (
+      format!("GET /api/v1/knowledge/{doc}/preview "),
+      200,
+      "text/plain",
+      original.clone(),
+    ),
+    folder,
+    details,
+    (
+      format!("GET /api/v1/chunks/{doc}?page=1&page_size=12 "),
+      200,
+      "application/json",
+      json!({"data":[
+        {"id":Uuid::new_v4(),"knowledge_id":doc,"knowledge_base_id":bid,"chunk_index":0,"content":first},
+        {"id":Uuid::new_v4(),"knowledge_id":doc,"knowledge_base_id":bid,"chunk_index":1,"content":second}
+      ],"total":2,"page_size":12}).to_string(),
+    ),
+  ]);
+  let preview = library::read(
+    &client, &session, "t", "document", &payload, &state, &config,
+  )
+  .await
+  .unwrap();
+  assert_eq!(preview["content"], original);
+  assert_eq!(preview["truncated"], false);
+  assert_eq!(preview["has_chunks"], true);
+  assert_eq!(preview["can_download"], false);
+
+  let mut payload = payload;
+  payload["chunks_page"] = json!(1);
+  let chunks = library::read(
+    &client, &session, "t", "document", &payload, &state, &config,
+  )
+  .await
+  .unwrap();
+  assert_eq!(chunks["chunks"][0]["content"], first);
+  assert_eq!(chunks["chunks"][1]["content"], second);
   task.join().unwrap();
 }
 
