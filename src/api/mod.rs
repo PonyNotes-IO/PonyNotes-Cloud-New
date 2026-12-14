@@ -8,6 +8,7 @@ pub mod guest;
 pub mod invite_code;
 pub mod internal;
 pub mod metrics;
+pub mod mcp;
 pub mod search;
 pub mod server_info;
 pub mod subscription;

@@ -181,6 +181,8 @@ pub async fn run_actix_server(
       .service(workbuddy_scope())
       .service(metrics_scope())
       .service(search_scope())
+      .service(crate::api::mcp::scope())
+      .app_data(Data::new(state.pg_pool.clone()))
       .service(template_scope())
       .service(data_import_scope())
       .service(access_request_scope())

@@ -1,0 +1,47 @@
+{
+  "name": "小马笔记",
+  "name_zh": "小马笔记",
+  "name_en": "PonyNotes",
+  "description": "Search and read the notes you can access in your PonyNotes workspaces.",
+  "description_zh": "搜索小马笔记工作区里的笔记，阅读正文并返回原文链接。",
+  "description_en": "Search and read the notes you can access in your PonyNotes workspaces.",
+  "source": "ponynotes",
+  "version": "1.0.0",
+  "type": "mcp",
+  "auth_mode": "server-side",
+  "minWorkbuddyVersion": "4.24.0",
+  "examples_zh": [
+    "列出我的小马笔记工作区",
+    "查找项目周报，阅读最近一篇并附上原文链接"
+  ],
+  "examples_en": [
+    "List my PonyNotes workspaces.",
+    "Find my project reports, read the most recent match and include its link."
+  ],
+  "server_auth": {
+    "auth_type": "oauth2_code",
+    "data": {
+      "oauth2": {
+        "client_id": "ponynotes-workbuddy",
+        "client_secret": "<configure-in-workbuddy>",
+        "auth_url": "https://api.xiaomabiji.com/api/mcp/oauth/authorize",
+        "token_url": "https://api.xiaomabiji.com/api/mcp/oauth/token",
+        "scopes": "notes.read"
+      },
+      "provider_config": {
+        "auth_type": "oauth2_code",
+        "authorize_url": "https://api.xiaomabiji.com/api/mcp/oauth/authorize",
+        "token_endpoint": "https://api.xiaomabiji.com/api/mcp/oauth/token",
+        "scopes": [
+          "notes.read"
+        ],
+        "pkce_enabled": true,
+        "token_auth_method": "body",
+        "token_content_type": "application/x-www-form-urlencoded",
+        "refresh_enabled": true,
+        "refresh_endpoint": "https://api.xiaomabiji.com/api/mcp/oauth/token",
+        "refresh_auth_method": "body"
+      }
+    }
+  }
+}
