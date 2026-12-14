@@ -1,3 +1,6 @@
+pub(super) mod builtin;
+mod models;
+
 use super::conversations::{knowledge_account_for, unavailable, workspace_user};
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{HttpResponse, Scope, error, web};
@@ -6,7 +9,7 @@ use ponynotes_weknora::conversations::{Visibility, create_on};
 use ponynotes_weknora::{
   Client,
   agent_catalog::{Selection, marked_workspace_description, metadata, workspace_agent_description},
-  library,
+  agent_library, library,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +20,11 @@ use uuid::Uuid;
 pub fn scope() -> Scope {
   web::scope("/conversations/{workspace_id}/workspace-agents")
     .route("", web::get().to(list))
+    .service(
+      web::resource("/builtins/{id}")
+        .route(web::get().to(builtin::settings))
+        .route(web::put().to(builtin::save)),
+    )
     .route("/type-presets", web::get().to(type_presets))
     .route("/knowledge-bases", web::get().to(knowledge_bases))
     .route("/settings-options/{kind}", web::get().to(settings_options))
@@ -71,32 +79,37 @@ impl Mapping {
     profile["can_edit"] = json!(self.uid == uid);
     profile["description"] = json!(agent.map(workspace_agent_description).unwrap_or(""));
     profile["instructions"] = json!(prompt);
-    profile["supported_file_types"] = agent
-      .and_then(|a| a["config"]["supported_file_types"].as_array())
-      .map_or(json!([]), |types| json!(types));
-    if let Some(starters) =
-      agent.and_then(|a| a["config"]["question_suggestions"]["starters"].as_object())
-    {
-      let count = starters
-        .get("count")
-        .and_then(Value::as_u64)
-        .unwrap_or(6)
-        .min(8);
-      let enabled = starters.get("enabled") == Some(&Value::Bool(true));
-      let curated = starters.get("mode").and_then(Value::as_str) != Some("knowledge");
-      profile["starter_prompts"] = json!(
-        starters
-          .get("items")
-          .and_then(Value::as_array)
-          .into_iter()
-          .flatten()
-          .filter_map(Value::as_str)
-          .filter(|item| enabled && curated && !item.trim().is_empty())
-          .take(count as usize)
-          .collect::<Vec<_>>()
-      );
-    }
+    add_execution_settings(
+      &mut profile,
+      agent.map(|agent| &agent["config"]).unwrap_or(&Value::Null),
+    );
     Ok(profile)
+  }
+}
+
+fn add_execution_settings(profile: &mut Value, config: &Value) {
+  profile["supported_file_types"] = config["supported_file_types"]
+    .as_array()
+    .map_or(json!([]), |types| json!(types));
+  if let Some(starters) = config["question_suggestions"]["starters"].as_object() {
+    let count = starters
+      .get("count")
+      .and_then(Value::as_u64)
+      .unwrap_or(6)
+      .min(8);
+    let enabled = starters.get("enabled") == Some(&Value::Bool(true));
+    let curated = starters.get("mode").and_then(Value::as_str) != Some("knowledge");
+    profile["starter_prompts"] = json!(
+      starters
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|item| enabled && curated && !item.trim().is_empty())
+        .take(count as usize)
+        .collect::<Vec<_>>()
+    );
   }
 }
 
@@ -399,54 +412,90 @@ async fn settings(
   let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
   let row = lookup(&mut connection, uid, workspace, id).await?;
   drop(connection);
-  let agent = if let Some(native) = row.weknora_agent_id {
+  let (mut agent, token) = if let Some(native) = row.weknora_agent_id {
     let token = owner_token(&state.pg_pool, &client, row.owner).await?;
-    Some(
-      client
-        .workspace_agent(&token, native)
-        .await
-        .map_err(upstream)?
-        .ok_or_else(missing)?,
-    )
+    let agent = client
+      .workspace_agent(&token, native)
+      .await
+      .map_err(upstream)?
+      .ok_or_else(missing)?;
+    (Some(agent), Some(token))
   } else {
-    None
+    (None, None)
   };
   let mut profile = row.profile(uid, agent.as_ref())?;
   if row.uid == uid {
-    let config = agent.as_ref().map(|a| &a["config"]).unwrap_or(&Value::Null);
-    if profile["knowledge_scope"] == "selected" {
-      let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
-        .await
-        .map_err(unavailable)?;
-      let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
-      let available = library::workspace_agent_bases(&mut connection, &session, workspace)
-        .await
-        .map_err(unavailable)?;
-      let selected = config["knowledge_bases"].as_array();
-      profile["knowledge_base_ids"] = json!(
-        available
-          .into_iter()
-          .filter(|(base, native)| selected.is_some_and(
-            |ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())
-          ))
-          .map(|(base, _)| base["id"].clone())
-          .collect::<Vec<_>>()
-      );
+    if let (Some(agent), Some(token)) = (agent.as_mut(), token.as_deref()) {
+      if let Some(id) = agent["config"]["model_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+      {
+        models::restore_choice(&client, token, id, &mut agent["config"], &mut profile).await;
+      }
     }
-    profile["retrieve_kb_only_when_mentioned"] =
-      json!(config["retrieve_kb_only_when_mentioned"] == true);
-    profile["advanced_settings"] = Value::Object(
-      ADVANCED_FIELDS
-        .iter()
-        .filter_map(|&field| {
-          config
-            .get(field)
-            .filter(|value| !value.is_null())
-            .map(|value| (field.to_owned(), value.clone()))
-        })
-        .collect(),
+    let config = agent.as_ref().map(|a| &a["config"]).unwrap_or(&Value::Null);
+    add_editor_settings(
+      &mut profile,
+      config,
+      &auth,
+      &state,
+      &client,
+      uid,
+      workspace,
+      false,
+    )
+    .await?;
+  }
+  settings_response(profile)
+}
+
+async fn add_editor_settings(
+  profile: &mut Value,
+  config: &Value,
+  auth: &Authorization,
+  state: &AppState,
+  client: &Client,
+  uid: i64,
+  workspace: Uuid,
+  shared_builtin: bool,
+) -> actix_web::Result<()> {
+  if profile["knowledge_scope"] == "selected" {
+    let session = library::Session::load_workspaces(client, auth.uuid()?, uid, &auth.token)
+      .await
+      .map_err(unavailable)?;
+    let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
+    let available = library::workspace_agent_bases(&mut connection, &session, workspace)
+      .await
+      .map_err(unavailable)?;
+    let selected = config["knowledge_bases"].as_array();
+    profile["knowledge_base_ids"] = json!(
+      available
+        .into_iter()
+        .filter(|(base, _)| !shared_builtin || base["visibility"] != "private")
+        .filter(|(base, native)| selected.is_some_and(
+          |ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())
+        ))
+        .map(|(base, _)| base["id"].clone())
+        .collect::<Vec<_>>()
     );
   }
+  profile["retrieve_kb_only_when_mentioned"] =
+    json!(config["retrieve_kb_only_when_mentioned"] == true);
+  profile["advanced_settings"] = Value::Object(
+    ADVANCED_FIELDS
+      .iter()
+      .filter_map(|&field| {
+        config
+          .get(field)
+          .filter(|value| !value.is_null())
+          .map(|value| (field.to_owned(), value.clone()))
+      })
+      .collect(),
+  );
+  Ok(())
+}
+
+fn settings_response(profile: Value) -> actix_web::Result<HttpResponse> {
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -489,6 +538,7 @@ async fn type_presets(
 #[derive(Deserialize)]
 struct SettingsOptions {
   sandbox_config_id: Option<Uuid>,
+  visibility: Option<Visibility>,
 }
 
 async fn settings_options(
@@ -501,11 +551,27 @@ async fn settings_options(
   let (workspace, kind) = path.into_inner();
   let uid = workspace_user(&auth, workspace, &state).await?;
   require_editor(&state, uid, workspace).await?;
-  let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
-  let items = client
-    .workspace_agent_options(&token, &kind, query.sandbox_config_id)
-    .await
-    .map_err(upstream)?;
+  let items = if kind == "chat-models" {
+    let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
+    models::choices(
+      &mut connection,
+      workspace,
+      uid,
+      query.visibility.unwrap_or_default(),
+    )
+    .await?
+  } else if kind == "rerank-models" {
+    let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
+    agent_library::rerank_options(&mut connection, &client, workspace)
+      .await
+      .map_err(unavailable)?
+  } else {
+    let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+    client
+      .workspace_agent_options(&token, &kind, query.sandbox_config_id)
+      .await
+      .map_err(upstream)?
+  };
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -855,6 +921,57 @@ async fn save(
   let (workspace, id) = *path;
   let uid = workspace_user(&auth, workspace, &state).await?;
   require_editor(&state, uid, workspace).await?;
+  validate_settings(&body)?;
+  let name = body.name.trim();
+  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
+  lock(&mut tx, id).await?;
+  check_folder(
+    &mut tx,
+    workspace,
+    uid,
+    body.visibility.as_str(),
+    body.folder_id,
+  )
+  .await?;
+  sqlx::query("INSERT INTO af_workspace_agent(id,workspace_id,uid,visibility,name,instructions,folder_id) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
+    .bind(id).bind(workspace).bind(uid).bind(body.visibility.as_str()).bind(name).bind(body.instructions.trim())
+    .bind(body.folder_id)
+    .execute(&mut *tx).await.map_err(unavailable)?;
+  let row = lookup(&mut tx, uid, workspace, id).await?;
+  if row.uid != uid || row.visibility != body.visibility.as_str() {
+    return Err(error::ErrorForbidden("无权修改此智能体"));
+  }
+  let token = owner_token(&mut *tx, &client, row.owner).await?;
+  let mut patch = settings_patch(
+    &mut tx, &auth, &client, uid, workspace, &token, &body, false,
+  )
+  .await?;
+  if let Some(model) = models::selected_choice(&mut tx, workspace, uid, &body).await? {
+    patch["model_id"] = json!(
+      models::bind(
+        &mut tx,
+        &state,
+        &client,
+        &token,
+        workspace,
+        uid,
+        body.visibility,
+        &model
+      )
+      .await?
+    );
+  }
+  if let Some(native) = row.weknora_agent_id {
+    update_native(&client, &token, id, native, &patch).await?;
+  } else {
+    let native = ensure_native(&client, &token, id, &patch).await?;
+    link(&mut tx, id, native).await?;
+  }
+  tx.commit().await.map_err(unavailable)?;
+  Ok(HttpResponse::NoContent().finish())
+}
+
+fn validate_settings(body: &Settings) -> actix_web::Result<()> {
   let name = body.name.trim();
   if name.is_empty()
     || name.chars().count() > 100
@@ -895,29 +1012,39 @@ async fn save(
   {
     return Err(error::ErrorBadRequest("智能体设置无效"));
   }
-  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
-  lock(&mut tx, id).await?;
-  check_folder(
-    &mut tx,
-    workspace,
-    uid,
-    body.visibility.as_str(),
-    body.folder_id,
-  )
-  .await?;
-  sqlx::query("INSERT INTO af_workspace_agent(id,workspace_id,uid,visibility,name,instructions,folder_id) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
-    .bind(id).bind(workspace).bind(uid).bind(body.visibility.as_str()).bind(name).bind(body.instructions.trim())
-    .bind(body.folder_id)
-    .execute(&mut *tx).await.map_err(unavailable)?;
-  let row = lookup(&mut tx, uid, workspace, id).await?;
-  if row.uid != uid || row.visibility != body.visibility.as_str() {
-    return Err(error::ErrorForbidden("无权修改此智能体"));
-  }
-  let knowledge_bases = if let Some(ids) = &body.knowledge_base_ids {
-    let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
+  Ok(())
+}
+
+async fn settings_patch(
+  connection: &mut PgConnection,
+  auth: &Authorization,
+  client: &Client,
+  uid: i64,
+  workspace: Uuid,
+  token: &str,
+  body: &Settings,
+  shared_builtin: bool,
+) -> actix_web::Result<Value> {
+  if let Some(id) = body
+    .advanced_settings
+    .get("rerank_model_id")
+    .and_then(Value::as_str)
+    .filter(|id| !id.is_empty())
+  {
+    let options = agent_library::rerank_options(connection, client, workspace)
       .await
       .map_err(unavailable)?;
-    let available = library::workspace_agent_bases(&mut tx, &session, workspace)
+    if !options.iter().any(|model| model["id"] == id) {
+      return Err(error::ErrorBadRequest(
+        "所选 ReRank 模型已不可用，请重新选择",
+      ));
+    }
+  }
+  let knowledge_bases = if let Some(ids) = &body.knowledge_base_ids {
+    let session = library::Session::load_workspaces(client, auth.uuid()?, uid, &auth.token)
+      .await
+      .map_err(unavailable)?;
+    let available = library::workspace_agent_bases(connection, &session, workspace)
       .await
       .map_err(unavailable)?;
     let native_ids = ids
@@ -925,7 +1052,9 @@ async fn save(
       .map(|id| {
         available
           .iter()
-          .find(|(base, _)| base["id"] == id.to_string())
+          .find(|(base, _)| {
+            base["id"] == id.to_string() && (!shared_builtin || base["visibility"] != "private")
+          })
           .map(|(_, native)| native)
           .ok_or_else(|| error::ErrorForbidden("所选知识库已删除或无权访问，请重新选择"))
       })
@@ -936,10 +1065,9 @@ async fn save(
   } else {
     Value::Null
   };
-  let token = owner_token(&mut *tx, &client, row.owner).await?;
   let mut patch = json!({});
   if let Some(agent_type) = &body.agent_type {
-    let presets = client.agent_type_presets(&token).await.map_err(upstream)?;
+    let presets = client.agent_type_presets(token).await.map_err(upstream)?;
     let preset = presets
       .iter()
       .find(|preset| preset["id"] == agent_type.as_str())
@@ -952,7 +1080,7 @@ async fn save(
     }
     patch["agent_type"] = json!(agent_type);
   }
-  patch["name"] = json!(name);
+  patch["name"] = json!(body.name.trim());
   patch["system_prompt"] = json!(body.instructions.trim());
   for (field, value) in [
     (
@@ -979,14 +1107,7 @@ async fn save(
     .as_object_mut()
     .unwrap()
     .extend(body.advanced_settings.clone());
-  if let Some(native) = row.weknora_agent_id {
-    update_native(&client, &token, id, native, &patch).await?;
-  } else {
-    let native = ensure_native(&client, &token, id, &patch).await?;
-    link(&mut tx, id, native).await?;
-  }
-  tx.commit().await.map_err(unavailable)?;
-  Ok(HttpResponse::NoContent().finish())
+  Ok(patch)
 }
 
 async fn delete(
@@ -1040,6 +1161,7 @@ async fn delete(
 async fn start(
   auth: Authorization,
   path: web::Path<(Uuid, String, Uuid)>,
+  query: web::Query<builtin::ScopeQuery>,
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
@@ -1048,22 +1170,18 @@ async fn start(
   let agent = if let Ok(id) = Uuid::parse_str(&id) {
     resolve(&state, &client, uid, workspace, id, true).await?.0
   } else {
-    let selection = Selection {
-      id,
-      source_tenant_id: None,
-    };
-    if !selection.id.starts_with("builtin-") || !selection.valid() {
-      return Err(missing());
-    }
+    let selection = builtin::selection(id)?;
     let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
-    let native = client
-      .selected_agent(&token, &selection)
-      .await
-      .map_err(upstream)?;
-    if native["id"] != selection.id || native["is_builtin"] != true {
-      return Err(missing());
-    }
-    metadata(&native, None).map_err(unavailable)?
+    let native = builtin::native(&client, &token, &selection).await?;
+    builtin::effective(
+      &state,
+      workspace,
+      (!query.shared()).then_some(uid),
+      query.shared(),
+      native,
+    )
+    .await?
+    .0
   };
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   let row = create_on(

@@ -220,6 +220,32 @@ pub(crate) async fn tenant_login(client: &Client, state: &Value) -> Result<Value
   Ok(login)
 }
 
+pub(crate) async fn model_options(
+  client: &Client,
+  state: &Value,
+  wid: &str,
+  kind: Option<&str>,
+) -> Result<Vec<Value>> {
+  let login = tenant_login(client, state).await?;
+  let response = sync::admin(client, &login, "models", Method::GET, None).await?;
+  Ok(
+    array(&response["data"])?
+      .iter()
+      .filter(|item| kind.is_none_or(|kind| item["type"] == kind))
+      .filter(|item| {
+        models::visible(item, wid, state) && item["status"].as_str().unwrap_or("active") == "active"
+      })
+      .map(|item| {
+        let name = item["display_name"]
+          .as_str()
+          .filter(|name| !name.is_empty())
+          .or(item["name"].as_str());
+        json!({"id":item["id"],"name":name,"type":item["type"]})
+      })
+      .collect(),
+  )
+}
+
 async fn catalog(
   client: &Client,
   state: &Value,
@@ -227,9 +253,11 @@ async fn catalog(
   kind: &str,
   bound_storage: &str,
 ) -> Result<Value> {
+  if kind == "models" {
+    return Ok(json!({"options":model_options(client, state, wid, None).await?}));
+  }
   let login = tenant_login(client, state).await?;
   let path = match kind {
-    "models" => "models",
     "storage" => "storage-backends",
     "parsers" => "system/parser-engines",
     "graph" => "system/info",
@@ -244,8 +272,6 @@ async fn catalog(
   let mut options = Vec::new();
   for item in array(&response["data"])? {
     match kind {
-      "models" if models::visible(item,wid,state) && item["status"].as_str().unwrap_or("active") == "active" =>
-        options.push(json!({"id":item["id"],"name":item["display_name"].as_str().filter(|n| !n.is_empty()).or(item["name"].as_str()),"type":item["type"]})),
       "image" => options.push(json!({"id":item["id"],"name":item["name"],"fields":item["fields"]})),
       "parsers" if item["Available"] == true =>
         options.push(json!({"id":item["Name"],"file_types":item["FileTypes"]})),

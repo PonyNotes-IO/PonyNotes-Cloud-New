@@ -3,7 +3,7 @@ use crate::{library, managed, optional_array, references::Catalog, text, Client}
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
@@ -220,6 +220,15 @@ pub(crate) fn retain_grant(catalog: &mut Catalog, allowed: &BTreeMap<String, Val
   });
 }
 
+pub async fn rerank_options(
+  connection: &mut PgConnection,
+  client: &Client,
+  wid: Uuid,
+) -> Result<Vec<Value>> {
+  let (state, _) = library::load(connection, false).await?;
+  crate::base_settings::model_options(client, &state, &wid.to_string(), Some("Rerank")).await
+}
+
 pub async fn execute(
   pool: &PgPool,
   client: &Client,
@@ -229,21 +238,58 @@ pub async fn execute(
   allowed: &BTreeMap<String, Value>,
   name: &str,
   args: &Value,
+  rerank_model_id: Option<Uuid>,
 ) -> Result<Value> {
   let (state, config) = library::load(&mut *pool.acquire().await?, false).await?;
   let mut catalog = catalog_with_state(client, session, token, wid, &state, &config).await?;
   retain_grant(&mut catalog, allowed);
-  execute_with_state(client, &catalog, wid, &state, &config, name, args).await
+  let workspace = wid.to_string();
+  let rerank_model_id = match rerank_model_id {
+    Some(id)
+      if name == "search_library"
+        && catalog
+          .sources
+          .values()
+          .any(|source| source["workspace_id"] == workspace) =>
+    {
+      let id = id.to_string();
+      crate::base_settings::model_options(client, &state, &workspace, Some("Rerank"))
+        .await?
+        .iter()
+        .any(|model| model["id"] == id)
+        .then_some(id)
+    },
+    _ => None,
+  };
+  match rerank_model_id {
+    Some(id) => {
+      execute_with_rerank(client, &catalog, wid, &state, &config, name, args, Some(&id)).await
+    },
+    None => execute_with_state(client, &catalog, wid, &state, &config, name, args).await,
+  }
 }
 
 pub(crate) async fn execute_with_state(
   client: &Client,
   catalog: &Catalog,
-  _wid: Uuid,
+  workspace: Uuid,
   state: &Value,
   config: &Value,
   name: &str,
   args: &Value,
+) -> Result<Value> {
+  execute_with_rerank(client, catalog, workspace, state, config, name, args, None).await
+}
+
+pub(crate) async fn execute_with_rerank(
+  client: &Client,
+  catalog: &Catalog,
+  workspace: Uuid,
+  state: &Value,
+  config: &Value,
+  name: &str,
+  args: &Value,
+  rerank_model_id: Option<&str>,
 ) -> Result<Value> {
   library::require(args.is_object(), 400)?;
   let sources = catalog
@@ -321,6 +367,7 @@ pub(crate) async fn execute_with_state(
       .push(id);
   }
   let mut hits = vec![];
+  let workspace = workspace.to_string();
   for (bid, ids) in bases {
     let wid = text(sources[&ids[0].to_owned()], "workspace_id")?;
     let kb = if bid == wid {
@@ -328,12 +375,15 @@ pub(crate) async fn execute_with_state(
     } else {
       bid
     };
+    let binding = &config[if bid == wid { "workspaces" } else { "bases" }][bid]["model_bindings"];
+    // Explicit references may include another workspace's libraries.
+    let override_binding = rerank_model_id
+      .filter(|_| wid == workspace)
+      .map(|id| json!({"rerank_model_id":id,"rerank_top_k":binding["rerank_top_k"]}));
     // WeKnora accepts at most 20 document filters per hybrid-search request.
     for ids in ids.chunks(20) {
-      let mut request = crate::models::search_request(
-        query,
-        &config[if bid == wid { "workspaces" } else { "bases" }][bid]["model_bindings"],
-      );
+      let mut request =
+        crate::models::search_request(query, override_binding.as_ref().unwrap_or(binding));
       request["knowledge_ids"] = json!(ids);
       request["skip_context_enrichment"] = json!(true);
       let result = client

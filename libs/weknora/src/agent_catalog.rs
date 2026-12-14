@@ -112,7 +112,7 @@ fn suggestion_count(config: &Value) -> Option<u64> {
   }
 }
 
-fn merge_workspace_agent_config(
+pub fn merge_workspace_agent_config(
   config: &mut serde_json::Map<String, Value>,
   mut fields: serde_json::Map<String, Value>,
 ) {
@@ -213,7 +213,13 @@ impl Client {
     }
     for row in array(rows)? {
       let item = match kind {
-        "models" if row["status"].as_str().unwrap_or("active") == "active" => {
+        "models"
+          if row["status"].as_str().unwrap_or("active") == "active"
+            && !row["description"]
+              .as_str()
+              .unwrap_or("")
+              .starts_with("PonyNotes knowledge chat agent ") =>
+        {
           json!({"id":row["id"],"name":row["display_name"].as_str().filter(|n| !n.is_empty()).or(row["name"].as_str()),"type":row["type"]})
         },
         "web" => json!({"id":row["id"],"name":row["name"]}),

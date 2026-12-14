@@ -139,6 +139,7 @@ async fn library_file(
     &catalog.sources,
     "read_library_document",
     &json!({"document_id":id,"page":page}),
+    None,
   )
   .await
   .map_err(|error| match library::status(&error) {
@@ -155,6 +156,7 @@ async fn library_file(
 pub(super) async fn agent_catalog(
   auth: Authorization,
   workspace: web::Path<Uuid>,
+  query: web::Query<super::workspace_agents::builtin::ScopeQuery>,
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
@@ -178,6 +180,15 @@ pub(super) async fn agent_catalog(
     .agent_catalog(&scope.token, &internal_ids)
     .await
     .map_err(unavailable)?;
+  super::workspace_agents::builtin::apply_catalog(
+    &state,
+    &client,
+    &scope.token,
+    *workspace,
+    (!query.shared()).then_some(uid),
+    &mut items,
+  )
+  .await?;
   items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace).await?);
   Ok(
     HttpResponse::Ok()
@@ -1171,6 +1182,13 @@ struct Send {
   note_search_status: String,
 }
 
+#[derive(Deserialize)]
+struct SendRequest {
+  #[serde(flatten)]
+  message: Send,
+  builtin_scope: Option<ConversationVisibility>,
+}
+
 fn default_mode() -> String {
   "smart-reasoning".into()
 }
@@ -1340,9 +1358,12 @@ async fn send(
   path: Document,
   state: web::Data<AppState>,
   client: web::Data<Client>,
-  payload: web::Json<Send>,
+  request: web::Json<SendRequest>,
 ) -> actix_web::Result<HttpResponse> {
-  let mut payload = payload.into_inner();
+  let SendRequest {
+    message: mut payload,
+    builtin_scope,
+  } = request.into_inner();
   validate(&payload)?;
   let mut ctx = context(&auth, &path, &state, &client).await?;
   let selection = payload.agent.clone().unwrap_or_else(|| Selection {
@@ -1352,8 +1373,8 @@ async fn send(
   let shared_agent = selection.source_tenant_id.is_some();
   validate_model_scope(&ctx, &payload.model, shared_agent)?;
   let mapped_id = workspace_agent_id(&selection);
-  let (selected_agent, mut preset) = if let Some(id) = mapped_id {
-    super::workspace_agents::resolve(
+  let (selected_agent, mut preset, managed_settings) = if let Some(id) = mapped_id {
+    let (profile, preset) = super::workspace_agents::resolve(
       &state,
       &client,
       ctx.uid,
@@ -1361,7 +1382,8 @@ async fn send(
       id,
       ctx.independent && !ctx.shared,
     )
-    .await?
+    .await?;
+    (profile, preset, true)
   } else {
     if let Ok(id) = Uuid::parse_str(&selection.id) {
       let mapped: bool = sqlx::query_scalar(
@@ -1379,15 +1401,28 @@ async fn send(
       .selected_agent(&ctx.scope.token, &selection)
       .await
       .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
-    (
-      agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?,
-      preset,
-    )
+    if !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id {
+      let force_shared = builtin_scope == Some(ConversationVisibility::Shared);
+      super::workspace_agents::builtin::effective(
+        &state,
+        ctx.workspace,
+        (ctx.independent && !ctx.shared && !force_shared).then_some(ctx.uid),
+        force_shared,
+        preset,
+      )
+      .await?
+    } else {
+      (
+        agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?,
+        preset,
+        false,
+      )
+    }
   };
   if selected_agent["mode"] != payload.mode {
     return Err(error::ErrorBadRequest("智能体模式已变化，请重新选择"));
   }
-  if mapped_id.is_some() {
+  if managed_settings {
     payload.web_search &= selected_agent["web_search"] == true;
     for file in &payload.attachments {
       let name = file["file_name"].as_str().unwrap_or("");
@@ -1437,12 +1472,14 @@ async fn send(
   // Explicit references override the preset; implicit retrieval keeps its configured scope.
   library_sources.retain(|_, source| {
     !shared_agent
-      && (mapped_id.is_none() || source["workspace_id"] == workspace)
+      && (!managed_settings || source["workspace_id"] == workspace)
       && preset["config"]["retrieve_kb_only_when_mentioned"] != true
       && ponynotes_weknora::agent_catalog::permits_document(
         &preset["config"],
         source,
-        mapped_id.and_then(|_| source["native_base_id"].as_str()),
+        source["native_base_id"]
+          .as_str()
+          .filter(|_| managed_settings),
       )
   });
   if !payload.references.is_empty() {
@@ -1450,7 +1487,7 @@ async fn send(
     let mut selected = catalog
       .resolve(&payload.references, true)
       .map_err(|_| error::ErrorForbidden("引用已删除或无权访问，请重新选择"))?;
-    if mapped_id.is_some() {
+    if managed_settings {
       let allowed_type = |source: &Value| {
         source["file_type"].as_str().is_none_or(|kind| {
           kind.is_empty()
@@ -1510,6 +1547,11 @@ async fn send(
     ctx.scope.documents.extend(selected);
   }
   library_sources.retain(|_, source| source["library_id"].is_string());
+  // Library models are resolved by the knowledge service tenant during search.
+  let rerank_model_id = preset["config"]["rerank_model_id"]
+    .as_str()
+    .filter(|_| managed_settings)
+    .and_then(|id| Uuid::parse_str(id).ok());
   if (payload.mode == "quick-answer" || shared_agent) && !library_sources.is_empty() {
     let session = library::Session::authenticate(&client, auth.uuid()?, ctx.uid, &auth.token)
       .await
@@ -1524,6 +1566,7 @@ async fn send(
       &library_sources,
       "search_library",
       &json!({"query":payload.query.chars().take(2000).collect::<String>()}),
+      rerank_model_id,
     )
     .await
     .map_err(unavailable)?;
@@ -1662,7 +1705,8 @@ async fn send(
     super::revoke_conversation_model(&state, previous, ctx.workspace, ctx.document).await?;
   }
   if let Some(token) = &note_channel {
-    super::note_tools::bind_library(&state, token, &auth, &library_sources).await?;
+    super::note_tools::bind_library(&state, token, &auth, &library_sources, rerank_model_id)
+      .await?;
   }
   let agent_id = if shared_agent {
     // Let the engine resolve the verified share, including its private prompt,
@@ -1805,7 +1849,7 @@ async fn send(
     } else {
       None
     };
-    if mapped_id.is_some() {
+    if managed_settings {
       let own_engine = !ctx.shared && selected_agent["can_edit"] == true;
       preset["config"]["sandbox_config_id"] = json!("");
       let config = &mut preset["config"];
@@ -1848,7 +1892,7 @@ async fn send(
       )
       .await
       .map_err(unavailable)?;
-    if mapped_id.is_some() && payload.mode == "smart-reasoning" {
+    if managed_settings && payload.mode == "smart-reasoning" {
       let settings = &preset["config"];
       match settings["skills_selection_mode"].as_str() {
         Some("all" | "none") => {
@@ -1865,7 +1909,7 @@ async fn send(
         _ => {},
       }
     }
-    if mapped_id.is_some()
+    if managed_settings
       && preset["config"]["supported_file_types"]
         .as_array()
         .is_some_and(|types| !types.is_empty())

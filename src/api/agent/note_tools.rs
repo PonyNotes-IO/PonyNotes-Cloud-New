@@ -69,9 +69,15 @@ pub(super) async fn bind_library(
   token: &str,
   auth: &Authorization,
   sources: &BTreeMap<String, Value>,
+  rerank_model_id: Option<Uuid>,
 ) -> actix_web::Result<()> {
   let mut value = record(state, token).await?;
-  value["library_access"] = json!({"uuid":auth.uuid()?,"token":auth.token,"sources":sources});
+  value["library_access"] = json!({
+    "uuid": auth.uuid()?,
+    "token": auth.token,
+    "sources": sources,
+    "rerank_model_id": rerank_model_id,
+  });
   let _: () = state
     .redis_connection_manager
     .clone()
@@ -349,10 +355,11 @@ pub(super) async fn rpc(
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
         let cloud_token=access["token"].as_str().ok_or_else(||unavailable("missing library authorization"))?;
         let sources:BTreeMap<String,Value>=serde_json::from_value(access["sources"].clone()).map_err(unavailable)?;
+        let rerank_model_id=access["rerank_model_id"].as_str().and_then(|id|Uuid::parse_str(id).ok());
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("知识库权限已失效"))?;
         let output=async {
           let session=library::Session::authenticate(&client,uuid,uid,cloud_token).await?;
-          agent_library::execute(&state.pg_pool,&client,&session,cloud_token,wid,&sources,name,&args).await
+          agent_library::execute(&state.pg_pool,&client,&session,cloud_token,wid,&sources,name,&args,rerank_model_id).await
         }.await;
         match output {
           Ok(data)=>json!({"content":[{"type":"text","text":data.to_string()}]}),

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const WORKSPACE_MODEL: &str = "m.workspace_id=$1 AND m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL";
 
-pub(crate) async fn options(
+pub async fn options(
   db: &mut PgConnection,
   workspace: &str,
   uid: i64,
