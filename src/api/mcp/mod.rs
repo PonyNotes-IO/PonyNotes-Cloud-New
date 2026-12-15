@@ -1,3 +1,4 @@
+mod discovery;
 mod oauth;
 mod tools;
 
@@ -11,6 +12,8 @@ const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
 const VERSIONS: [&str; 4] = [MODERN, LEGACY, "2025-06-18", "2025-03-26"];
 
+pub use discovery::routes as discovery_routes;
+
 fn unavailable() -> actix_web::Error {
   actix_web::error::ErrorServiceUnavailable("连接器暂时不可用")
 }
@@ -20,6 +23,8 @@ pub fn scope() -> Scope {
     .app_data(web::Data::new(oauth::Settings(oauth::Client::configured())))
     .app_data(web::JsonConfig::default().limit(32 * 1024))
     .route("", web::post().to(rpc))
+    .route("", web::get().to(get))
+    .route("/oauth/register", web::post().to(oauth::register))
     .route("/oauth/authorize", web::get().to(oauth::authorize))
     .route("/oauth/consent", web::post().to(oauth::consent))
     .route("/oauth/token", web::post().to(oauth::token))
@@ -73,20 +78,13 @@ async fn rpc(
       return Ok(HttpResponse::Forbidden().finish());
     }
   }
-  let client = settings.0.as_ref().ok_or_else(unavailable)?;
-  let token = header(&req, "Authorization")
-    .and_then(|v| v.strip_prefix("Bearer "))
-    .filter(|t| t.starts_with("pnwb_access_") && t.len() == 55);
+  let token = header(&req, "Authorization").and_then(|v| v.strip_prefix("Bearer "));
   let user = match token {
-    Some(t) => oauth::access_user(&pool, t, client).await?,
+    Some(t) => oauth::access_user(&pool, t, settings.0.as_ref()).await?,
     None => None,
   };
   let Some(user) = user else {
-    return Ok(
-      HttpResponse::Unauthorized()
-        .insert_header(("WWW-Authenticate", "Bearer realm=\"PonyNotes MCP\""))
-        .finish(),
-    );
+    return Ok(unauthorized());
   };
   let id = &body["id"];
   if body["jsonrpc"] != "2.0"
@@ -164,4 +162,31 @@ async fn rpc(
     }
   }
   Ok(reply(StatusCode::OK, id, "result", result))
+}
+
+fn unauthorized() -> HttpResponse {
+  HttpResponse::Unauthorized()
+    .insert_header(("WWW-Authenticate", discovery::challenge()))
+    .insert_header(("Cache-Control", "no-store"))
+    .finish()
+}
+
+async fn get(
+  req: HttpRequest,
+  pool: web::Data<PgPool>,
+  settings: web::Data<oauth::Settings>,
+) -> Result<HttpResponse> {
+  if let Some(token) = header(&req, "Authorization").and_then(|v| v.strip_prefix("Bearer ")) {
+    if oauth::access_user(&pool, token, settings.0.as_ref())
+      .await?
+      .is_some()
+    {
+      return Ok(
+        HttpResponse::MethodNotAllowed()
+          .insert_header(("Allow", "POST"))
+          .finish(),
+      );
+    }
+  }
+  Ok(unauthorized())
 }
