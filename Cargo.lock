@@ -691,6 +691,7 @@ dependencies = [
  "shared-entity",
  "snowflake",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.26.2",

@@ -198,6 +198,10 @@ pub fn agent_scope() -> Scope {
         .route(web::post().to(note_tools::rpc)),
     )
     .route(
+      "/conversations/{workspace_id}/artifacts",
+      web::get().to(conversations::list_artifacts),
+    )
+    .route(
       "/conversations/{workspace_id}/agents",
       web::get().to(conversations::agent_catalog),
     )

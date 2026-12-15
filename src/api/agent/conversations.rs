@@ -1,5 +1,7 @@
 //! Cloud owns identity, note scope and billing; WeKnora owns the agent loop.
 use super::issue_session_token;
+mod artifacts;
+pub(super) use artifacts::list_artifacts;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use access_control::act::Action;
 use actix_web::{FromRequest, HttpRequest, HttpResponse, Scope, error, web};
@@ -487,6 +489,7 @@ pub fn scope() -> Scope {
       web::get().to(conversation_reference_file),
     )
     .route("/artifacts", web::post().to(save_cloud_artifact))
+    .route("/messages/{message_id}/artifacts/sync", web::post().to(artifacts::retry))
     .route(
       "/messages/{message_id}/artifacts/{index}",
       web::get().to(download_artifact),
@@ -1056,6 +1059,7 @@ struct CloudArtifact {
   file_name: String,
   file_size: u64,
   cloud_url: String,
+  created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 async fn save_cloud_artifact(
@@ -1082,19 +1086,34 @@ async fn save_cloud_artifact(
     || !url.username().is_empty()
     || url.password().is_some()
     || url.query().is_some()
+    || url.fragment().is_some()
   {
     return Err(error::ErrorBadRequest("产物元数据无效"));
   }
   let key = format!("{}/{}", body.message_id, body.index);
-  let file = json!({"message_id":body.message_id,"index":body.index,"file_name":body.file_name,"file_size":body.file_size,"cloud_url":body.cloud_url});
-  sqlx::query("UPDATE af_agent_conversations SET artifacts=jsonb_set(artifacts,ARRAY[$4]::text[],$5,true) WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
+  let blob = url.path().rsplit('/').next().unwrap_or_default();
+  let suffix = url.path().strip_prefix(&prefix).unwrap_or_default();
+  if !suffix.is_empty() && !suffix.strip_prefix('.').is_some_and(artifacts::valid_extension) {
+    return Err(error::ErrorBadRequest("产物地址无效"));
+  }
+  let metadata = state.upload_storage().get_blob_metadata(&workspace, blob).await?;
+  if metadata.file_size != body.file_size as i64 {
+    return Err(error::ErrorBadRequest("产物大小不一致"));
+  }
+  let file = json!({
+    "author_id": auth.uuid()?, "created_at": body.created_at.unwrap_or(metadata.modified_at),
+    "message_id": body.message_id, "index": body.index, "file_name": body.file_name,
+    "file_size": metadata.file_size, "cloud_url": body.cloud_url
+  });
+  sqlx::query("UPDATE af_agent_conversations SET artifacts=jsonb_set(artifacts,ARRAY[$4]::text[],$5,true)
+    WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3 AND NOT artifacts ? $4")
     .bind(access.owner_uid).bind(workspace).bind(conversation).bind(key).bind(file).execute(&state.pg_pool).await.map_err(unavailable)?;
   Ok(HttpResponse::NoContent().finish())
 }
 
 fn public_artifacts(files: &[Value]) -> Vec<Value> {
   files.iter().enumerate().filter(|(_, file)| file["deleted_at"].is_null()).map(|(index, file)| {
-    json!({"index":index,"file_name":file["file_name"],"file_size":file["file_size"],"file_type":file["file_type"],"handle":file["handle"]})
+    json!({"index":index,"file_name":file["file_name"],"file_size":file["file_size"],"file_type":file["file_type"],"handle":file["handle"],"created_at":file["created_at"]})
   }).collect()
 }
 
@@ -2076,6 +2095,7 @@ async fn send(
   ctx.scope.documents.extend(local_note_sources);
   Ok(stream_response(
     upstream,
+    ctx.shared.then(|| (artifacts::SharedRun::new(state, client, &ctx, &record),None)),
     json!({"response_type":"scope","data":{"sources":ctx.scope.documents,
       "attachments":payload.attachments.iter().zip(&attachment_ids).map(|(file,id)|{
         let document = parsed.iter().find(|document| document["id"] == json!(id));
@@ -2092,19 +2112,17 @@ async fn send(
   ))
 }
 
-fn stream_response(upstream: reqwest::Response, metadata: Value) -> HttpResponse {
+fn stream_response(upstream: reqwest::Response, shared: Option<(artifacts::SharedRun,Option<Uuid>)>, metadata: Value) -> HttpResponse {
   let first = web::Bytes::from(format!("data: {metadata}\n\n"));
-  HttpResponse::Ok()
-    .content_type("text/event-stream")
+  let mut response = HttpResponse::Ok();
+  response.content_type("text/event-stream")
     .insert_header(("Cache-Control", "no-store"))
-    .insert_header(("X-Accel-Buffering", "no"))
-    .streaming(
-      stream::once(async move { Ok::<_, actix_web::Error>(first) }).chain(
-        upstream
-          .bytes_stream()
-          .map(|chunk| chunk.map_err(unavailable)),
-      ),
-    )
+    .insert_header(("X-Accel-Buffering", "no"));
+  let head = stream::once(async move { Ok::<_, actix_web::Error>(first) });
+  if let Some((run, message)) = shared {
+    return response.streaming(head.chain(run.forward(upstream, message)));
+  }
+  response.streaming(head.chain(upstream.bytes_stream().map(|chunk| chunk.map_err(unavailable))))
 }
 
 async fn stop(
@@ -2303,6 +2321,7 @@ async fn resume(
     .map_err(unavailable)?;
   Ok(stream_response(
     upstream,
+    ctx.shared.then(|| (artifacts::SharedRun::new(state, client, &ctx, &record),Some(query.message_id))),
     json!({"response_type":"scope","data":{"sources":ctx.scope.documents}}),
   ))
 }

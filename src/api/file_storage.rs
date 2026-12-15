@@ -296,6 +296,44 @@ async fn complete_upload_handler(
   Ok(AppResponse::Ok().into())
 }
 
+// Serialize artifact writes across the owner's workspaces until the blob is counted.
+pub(crate) async fn artifact_quota(
+  state: &AppState,
+  uid: i64,
+  path: &BlobPathV0,
+  size: usize,
+) -> actix_web::Result<(sqlx::Transaction<'static, sqlx::Postgres>, bool)> {
+  let owner = super::ai::resource_owner_uid(state, uid, Some(&path.workspace_id.to_string())).await?;
+  let plan = get_user_resource_limit_status(&state.pg_pool, owner).await?;
+  let mut tx = state.pg_pool.begin().await.map_err(actix_web::error::ErrorInternalServerError)?;
+  sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('agent-storage:' || $1::text,0))")
+    .bind(owner.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+  let existing: Option<i64> = sqlx::query_scalar(
+    "SELECT file_size FROM af_blob_metadata WHERE workspace_id=$1 AND file_id=$2 AND deleted_at IS NULL")
+    .bind(path.workspace_id)
+    .bind(&path.file_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+  if let Some(bytes) = existing {
+    if bytes != size as i64 {
+      return Err(actix_web::error::ErrorConflict("产物大小不一致"));
+    }
+    return Ok((tx, true));
+  }
+  if size > PlanLimits::from_plan_code(&plan.plan_code).single_upload_limit as usize {
+    return Err(actix_web::error::ErrorPayloadTooLarge("超出工作区主人的单文件上传上限"));
+  }
+  let usage = get_user_total_usage_bytes(&mut *tx, owner).await?;
+  if usage + size as i64 > (plan.storage_limit_mb * 1024.0 * 1024.0) as i64 {
+    return Err(actix_web::error::ErrorPayloadTooLarge("工作区主人的云空间不足，请清理空间或升级订阅"));
+  }
+  Ok((tx, false))
+}
+
 #[instrument(skip(state, payload, req), err)]
 async fn put_blob_handler(
   user_uuid: UserUuid,
@@ -307,7 +345,7 @@ async fn put_blob_handler(
   req: HttpRequest,
 ) -> Result<JsonAppResponse<()>> {
   let path = path.into_inner();
-  crate::api::agent::authorize_artifact_blob(&state, &req, path.workspace_id, &path.file_id).await?;
+  let artifact = crate::api::agent::authorize_artifact_blob(&state, &req, path.workspace_id, &path.file_id).await?;
   let uid = state.user_cache.get_user_uid(&user_uuid).await?;
   let workspace_id = path.workspace_id;
   state
@@ -316,8 +354,12 @@ async fn put_blob_handler(
     .await?;
 
   let content_length = content_length.into_inner().into_inner();
-  // 云空间容量检查
-  check_user_storage_limit(&state.pg_pool, uid, content_length as i64).await?;
+  let _quota = if artifact {
+    Some(artifact_quota(&state, uid, &path, content_length).await?.0)
+  } else {
+    check_user_storage_limit(&state.pg_pool, uid, content_length as i64).await?;
+    None
+  };
 
   let content_type = content_type.into_inner().to_string();
   let content = {
@@ -782,9 +824,9 @@ async fn put_blob_handler_v1(
 
 /// Use [BlobPathV0] when get/put object by single part
 #[derive(Deserialize, Debug, Clone)]
-struct BlobPathV0 {
-  workspace_id: Uuid,
-  file_id: String,
+pub(crate) struct BlobPathV0 {
+  pub(crate) workspace_id: Uuid,
+  pub(crate) file_id: String,
 }
 
 impl BlobKey for BlobPathV0 {
