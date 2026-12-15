@@ -113,7 +113,7 @@ pub(crate) fn visible(model: &Value, wid: &str, state: &Value) -> bool {
     return false;
   }
   let description = model["description"].as_str().unwrap_or("");
-  if description.starts_with("PonyNotes knowledge chat ") {
+  if runtime_model(model) || description.starts_with("PonyNotes knowledge chat ") {
     return false;
   }
   let managed = description.starts_with("PonyNotes library model ")
@@ -720,6 +720,12 @@ pub(crate) fn search_request(query: &str, binding: &Value) -> Value {
       json!({"enabled":true,"model_id":id,"top_k":binding["rerank_top_k"].as_u64().unwrap_or(10)});
   }
   body
+}
+
+pub(crate) fn runtime_model(model: &Value) -> bool {
+  let description = model["description"].as_str().unwrap_or_default();
+  description.starts_with("PonyNotes conversation:")
+    || description.starts_with("PonyNotes automation:")
 }
 
 #[cfg(test)]

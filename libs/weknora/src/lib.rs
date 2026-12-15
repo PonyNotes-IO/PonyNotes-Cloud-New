@@ -11,6 +11,8 @@ pub mod data_source;
 mod document_actions;
 pub mod embedding;
 mod gallery;
+mod identity;
+pub use identity::SessionAuth;
 pub mod knowledge_chat;
 pub mod library;
 mod models;
@@ -36,6 +38,7 @@ pub fn enabled() -> bool {
 
 #[derive(Clone)]
 pub struct Client {
+  external: Option<std::sync::Arc<identity::ExternalConfig>>,
   wiki_db: Option<sqlx::PgPool>,
   http: HttpClient,
   base: String,
@@ -44,11 +47,9 @@ pub struct Client {
 }
 
 impl Client {
-  pub async fn agent_file(&self, token: &str, path: &str) -> Result<reqwest::Response> {
+  pub async fn agent_file(&self, auth: SessionAuth<'_>, path: &str) -> Result<reqwest::Response> {
     let response = self
-      .http
-      .get(self.base.clone() + path)
-      .bearer_auth(token)
+      .session_http(auth, Method::GET, &(self.base.clone() + path))?
       .timeout(Duration::from_secs(600))
       .send()
       .await
@@ -77,15 +78,13 @@ impl Client {
 
   pub async fn agent_stream(
     &self,
-    token: &str,
+    auth: SessionAuth<'_>,
     path: &str,
     method: Method,
     payload: Option<&Value>,
   ) -> Result<reqwest::Response> {
     let mut request = self
-      .http
-      .request(method, self.base.clone() + path)
-      .bearer_auth(token)
+      .session_http(auth, method, &(self.base.clone() + path))?
       .timeout(Duration::from_secs(600));
     if let Some(payload) = payload {
       request = request.json(payload);
@@ -120,6 +119,7 @@ impl Client {
         .unwrap_or_else(|_| "http://ponynotes-weknora-api:8080/api/v1/".into()),
       std::env::var("PONYNOTES_WEKNORA_CLOUD_URL").unwrap_or_else(|_| "http://nginx".into()),
     )?;
+    client.external = identity::ExternalConfig::load()?.map(std::sync::Arc::new);
     client.ollama = std::env::var("PONYNOTES_WEKNORA_OLLAMA_URL")
       .unwrap_or_else(|_| "http://host.docker.internal:11434".into());
     if let Some(url) = std::env::var_os("PONYNOTES_WIKI_DATABASE_URL") {
@@ -138,6 +138,7 @@ impl Client {
 
   pub fn new(base: String, cloud: String) -> Result<Self> {
     Ok(Self {
+      external: None,
       wiki_db: None,
       http: HttpClient::builder()
         .timeout(Duration::from_secs(90))
@@ -157,9 +158,18 @@ impl Client {
     payload: Option<&Value>,
   ) -> Result<Value> {
     let mut request = self.http.request(method, url);
-    if let Some((header, value)) = auth {
-      request = request.header(header, value);
+    match auth {
+      Some(("X-API-Key", key)) => request = request.headers(self.api_headers(key)?),
+      Some((header, value)) => request = request.header(header, value),
+      None => {},
     }
+    Self::send_json(request, payload).await
+  }
+
+  async fn send_json(
+    mut request: reqwest::RequestBuilder,
+    payload: Option<&Value>,
+  ) -> Result<Value> {
     if let Some(payload) = payload {
       request = request.json(payload);
     }
@@ -220,7 +230,7 @@ impl Client {
     let response = self
       .http
       .post(self.base.clone() + path)
-      .header("X-API-Key", key)
+      .headers(self.api_headers(key)?)
       .header("X-PonyNotes-Audit-Actor", actor.to_string())
       .json(&json!({}))
       .send()

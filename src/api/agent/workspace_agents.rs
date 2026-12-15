@@ -50,18 +50,35 @@ struct Mapping {
   name: String,
   instructions: String,
   weknora_agent_id: Option<Uuid>,
+  service_agent_id: Option<Uuid>,
   folder_id: Option<Uuid>,
 }
 
 const VISIBLE: &str =
   "SELECT a.id,a.uid,u.uuid AS owner,u.name AS creator_name,u.metadata->>'icon_url' AS creator_avatar_url,
-          a.visibility,a.name,a.instructions,a.weknora_agent_id,a.folder_id
+          a.visibility,a.name,a.instructions,a.weknora_agent_id,a.service_agent_id,a.folder_id
    FROM af_workspace_agent a JOIN af_user u ON u.uid=a.uid
    WHERE a.workspace_id=$2 AND a.deleted_at IS NULL AND (a.uid=$1 OR a.visibility='shared')
    AND EXISTS(SELECT 1 FROM af_workspace_member WHERE uid=$1 AND workspace_id=$2)
    AND EXISTS(SELECT 1 FROM af_workspace_member WHERE uid=a.uid AND workspace_id=$2)";
 
 impl Mapping {
+  fn native_id(&self) -> Option<Uuid> {
+    self.service_agent_id.or(self.weknora_agent_id)
+  }
+
+  fn legacy_owner(&self) -> Option<Uuid> {
+    (self.service_agent_id.is_none() && self.weknora_agent_id.is_some()).then_some(self.owner)
+  }
+
+  fn marker(&self, workspace: Uuid) -> Uuid {
+    if self.legacy_owner().is_some() {
+      self.id
+    } else {
+      ponynotes_weknora::agent_catalog::service_template_marker(self.id, self.owner, workspace)
+    }
+  }
+
   fn profile(&self, uid: i64, agent: Option<&Value>) -> actix_web::Result<Value> {
     let mut profile = if let Some(agent) = agent {
       metadata(agent, None).map_err(unavailable)?
@@ -138,6 +155,29 @@ async fn owner_token<'a>(
   client.agent_login(&account).await.map_err(unavailable)
 }
 
+async fn template_token<'a>(
+  executor: impl sqlx::PgExecutor<'a>,
+  client: &Client,
+  legacy_owner: Option<Uuid>,
+) -> actix_web::Result<String> {
+  if let Some(owner) = legacy_owner {
+    return owner_token(executor, client, owner).await;
+  }
+  if !ponynotes_weknora::enabled() {
+    return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
+  }
+  let tenant: Value = sqlx::query_scalar(
+    "SELECT state->'service'->'tenant_id' FROM af_weknora_sync_state WHERE singleton",
+  )
+  .fetch_one(executor)
+  .await
+  .map_err(unavailable)?;
+  client
+    .service_agent_token(&tenant)
+    .await
+    .map_err(unavailable)
+}
+
 pub(super) async fn visible(
   state: &AppState,
   client: &Client,
@@ -154,15 +194,15 @@ pub(super) async fn visible(
   let mut tokens = HashMap::new();
   let mut models = HashMap::new();
   for row in rows {
-    let Some(id) = row.weknora_agent_id else {
+    let Some(id) = row.native_id() else {
       profiles.push(row.profile(uid, None)?);
       continue;
     };
-    if let std::collections::hash_map::Entry::Vacant(entry) = tokens.entry(row.owner) {
-      entry.insert(owner_token(&state.pg_pool, client, row.owner).await?);
+    if let std::collections::hash_map::Entry::Vacant(entry) = tokens.entry(row.legacy_owner()) {
+      entry.insert(template_token(&state.pg_pool, client, row.legacy_owner()).await?);
     }
     if let Some(agent) = client
-      .workspace_agent(&tokens[&row.owner], id)
+      .workspace_agent(&tokens[&row.legacy_owner()], id)
       .await
       .map_err(upstream)?
     {
@@ -171,11 +211,11 @@ pub(super) async fn visible(
         .as_str()
         .filter(|id| !id.is_empty())
       {
-        if let std::collections::hash_map::Entry::Vacant(entry) = models.entry(row.owner) {
-          entry.insert(client.agent_model_names(&tokens[&row.owner]).await);
+        if let std::collections::hash_map::Entry::Vacant(entry) = models.entry(row.legacy_owner()) {
+          entry.insert(client.agent_model_names(&tokens[&row.legacy_owner()]).await);
         }
         profile["model_configured"] = json!(true);
-        profile["model_name"] = json!(models[&row.owner].get(model_id));
+        profile["model_name"] = json!(models[&row.legacy_owner()].get(model_id));
       }
       profiles.push(profile);
     }
@@ -216,7 +256,7 @@ async fn lock(connection: &mut PgConnection, id: Uuid) -> actix_web::Result<()> 
 }
 
 async fn link(connection: &mut PgConnection, id: Uuid, native: Uuid) -> actix_web::Result<()> {
-  sqlx::query("UPDATE af_workspace_agent SET weknora_agent_id=$2 WHERE id=$1")
+  sqlx::query("UPDATE af_workspace_agent SET service_agent_id=$2 WHERE id=$1")
     .bind(id)
     .bind(native)
     .execute(connection)
@@ -239,12 +279,12 @@ pub(super) async fn resolve(
   if row.visibility == "private" && !allow_private {
     return Err(error::ErrorForbidden("请在私有对话中使用私有智能体"));
   }
-  let token = owner_token(&mut *tx, client, row.owner).await?;
-  let native = match row.weknora_agent_id {
+  let token = template_token(&mut *tx, client, row.legacy_owner()).await?;
+  let native = match row.native_id() {
     Some(id) => id,
     None => {
       let native = match client
-        .find_workspace_agent(&token, id)
+        .find_workspace_agent(&token, row.marker(workspace))
         .await
         .map_err(upstream)?
       {
@@ -252,8 +292,8 @@ pub(super) async fn resolve(
         None => client
           .create_workspace_agent(
             &token,
-            id,
-            &json!({"name":row.name,"system_prompt":row.instructions}),
+            row.marker(workspace),
+            &json!({"name":row.name,"system_prompt":row.instructions,"description":ponynotes_weknora::agent_catalog::attributed_description(&row.creator_name,workspace,"")}),
           )
           .await
           .map_err(upstream)?,
@@ -268,6 +308,24 @@ pub(super) async fn resolve(
     .map_err(upstream)?
     .ok_or_else(missing)?;
   let profile = row.profile(uid, Some(&agent))?;
+  let mut agent = agent;
+  if row.legacy_owner().is_none() {
+    let config = &mut agent["config"];
+    if config["system_prompt"].as_str().unwrap_or("").is_empty() {
+      if let Some(key) = config["system_prompt_id"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+      {
+        if let Some(prompt) = client
+          .agent_prompt_template(&token, key)
+          .await
+          .map_err(upstream)?
+        {
+          config["system_prompt"] = json!(prompt);
+        }
+      }
+    }
+  }
   tx.commit().await.map_err(unavailable)?;
   Ok((profile, agent))
 }
@@ -412,8 +470,8 @@ async fn settings(
   let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
   let row = lookup(&mut connection, uid, workspace, id).await?;
   drop(connection);
-  let (mut agent, token) = if let Some(native) = row.weknora_agent_id {
-    let token = owner_token(&state.pg_pool, &client, row.owner).await?;
+  let (mut agent, token) = if let Some(native) = row.native_id() {
+    let token = template_token(&state.pg_pool, &client, row.legacy_owner()).await?;
     let agent = client
       .workspace_agent(&token, native)
       .await
@@ -442,7 +500,7 @@ async fn settings(
       &client,
       uid,
       workspace,
-      false,
+      row.visibility == "shared",
     )
     .await?;
   }
@@ -457,7 +515,7 @@ async fn add_editor_settings(
   client: &Client,
   uid: i64,
   workspace: Uuid,
-  shared_builtin: bool,
+  shared_scope: bool,
 ) -> actix_web::Result<()> {
   if profile["knowledge_scope"] == "selected" {
     let session = library::Session::load_workspaces(client, auth.uuid()?, uid, &auth.token)
@@ -471,7 +529,7 @@ async fn add_editor_settings(
     profile["knowledge_base_ids"] = json!(
       available
         .into_iter()
-        .filter(|(base, _)| !shared_builtin || base["visibility"] != "private")
+        .filter(|(base, _)| !shared_scope || base["visibility"] == "shared")
         .filter(|(base, native)| selected.is_some_and(
           |ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())
         ))
@@ -504,6 +562,7 @@ fn settings_response(profile: Value) -> actix_web::Result<HttpResponse> {
 }
 
 async fn knowledge_bases(
+  query: web::Query<builtin::ScopeQuery>,
   auth: Authorization,
   workspace: web::Path<Uuid>,
   state: web::Data<AppState>,
@@ -513,9 +572,13 @@ async fn knowledge_bases(
   let session = library::Session::load_workspaces(&client, auth.uuid()?, uid, &auth.token)
     .await
     .map_err(unavailable)?;
-  let items = library::workspace_agent_base_choices(&state.pg_pool, &client, &session, *workspace)
-    .await
-    .map_err(unavailable)?;
+  let mut items =
+    library::workspace_agent_base_choices(&state.pg_pool, &client, &session, *workspace)
+      .await
+      .map_err(unavailable)?;
+  if query.shared() {
+    items.retain(|base| base["visibility"] == "shared");
+  }
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -524,21 +587,52 @@ async fn knowledge_bases(
 }
 
 async fn type_presets(
+  query: web::Query<SettingsOptions>,
   auth: Authorization,
   workspace: web::Path<Uuid>,
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  workspace_user(&auth, *workspace, &state).await?;
-  let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let token = option_token(&state, &client, &auth, uid, *workspace, query.template_id).await?;
   let items = client.agent_type_presets(&token).await.map_err(upstream)?;
   Ok(HttpResponse::Ok().json(json!({"items":items})))
 }
 
 #[derive(Deserialize)]
 struct SettingsOptions {
+  template_id: Option<Uuid>,
   sandbox_config_id: Option<Uuid>,
   visibility: Option<Visibility>,
+}
+
+async fn option_token(
+  state: &AppState,
+  client: &Client,
+  auth: &Authorization,
+  uid: i64,
+  workspace: Uuid,
+  template: Option<Uuid>,
+) -> actix_web::Result<String> {
+  if let Some(id) = template {
+    // New templates use the service tenant. Recognize existing mappings only
+    // inside the caller's workspace and visibility boundary.
+    let mapping: Option<Mapping> = sqlx::query_as(&format!("{VISIBLE} AND a.uid=$1 AND a.id=$3"))
+      .bind(uid)
+      .bind(workspace)
+      .bind(id)
+      .fetch_optional(&state.pg_pool)
+      .await
+      .map_err(unavailable)?;
+    template_token(
+      &state.pg_pool,
+      client,
+      mapping.and_then(|row| row.legacy_owner()),
+    )
+    .await
+  } else {
+    owner_token(&state.pg_pool, client, auth.uuid()?).await
+  }
 }
 
 async fn settings_options(
@@ -565,8 +659,14 @@ async fn settings_options(
     agent_library::rerank_options(&mut connection, &client, workspace)
       .await
       .map_err(unavailable)?
-  } else {
+  } else if kind == "models" {
     let token = owner_token(&state.pg_pool, &client, auth.uuid()?).await?;
+    client
+      .workspace_agent_models(&token, workspace)
+      .await
+      .map_err(upstream)?
+  } else {
+    let token = option_token(&state, &client, &auth, uid, workspace, query.template_id).await?;
     client
       .workspace_agent_options(&token, &kind, query.sandbox_config_id)
       .await
@@ -941,9 +1041,16 @@ async fn save(
   if row.uid != uid || row.visibility != body.visibility.as_str() {
     return Err(error::ErrorForbidden("无权修改此智能体"));
   }
-  let token = owner_token(&mut *tx, &client, row.owner).await?;
+  let token = template_token(&mut *tx, &client, row.legacy_owner()).await?;
   let mut patch = settings_patch(
-    &mut tx, &auth, &client, uid, workspace, &token, &body, false,
+    &mut tx,
+    &auth,
+    &client,
+    uid,
+    workspace,
+    &token,
+    &body,
+    row.visibility == "shared",
   )
   .await?;
   if let Some(model) = models::selected_choice(&mut tx, workspace, uid, &body).await? {
@@ -961,10 +1068,19 @@ async fn save(
       .await?
     );
   }
-  if let Some(native) = row.weknora_agent_id {
-    update_native(&client, &token, id, native, &patch).await?;
+  if row.legacy_owner().is_none()
+    && (row.native_id().is_none() || patch.get("description").is_some())
+  {
+    patch["description"] = json!(ponynotes_weknora::agent_catalog::attributed_description(
+      &row.creator_name,
+      workspace,
+      patch["description"].as_str().unwrap_or("")
+    ));
+  }
+  if let Some(native) = row.native_id() {
+    update_native(&client, &token, row.marker(workspace), native, &patch).await?;
   } else {
-    let native = ensure_native(&client, &token, id, &patch).await?;
+    let native = ensure_native(&client, &token, row.marker(workspace), &patch).await?;
     link(&mut tx, id, native).await?;
   }
   tx.commit().await.map_err(unavailable)?;
@@ -1023,7 +1139,7 @@ async fn settings_patch(
   workspace: Uuid,
   token: &str,
   body: &Settings,
-  shared_builtin: bool,
+  shared_scope: bool,
 ) -> actix_web::Result<Value> {
   if let Some(id) = body
     .advanced_settings
@@ -1053,7 +1169,7 @@ async fn settings_patch(
         available
           .iter()
           .find(|(base, _)| {
-            base["id"] == id.to_string() && (!shared_builtin || base["visibility"] != "private")
+            base["id"] == id.to_string() && (!shared_scope || base["visibility"] == "shared")
           })
           .map(|(_, native)| native)
           .ok_or_else(|| error::ErrorForbidden("所选知识库已删除或无权访问，请重新选择"))
@@ -1121,8 +1237,8 @@ async fn delete(
   require_editor(&state, uid, workspace).await?;
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   lock(&mut tx, id).await?;
-  let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-    "SELECT weknora_agent_id,deleted_at IS NOT NULL FROM af_workspace_agent
+  let row: Option<(Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(
+    "SELECT weknora_agent_id,service_agent_id,deleted_at IS NOT NULL FROM af_workspace_agent
      WHERE id=$1 AND workspace_id=$2 AND uid=$3
      AND EXISTS(SELECT 1 FROM af_workspace_member WHERE uid=$3 AND workspace_id=$2)",
   )
@@ -1132,16 +1248,27 @@ async fn delete(
   .fetch_optional(&mut *tx)
   .await
   .map_err(unavailable)?;
-  let (native, deleted) = row.ok_or_else(missing)?;
+  let (legacy, central, deleted) = row.ok_or_else(missing)?;
   if !deleted {
-    let token = owner_token(&mut *tx, &client, auth.uuid()?).await?;
-    let native = match native {
+    let legacy_owner = (central.is_none() && legacy.is_some()).then_some(auth.uuid()?);
+    let token = template_token(&mut *tx, &client, legacy_owner).await?;
+    let native = match central.or(legacy) {
       Some(native) => Some(native),
       None => client
-        .find_workspace_agent(&token, id)
+        .find_workspace_agent(
+          &token,
+          ponynotes_weknora::agent_catalog::service_template_marker(id, auth.uuid()?, workspace),
+        )
         .await
         .map_err(upstream)?,
     };
+    if let (Some(source), Some(_)) = (legacy, central) {
+      let source_token = owner_token(&mut *tx, &client, auth.uuid()?).await?;
+      client
+        .delete_workspace_agent(&source_token, source)
+        .await
+        .map_err(upstream)?;
+    }
     if let Some(native) = native {
       client
         .delete_workspace_agent(&token, native)

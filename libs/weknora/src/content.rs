@@ -122,7 +122,7 @@ pub async fn upload_file(
       "{}knowledge-bases/{}/knowledge/file",
       client.base, target.base
     ))
-    .header("X-API-Key", &target.key)
+    .headers(client.api_headers(&target.key)?)
     .multipart(form)
     .send()
     .await
@@ -188,7 +188,7 @@ impl FolderUpload {
         "{}knowledge-bases/{}/folder-imports",
         client.base, target.base
       ))
-      .header("X-API-Key", &target.key)
+      .headers(client.api_headers(&target.key)?)
       .timeout(std::time::Duration::from_secs(300))
       .multipart(
         multipart::Form::new()

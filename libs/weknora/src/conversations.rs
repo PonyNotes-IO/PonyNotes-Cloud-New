@@ -83,9 +83,14 @@ pub async fn remove(
   Ok(Some(record.unwrap_or_default()))
 }
 
-pub async fn access(pool: &PgPool, workspace: Uuid, id: Uuid, uid: i64) -> Result<Option<Access>> {
+pub async fn access<'a>(
+  db: impl sqlx::PgExecutor<'a>,
+  workspace: Uuid,
+  id: Uuid,
+  uid: i64,
+) -> Result<Option<Access>> {
   let row: Option<(i64, String)> = sqlx::query_as("SELECT c.uid,c.visibility FROM af_agent_conversations c WHERE c.workspace_id=$1 AND c.conversation_id=$2 AND EXISTS(SELECT 1 FROM af_workspace_member m WHERE m.uid=$3 AND m.workspace_id=$1)")
-    .bind(workspace).bind(id).bind(uid).fetch_optional(pool).await?;
+    .bind(workspace).bind(id).bind(uid).fetch_optional(db).await?;
   Ok(row.map(|(owner_uid, visibility)| Access {
     owner_uid,
     shared: visibility == "shared",

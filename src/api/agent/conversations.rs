@@ -16,7 +16,7 @@ use ponynotes_weknora::conversations::{
 use ponynotes_weknora::references::{
   Catalog, Reference, cited_knowledge_ids, restore_reference_input,
 };
-use ponynotes_weknora::{Client, agent, agent_library, conversations, library};
+use ponynotes_weknora::{Client, SessionAuth, agent, agent_library, conversations, library};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,13 +44,18 @@ pub(super) async fn knowledge_account_for<'a>(
   executor: impl sqlx::PgExecutor<'a>,
 ) -> actix_web::Result<Value> {
   let account: Option<Value> =
-    sqlx::query_scalar("SELECT state->'users'->$1 FROM af_weknora_sync_state WHERE singleton")
+    sqlx::query_scalar(
+      "SELECT CASE WHEN state->'users'->($1::text)->>'user_id' IS NOT NULL THEN state->'users'->($1::text)
+         WHEN state->'service'->>'tenant_id' IS NOT NULL THEN
+           jsonb_build_object('service',true,'tenant_id',state->'service'->'tenant_id')
+       END FROM af_weknora_sync_state WHERE singleton",
+    )
       .bind(user.to_string())
       .fetch_optional(executor)
       .await
       .map_err(unavailable)?
       .flatten();
-  account.ok_or_else(|| error::ErrorServiceUnavailable("知识库账户尚未同步，请稍后重试"))
+  account.ok_or_else(|| error::ErrorServiceUnavailable("知识库服务空间尚未初始化"))
 }
 
 pub(super) async fn reference_catalog(
@@ -174,14 +179,41 @@ pub(super) async fn agent_catalog(
     .agent_scope(&account, &session, &auth.token, *workspace, None)
     .await
     .map_err(unavailable)?;
-  let internal_ids: Vec<String> = sqlx::query_scalar(
-    "SELECT state->>'agent_id' FROM af_weknora_agent_sessions WHERE uid=$1 AND state->>'agent_id' IS NOT NULL
-     UNION ALL SELECT weknora_agent_id::text FROM af_workspace_agent WHERE uid=$1 AND weknora_agent_id IS NOT NULL")
-    .bind(uid).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
-  let mut items = client
-    .agent_catalog(&scope.token, &internal_ids)
+  let mut items = if account["service"] == true {
+    client
+      .builtin_agent_catalog(&scope.token)
+      .await
+      .map_err(unavailable)?
+  } else {
+    let internal_ids: Vec<String> = sqlx::query_scalar(
+      "SELECT state->>'agent_id' FROM af_weknora_agent_sessions WHERE uid=$1 AND state->>'agent_id' IS NOT NULL
+       UNION ALL SELECT weknora_agent_id::text FROM af_workspace_agent WHERE uid=$1 AND weknora_agent_id IS NOT NULL",
+    )
+    .bind(uid)
+    .fetch_all(&state.pg_pool)
     .await
     .map_err(unavailable)?;
+    let mut items = client
+      .agent_catalog(&scope.token, &internal_ids)
+      .await
+      .map_err(unavailable)?;
+    // An administrator may share a native template or change its description.
+    // Only the Cloud workspace mapping can grant PonyNotes access to it.
+    let candidates: Vec<Uuid> = items
+      .iter()
+      .filter_map(|item| item["id"].as_str()?.parse().ok())
+      .collect();
+    let mapped: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM unnest($1::uuid[]) AS candidate(id) WHERE EXISTS
+      (SELECT 1 FROM af_workspace_agent a WHERE a.weknora_agent_id=candidate.id OR a.service_agent_id=candidate.id)")
+      .bind(&candidates).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
+    items.retain(|item| {
+      !item["id"]
+        .as_str()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .is_some_and(|id| mapped.contains(&id))
+    });
+    items
+  };
   super::workspace_agents::builtin::apply_catalog(
     &state,
     &client,
@@ -346,6 +378,10 @@ async fn delete_conversation(
   if !locked {
     return Err(error::ErrorConflict("对话正在提交问题，请稍后重试"));
   }
+  let shared = conversations::access(&mut *tx, workspace, document, uid)
+    .await
+    .map_err(unavailable)?
+    .is_some_and(|access| access.shared);
   let record = conversations::remove(&mut tx, uid, workspace, document)
     .await
     .map_err(unavailable)?
@@ -360,7 +396,7 @@ async fn delete_conversation(
     .collect::<Result<_, _>>()
     .map_err(unavailable)?;
   if !sessions.is_empty() {
-    let account = knowledge_account(&auth, &state).await?;
+    let account = knowledge_account_for(auth.uuid()?, &mut *tx).await?;
     let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
       .await
       .map_err(unavailable)?;
@@ -368,8 +404,21 @@ async fn delete_conversation(
       .agent_scope(&account, &session, &auth.token, workspace, None)
       .await
       .map_err(unavailable)?;
+    if account["service"] == true {
+      client
+        .check_external_tenant(&account["tenant_id"])
+        .map_err(unavailable)?;
+    }
+    let identity = session_auth(
+      account["service"] == true,
+      &scope.token,
+      workspace,
+      uid,
+      shared,
+      document,
+    );
     if let Some(id) = record["session_id"].as_str() {
-      match client.agent_history(&scope.token, id).await {
+      match client.agent_history(identity, id).await {
         Ok(messages) if active_message(&messages).is_some() => {
           return Err(error::ErrorConflict("回答生成中，请先停止回答再删除对话"));
         },
@@ -386,8 +435,8 @@ async fn delete_conversation(
     .await?;
     for session in sessions {
       if let Err(e) = client
-        .agent_request(
-          &scope.token,
+        .session_request(
+          identity,
           &format!("sessions/{session}"),
           Method::DELETE,
           None,
@@ -505,6 +554,8 @@ pub(super) fn unavailable(_: impl std::fmt::Display) -> actix_web::Error {
 }
 
 struct Context {
+  runtime_tenant: Value,
+  external: bool,
   uid: i64,
   workspace: Uuid,
   document: Uuid,
@@ -515,16 +566,75 @@ struct Context {
   catalog: Option<Catalog>,
 }
 
+fn session_auth(
+  external: bool,
+  token: &str,
+  workspace: Uuid,
+  owner: i64,
+  shared: bool,
+  conversation: Uuid,
+) -> SessionAuth<'_> {
+  if !external {
+    SessionAuth::Legacy(token)
+  } else {
+    external_auth(workspace, owner, shared, conversation)
+  }
+}
+
+fn external_auth(
+  workspace: Uuid,
+  owner: i64,
+  shared: bool,
+  conversation: Uuid,
+) -> SessionAuth<'static> {
+  if shared {
+    SessionAuth::Shared {
+      workspace,
+      conversation,
+    }
+  } else {
+    SessionAuth::Private {
+      workspace,
+      uid: owner,
+    }
+  }
+}
+
+impl Context {
+  fn session_auth(&self) -> SessionAuth<'_> {
+    session_auth(
+      self.external,
+      &self.scope.token,
+      self.workspace,
+      self.session_uid,
+      self.shared,
+      self.document,
+    )
+  }
+
+  fn runtime_id(&self) -> Uuid {
+    if !self.external {
+      return self.document;
+    }
+    Uuid::new_v5(
+      &self.workspace,
+      format!("{}:{}", self.session_uid, self.document).as_bytes(),
+    )
+  }
+}
+
 async fn conversation_account(
   auth: &Authorization,
   state: &AppState,
   access: Option<ConversationAccess>,
 ) -> actix_web::Result<Value> {
-  // Shared conversations retain one engine tenant/session.
   if let Some(access) = access.filter(|access| access.shared) {
-    let value: Option<Value> = sqlx::query_scalar("SELECT s.state->'users'->u.uuid::text FROM af_user u CROSS JOIN af_weknora_sync_state s WHERE u.uid=$1 AND s.singleton")
-      .bind(access.owner_uid).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.flatten();
-    value.ok_or_else(|| error::ErrorServiceUnavailable("对话账户尚未同步，请稍后重试"))
+    let owner = sqlx::query_scalar("SELECT uuid FROM af_user WHERE uid=$1")
+      .bind(access.owner_uid)
+      .fetch_one(&state.pg_pool)
+      .await
+      .map_err(unavailable)?;
+    knowledge_account_for(owner, &state.pg_pool).await
   } else {
     knowledge_account(auth, state).await
   }
@@ -547,6 +657,11 @@ async fn context(
   let shared = access.is_some_and(|access| access.shared);
   let session_uid = access.map_or(uid, |access| access.owner_uid);
   let account = conversation_account(auth, state, access).await?;
+  if account["service"] == true {
+    client
+      .check_external_tenant(&account["tenant_id"])
+      .map_err(unavailable)?;
+  }
   let session = library::Session::authenticate(client, uuid, uid, &auth.token)
     .await
     .map_err(unavailable)?;
@@ -561,6 +676,8 @@ async fn context(
     .await
     .map_err(unavailable)?;
   let mut ctx = Context {
+    runtime_tenant: account["tenant_id"].clone(),
+    external: account["service"] == true,
     uid,
     workspace,
     document,
@@ -677,7 +794,7 @@ async fn attachment_status(
     );
   };
   let documents = client
-    .agent_attachments(&ctx.scope.token, session)
+    .agent_attachments(ctx.session_auth(), session)
     .await
     .map_err(unavailable)?;
   let names = &record["attachment_names"];
@@ -822,7 +939,7 @@ async fn fork(
     );
   }
   let (fork_id, degraded) = client
-    .agent_fork(&ctx.scope.token, source_session, body.message_id, &title)
+    .agent_fork(ctx.session_auth(), source_session, body.message_id, &title)
     .await
     .map_err(|err| {
       match err
@@ -917,9 +1034,18 @@ async fn history(
     let account = conversation_account(&auth, &state, access).await?;
     let fetch = async {
       let started = std::time::Instant::now();
-      let token = client.agent_login(&account).await.map_err(unavailable)?;
+      let token;
+      let identity = if account["service"] == true {
+        client
+          .check_external_tenant(&account["tenant_id"])
+          .map_err(unavailable)?;
+        external_auth(workspace, owner, shared, document)
+      } else {
+        token = client.agent_login(&account).await.map_err(unavailable)?;
+        SessionAuth::Legacy(&token)
+      };
       let messages = client
-        .agent_history(&token, id)
+        .agent_history(identity, id)
         .await
         .map_err(unavailable)?;
       Ok::<_, actix_web::Error>((messages, started.elapsed().as_millis() as u64))
@@ -1132,7 +1258,7 @@ async fn download_artifact(
   }
   let upstream = client
     .agent_file(
-      &ctx.scope.token,
+      ctx.session_auth(),
       &format!(
         "sessions/{}/messages/{message}/artifacts/{index}/download",
         session_id(&record)?
@@ -1404,9 +1530,12 @@ async fn send(
     .await?;
     (profile, preset, true)
   } else {
+    if ctx.external && (shared_agent || !selection.id.starts_with("builtin-")) {
+      return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
+    }
     if let Ok(id) = Uuid::parse_str(&selection.id) {
       let mapped: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM af_workspace_agent WHERE weknora_agent_id=$1)",
+        "SELECT EXISTS (SELECT 1 FROM af_workspace_agent WHERE weknora_agent_id=$1 OR service_agent_id=$1)",
       )
       .bind(id)
       .fetch_one(&state.pg_pool)
@@ -1438,6 +1567,36 @@ async fn send(
       )
     }
   };
+  let own_engine = !ctx.shared
+    && selected_agent["can_edit"] == true
+    && (mapped_id.is_none() || preset["tenant_id"] == ctx.runtime_tenant);
+  if ctx.external && (!managed_settings || own_engine) {
+    // These secondary model bindings survive the per-conversation model override.
+    let config = &preset["config"];
+    let ids: Vec<_> = [
+      &config["asr_model_id"],
+      &config["query_understand_model_id"],
+      &config["question_suggestions"]["follow_ups"]["model_id"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .filter(|id| !id.is_empty())
+    .collect();
+    if !ids.is_empty() {
+      let available = client
+        .workspace_agent_models(&ctx.scope.token, ctx.workspace)
+        .await
+        .map_err(unavailable)?;
+      if ids
+        .iter()
+        .any(|id| !available.iter().any(|model| model["id"] == *id))
+      {
+        return Err(error::ErrorForbidden(
+          "智能体辅助模型不可用，请在当前工作区重新选择",
+        ));
+      }
+    }
+  }
   if selected_agent["mode"] != payload.mode {
     return Err(error::ErrorBadRequest("智能体模式已变化，请重新选择"));
   }
@@ -1486,6 +1645,18 @@ async fn send(
   let input_context_id = Uuid::new_v4();
   let mut local_note_sources = serde_json::Map::new();
   let mut note_material = String::new();
+  if mapped_id.is_some() {
+    let catalog = ctx.catalog.as_mut().unwrap();
+    agent_library::retain_workspace_libraries(
+      catalog,
+      ctx.workspace,
+      selected_agent["group"] == "shared",
+    );
+    ctx
+      .scope
+      .documents
+      .retain(|id, doc| !doc["library_id"].is_string() || catalog.sources.contains_key(id));
+  }
   let mut library_sources = ctx.catalog.as_ref().unwrap().sources.clone();
   let workspace = ctx.workspace.to_string();
   // Explicit references override the preset; implicit retrieval keeps its configured scope.
@@ -1690,6 +1861,7 @@ async fn send(
     .unwrap_or_default();
   note_sources.extend(local_note_sources.clone());
   record["note_sources"] = json!(note_sources);
+  let runtime_id = ctx.runtime_id();
   if payload.mode == "smart-reasoning" && !shared_agent && record["mcp_id"].is_null() {
     let services = client
       .agent_request(&ctx.scope.token, "mcp-services", Method::GET, None)
@@ -1698,14 +1870,14 @@ async fn send(
     if let Some(existing) = services["data"].as_array().and_then(|items| {
       items
         .iter()
-        .find(|item| item["name"] == format!("小马笔记工具-{}", ctx.document))
+        .find(|item| item["name"] == format!("小马笔记工具-{runtime_id}"))
     }) {
       record["mcp_id"] = existing["id"].clone();
     }
   }
   if let Some(id) = record["session_id"].as_str() {
     let messages = client
-      .agent_history(&ctx.scope.token, id)
+      .agent_history(ctx.session_auth(), id)
       .await
       .map_err(unavailable)?;
     if active_message(&messages).is_some() {
@@ -1764,7 +1936,7 @@ async fn send(
         .to_owned();
       credential = payload.model.api_key.clone();
     }
-    let mut model_payload = json!({"name":payload.model.model_name,"display_name":format!("小马笔记 · {}",ctx.document),"type":"KnowledgeQA","source":"remote",
+    let mut model_payload = json!({"name":payload.model.model_name,"display_name":format!("小马笔记 · {runtime_id}"),"description":format!("PonyNotes conversation:{runtime_id}"),"type":"KnowledgeQA","source":"remote",
     "parameters":{"base_url":base,"api_key":credential,"provider":"generic","interface_type":"openai","supports_vision":true,"context_window":128000,"max_output_tokens":8192,"spec":{"reasoning":payload.model.supports_reasoning,"context_window":128000,"max_output_tokens":8192}}});
     if let Some(config) = custom_config {
       for field in [
@@ -1817,7 +1989,7 @@ async fn send(
     save(&ctx, &record, &mut connection).await?;
     let mcp_id = if let Some(note_channel) = note_channel {
       let mcp_base = client.model_base_url();
-      let mcp_payload = json!({"name":format!("小马笔记工具-{}",ctx.document),"description":"小马 Agent 的笔记与数据库操作；客户端在执行边界检查权限并审批写入。","usage_instructions":format!("当前工作区 ID：{}。当前问 AI 文档 ID：{}。笔记工具覆盖查找、读取、创建和编辑笔记、块与数据库；操作当前工作区，页面 ID 先查询。",ctx.workspace,ctx.document),"enabled":true,"transport_type":"http-streamable","url":format!("{}/note-tools",mcp_base.trim_end_matches('/')),"auth_config":{"auth_type":"bearer","token":note_channel},"advanced_config":{"timeout":150,"retry_count":0,"retry_delay":1}});
+      let mcp_payload = json!({"name":format!("小马笔记工具-{runtime_id}"),"description":"小马 Agent 的笔记与数据库操作；客户端在执行边界检查权限并审批写入。","usage_instructions":format!("当前工作区 ID：{}。当前问 AI 文档 ID：{}。笔记工具覆盖查找、读取、创建和编辑笔记、块与数据库；操作当前工作区，页面 ID 先查询。",ctx.workspace,ctx.document),"enabled":true,"transport_type":"http-streamable","url":format!("{}/note-tools",mcp_base.trim_end_matches('/')),"auth_config":{"auth_type":"bearer","token":note_channel},"advanced_config":{"timeout":150,"retry_count":0,"retry_delay":1}});
       let mcp_id = if let Some(id) = record["mcp_id"].as_str() {
         client
           .agent_request(
@@ -1869,13 +2041,13 @@ async fn send(
       None
     };
     if managed_settings {
-      let own_engine = !ctx.shared && selected_agent["can_edit"] == true;
       preset["config"]["sandbox_config_id"] = json!("");
       let config = &mut preset["config"];
-      // A shared conversation runs in its owner's engine tenant.
+      // Tenant-local provider and model IDs cannot be used by a different execution identity.
       if !own_engine {
         config["web_search_provider_id"] = json!("");
         config["asr_model_id"] = json!("");
+        config["query_understand_model_id"] = json!("");
         if let Some(follow_ups) = config["question_suggestions"]
           .get_mut("follow_ups")
           .and_then(Value::as_object_mut)
@@ -1935,7 +2107,7 @@ async fn send(
     {
       config["supported_file_types"] = preset["config"]["supported_file_types"].clone();
     }
-    // Business-library retrieval stays in Cloud; personal engine tenants cannot read it.
+    // Business-library retrieval stays in Cloud for every execution identity.
     if !note_material.is_empty() {
       config["system_prompt"] = json!(format!(
         "{}\n{note_material}",
@@ -1966,7 +2138,7 @@ async fn send(
         &ctx.scope.token,
         &format!("agents/{id}"),
         Method::PUT,
-        Some(&json!({"name":preset["name"],"description":format!("PonyNotes conversation:{}",ctx.document),"config":config})),
+        Some(&json!({"name":preset["name"],"description":format!("PonyNotes conversation:{runtime_id}"),"config":config})),
       )
       .await
       .map_err(unavailable)?;
@@ -1977,7 +2149,7 @@ async fn send(
         &ctx.scope.token,
         "agents",
         Method::POST,
-        Some(&json!({"name":preset["name"],"description":format!("PonyNotes conversation:{}",ctx.document),"config":config})),
+        Some(&json!({"name":preset["name"],"description":format!("PonyNotes conversation:{runtime_id}"),"config":config})),
       )
       .await
       .map_err(unavailable)?;
@@ -2001,8 +2173,8 @@ async fn send(
       record["previous_sessions"] = json!(archived);
     }
     let created = client
-      .agent_request(
-        &ctx.scope.token,
+      .session_request(
+        ctx.session_auth(),
         "sessions",
         Method::POST,
         Some(&json!({"title":"小马笔记知识对话"})),
@@ -2029,7 +2201,7 @@ async fn send(
       .map_err(unavailable)?;
     let uploaded = client
       .agent_upload(
-        &ctx.scope.token,
+        ctx.session_auth(),
         &session,
         &agent_id,
         file["file_name"].as_str().unwrap_or(""),
@@ -2043,7 +2215,7 @@ async fn send(
         // accumulates unreachable temporary documents on every retry.
         for id in &attachment_ids {
           let _ = client
-            .agent_delete_attachment(&ctx.scope.token, &session, id)
+            .agent_delete_attachment(ctx.session_auth(), &session, id)
             .await;
         }
         return Err(error::ErrorServiceUnavailable(format!(
@@ -2062,7 +2234,7 @@ async fn send(
     Vec::new()
   } else {
     client
-      .agent_attachments(&ctx.scope.token, &session)
+      .agent_attachments(ctx.session_auth(), &session)
       .await
       .unwrap_or_default()
   };
@@ -2072,7 +2244,7 @@ async fn send(
     "knowledge_base_ids":[],"images":payload.images,"attachment_ids":attachment_ids,"reasoning_effort":if shared_agent {""}else if payload.model.supports_reasoning {payload.reasoning_effort.as_str()}else{"off"},"web_search_enabled":payload.web_search,"channel":"api"});
   let upstream = client
     .agent_stream(
-      &ctx.scope.token,
+      ctx.session_auth(),
       &format!("agent-chat/{session}"),
       Method::POST,
       Some(&request),
@@ -2141,15 +2313,15 @@ async fn stop(
   )
   .await?;
   let messages = client
-    .agent_history(&ctx.scope.token, session_id(&record)?)
+    .agent_history(ctx.session_auth(), session_id(&record)?)
     .await
     .map_err(unavailable)?;
   let Some(request) = stop_request(&messages) else {
     return Ok(HttpResponse::NoContent().finish());
   };
   client
-    .agent_request(
-      &ctx.scope.token,
+    .session_request(
+      ctx.session_auth(),
       &format!("sessions/{}/stop", session_id(&record)?),
       Method::POST,
       Some(&request),
@@ -2195,7 +2367,19 @@ async fn steer(
   }
   require_active_speaker(&ctx, &record)?;
   check_active_model(&ctx, &state, &record).await?;
-  let body=client.agent_request(&ctx.scope.token,&format!("sessions/{}/steer",session_id(&record)?),Method::POST,Some(&json!({"query":payload.query,"delivery":payload.delivery,"expected_assistant_message_id":payload.expected_assistant_message_id}))).await.map_err(unavailable)?;
+  let body = client
+    .session_request(
+      ctx.session_auth(),
+      &format!("sessions/{}/steer", session_id(&record)?),
+      Method::POST,
+      Some(&json!({
+        "query":payload.query,
+        "delivery":payload.delivery,
+        "expected_assistant_message_id":payload.expected_assistant_message_id
+      })),
+    )
+    .await
+    .map_err(unavailable)?;
   Ok(HttpResponse::Ok().json(body))
 }
 
@@ -2244,7 +2428,7 @@ async fn resolve_prompt(
   require_active_speaker(&ctx, &record)?;
   check_active_model(&ctx, &state, &record).await?;
   let messages = client
-    .agent_history(&ctx.scope.token, session_id(&record)?)
+    .agent_history(ctx.session_auth(), session_id(&record)?)
     .await
     .map_err(unavailable)?;
   if !messages
@@ -2256,8 +2440,8 @@ async fn resolve_prompt(
     ));
   }
   let body = client
-    .agent_request(
-      &ctx.scope.token,
+    .session_request(
+      ctx.session_auth(),
       &format!("agent/prompts/{}", payload.pending_id),
       Method::POST,
       Some(&json!({"kind":payload.kind,"response":payload.response})),
@@ -2289,7 +2473,7 @@ async fn resume(
     return Err(error::ErrorConflict("笔记授权范围已变化，请停止后重新提问"));
   }
   let messages = client
-    .agent_history(&ctx.scope.token, session_id(&record)?)
+    .agent_history(ctx.session_auth(), session_id(&record)?)
     .await
     .map_err(unavailable)?;
   if !messages
@@ -2304,7 +2488,7 @@ async fn resume(
   }
   let upstream = client
     .agent_stream(
-      &ctx.scope.token,
+      ctx.session_auth(),
       &format!(
         "sessions/continue-stream/{}?message_id={}{}",
         session_id(&record)?,

@@ -35,12 +35,16 @@ pub async fn run(pool: PgPool, client: Client) {
 async fn poll(pool: &PgPool, client: &Client, tokens: &mut Tokens) -> Result<()> {
   let claims: Vec<Claim> = sqlx::query_as(
     "WITH due AS (
-       SELECT s.uid, k.state->'users'->u.uuid::text AS account
+       SELECT s.uid, CASE WHEN k.state->'users'->u.uuid::text->>'user_id' IS NOT NULL
+         THEN k.state->'users'->u.uuid::text
+         ELSE jsonb_build_object('service',true,'tenant_id',k.state->'service'->'tenant_id')
+       END AS account
        FROM af_automation_notification_sync s
        JOIN af_user u ON u.uid=s.uid AND u.deleted_at IS NULL
        CROSS JOIN af_weknora_sync_state k
        WHERE s.due_at <= now() AND k.singleton
-         AND jsonb_typeof(k.state->'users'->u.uuid::text) = 'object'
+         AND (k.state->'users'->u.uuid::text->>'user_id' IS NOT NULL
+              OR k.state->'service'->>'tenant_id' IS NOT NULL)
          AND EXISTS (SELECT 1 FROM af_agent_automations a WHERE a.uid=s.uid)
        ORDER BY s.due_at LIMIT 32 FOR UPDATE OF s SKIP LOCKED
      ) UPDATE af_automation_notification_sync s SET due_at=now()+interval '5 minutes'

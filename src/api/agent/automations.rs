@@ -35,6 +35,7 @@ struct Context {
   uid: i64,
   workspace: Uuid,
   token: String,
+  service: bool,
 }
 
 async fn context(
@@ -59,6 +60,7 @@ async fn context(
     uid,
     workspace,
     token: scope.token,
+    service: account["service"] == true,
   })
 }
 
@@ -275,6 +277,7 @@ async fn configure_model(
   let payload = json!({
     "name": config.model_name,
     "display_name": "小马笔记 · 自动化",
+    "description": format!("PonyNotes automation:{}:{}", ctx.workspace, ctx.uid),
     "type": "KnowledgeQA",
     "source": "remote",
     "parameters": {
@@ -391,8 +394,8 @@ pub(super) async fn list_personal(
   let workspaces: WorkspacesByAutomation = sqlx::query_as::<_, (String, Uuid, Option<String>)>(
     "SELECT a.automation_id, a.workspace_id, w.workspace_name
      FROM af_agent_automations a
-     LEFT JOIN af_workspace_member m ON m.uid = a.uid AND m.workspace_id = a.workspace_id
-     LEFT JOIN af_workspace w ON w.workspace_id = m.workspace_id AND w.deleted_at IS NULL
+     JOIN af_workspace_member m ON m.uid = a.uid AND m.workspace_id = a.workspace_id
+     JOIN af_workspace w ON w.workspace_id = m.workspace_id AND w.deleted_at IS NULL
      WHERE a.uid = $1",
   )
   .bind(uid)
@@ -435,8 +438,15 @@ async fn create(
   let mut body = editable(&payload)?;
   let model_id = configure_model(&client, &ctx, &state, model, None).await?;
   body["model_id"] = json!(model_id);
+  // A separate endpoint makes older engines reject delegation instead of
+  // scheduling an unrestricted administrator task.
+  let path = if ctx.service {
+    "automations/isolated"
+  } else {
+    "automations"
+  };
   let created = client
-    .agent_request(&ctx.token, "automations", Method::POST, Some(&body))
+    .agent_request(&ctx.token, path, Method::POST, Some(&body))
     .await
     .map_err(unavailable)?;
   let id = created["data"]["id"]
@@ -689,6 +699,19 @@ async fn cancel_run(
   let (workspace, raw) = &*path;
   let ctx = context(&auth, *workspace, &state, &client).await?;
   let run_id = automation_id(raw)?;
+  let run = client
+    .agent_request(
+      &ctx.token,
+      &format!("automation-runs/{run_id}"),
+      Method::GET,
+      None,
+    )
+    .await
+    .map_err(unavailable)?;
+  let task = run["data"]["automation_id"]
+    .as_str()
+    .ok_or_else(|| error::ErrorNotFound("自动化运行不存在"))?;
+  owned(&ctx, task, &state).await?;
   let upstream = client
     .agent_request(
       &ctx.token,

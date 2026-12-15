@@ -76,6 +76,7 @@ pub(crate) async fn catalog_with_state(
       }
       let mut source = library_source(doc.clone(), id, wid, bid);
       source["native_base_id"] = mapping["id"].clone();
+      source["library_visibility"] = info["visibility"].clone();
       ensure!(
         catalog
           .sources
@@ -195,9 +196,14 @@ pub(crate) async fn history_sources_with_state(
 
 /// Restrict shared conversations to shared business libraries in this workspace.
 pub fn retain_shared(catalog: &mut Catalog, wid: Uuid) {
+  retain_workspace_libraries(catalog, wid, true);
+}
+
+pub fn retain_workspace_libraries(catalog: &mut Catalog, wid: Uuid, shared_only: bool) {
   let wid = wid.to_string();
   catalog.items.retain(|item| {
-    item["kind"] == "note" || (item["workspace_id"] == wid && item["visibility"] == "shared")
+    item["kind"] == "note"
+      || (item["workspace_id"] == wid && (!shared_only || item["visibility"] == "shared"))
   });
   catalog.sources.retain(|_, source| {
     source["workspace_id"] == wid
@@ -212,7 +218,8 @@ pub fn retain_shared(catalog: &mut Catalog, wid: Uuid) {
 pub(crate) fn retain_grant(catalog: &mut Catalog, allowed: &BTreeMap<String, Value>) {
   catalog.sources.retain(|id, source| {
     allowed.get(id).is_some_and(|old| {
-      old["library_id"] == source["library_id"]
+      (old["library_visibility"] != "shared" || source["library_visibility"] == "shared")
+        && old["library_id"] == source["library_id"]
         && source["library_id"].is_string()
         && old["workspace_id"] == source["workspace_id"]
         && source["workspace_id"].is_string()

@@ -71,6 +71,7 @@ pub(super) struct SharedRun {
   speaker: i64,
   session: String,
   token: String,
+  external: bool,
 }
 
 impl SharedRun {
@@ -88,6 +89,18 @@ impl SharedRun {
       speaker: record["active_uid"].as_i64().unwrap_or(ctx.uid),
       session: record["session_id"].as_str().unwrap_or_default().to_owned(),
       token: ctx.scope.token.clone(),
+      external: ctx.external,
+    }
+  }
+
+  fn session_auth(&self) -> SessionAuth<'_> {
+    if self.external {
+      SessionAuth::Shared {
+        workspace: self.workspace,
+        conversation: self.document,
+      }
+    } else {
+      SessionAuth::Legacy(&self.token)
     }
   }
 
@@ -130,7 +143,7 @@ impl SharedRun {
     let path = format!("sessions/{}/messages/{message}/artifacts", self.session);
     let result = self
       .client
-      .agent_request(&self.token, &path, Method::GET, None)
+      .session_request(self.session_auth(), &path, Method::GET, None)
       .await
       .map_err(unavailable)?;
     let files = result["data"]
@@ -194,7 +207,7 @@ impl SharedRun {
     if !exists {
       let mut response = self
         .client
-        .agent_file(&self.token, &format!("{path}/{index}/download"))
+        .agent_file(self.session_auth(), &format!("{path}/{index}/download"))
         .await
         .map_err(unavailable)?;
       let temp = tempfile::NamedTempFile::new().map_err(unavailable)?;

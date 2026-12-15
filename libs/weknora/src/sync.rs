@@ -1,5 +1,7 @@
 #[path = "agent_sync.rs"]
 mod agent_sync;
+#[path = "workspace_agent_migration.rs"]
+mod workspace_agent_migration;
 
 use crate::notes::Notes;
 use crate::{array, managed, not_found, optional_array, text, Client};
@@ -150,6 +152,10 @@ async fn provision(
     !service["tenant_id"].is_null() && service["tenant_id"] == login["active_tenant"]["id"],
     "service tenant mismatch"
   );
+  if let Err(err) = client.verify_external_config(&login).await {
+    tracing::error!(%err, "WeKnora external identity check failed");
+    return Err(err);
+  }
   let path = format!("tenants/{}/api-keys", display_id(&service["tenant_id"])?);
   let keys = admin(client, &login, &path, Method::GET, None).await?;
   let scope = json!({"name":"PonyNotes workspaces","full_access":false,"knowledge_base_ids":[],
@@ -195,6 +201,7 @@ async fn provision(
   let response = admin(client, &login, "models", Method::GET, None).await?;
   let models = optional_array(&response["data"])?
     .into_iter()
+    .filter(|m| !crate::models::runtime_model(m))
     .filter(|m| {
       !m["description"]
         .as_str()
@@ -531,6 +538,128 @@ async fn sync_workspace(
   Ok(json!({"workspace":wid,"members":members.len(),"parts":desired.len(),"sync":counts}))
 }
 
+async fn sync_library_metadata(
+  connection: &mut PgConnection,
+  client: &Client,
+  login: &Value,
+  state: &Value,
+  settings: &Value,
+  workspaces: &[Value],
+) -> Result<()> {
+  let workspace_owners: HashMap<_, _> = workspaces
+    .iter()
+    .filter_map(|workspace| {
+      Some((
+        workspace["workspace_id"].as_str()?,
+        workspace["owner_name"].as_str()?,
+      ))
+    })
+    .collect();
+  let mappings: Vec<_> = settings["bases"]
+    .as_object()
+    .into_iter()
+    .flat_map(|bases| bases.values())
+    .filter(|base| base["ready"] == true && base["deleted"] != true)
+    .filter_map(|base| {
+      let id: Uuid = base["id"].as_str()?.parse().ok()?;
+      let user: Uuid = base["owner_uuid"].as_str()?.parse().ok()?;
+      let visibility = base["visibility"].as_str().unwrap_or("shared");
+      let owner_name = base["workspace_id"]
+        .as_str()
+        .filter(|_| visibility == "shared")
+        .and_then(|wid| workspace_owners.get(wid));
+      (!id.is_nil() && !user.is_nil()).then_some((id, user, visibility, owner_name))
+    })
+    .collect();
+  let ids: Vec<_> = mappings.iter().map(|(_, user, _, _)| *user).collect();
+  let users: HashMap<Uuid, String> = sqlx::query_as(
+    "SELECT uuid, left(btrim(name), 1024) FROM af_user WHERE uuid = ANY($1) AND deleted_at IS NULL",
+  )
+  .bind(&ids)
+  .fetch_all(connection)
+  .await?
+  .into_iter()
+  .collect();
+  let mut metadata: Vec<_> = mappings
+    .into_iter()
+    .map(|(id, user, visibility, owner_name)| {
+      (
+        id.to_string(),
+        json!({"id":user,"name":users.get(&user),"visibility":visibility,"workspace_owner_name":owner_name}),
+      )
+    })
+    .collect();
+  // Automatic workspace libraries have a visibility setting but no human creator record.
+  for workspace in workspaces {
+    let wid = text(workspace, "workspace_id")?;
+    let mapping = &state["workspaces"][wid];
+    if mapping["ready"] != true {
+      continue;
+    }
+    let Some(id) = mapping["id"]
+      .as_str()
+      .and_then(|id| id.parse::<Uuid>().ok())
+    else {
+      continue;
+    };
+    let visibility = settings["workspaces"][wid]["visibility"]
+      .as_str()
+      .unwrap_or("shared");
+    let owner_name = workspace_owners.get(wid).filter(|_| visibility == "shared");
+    metadata.push((
+      id.to_string(),
+      json!({"visibility":visibility,"workspace_owner_name":owner_name}),
+    ));
+  }
+  send_resource_metadata(
+    client,
+    login,
+    "knowledge-bases/ponynotes/metadata",
+    &metadata,
+  )
+  .await
+}
+
+async fn sync_agent_metadata(
+  connection: &mut PgConnection,
+  client: &Client,
+  login: &Value,
+) -> Result<()> {
+  let rows: Vec<(Uuid, Uuid, Option<String>, String, Option<String>)> = sqlx::query_as(
+    "SELECT a.service_agent_id,u.uuid,CASE WHEN u.deleted_at IS NULL THEN left(btrim(u.name), 1024) END,
+            a.visibility,NULLIF(left(btrim(owner.name), 1024), '')
+     FROM af_workspace_agent a JOIN af_user u ON u.uid=a.uid
+     LEFT JOIN af_workspace w ON w.workspace_id=a.workspace_id AND w.deleted_at IS NULL AND a.visibility='shared'
+     LEFT JOIN af_user owner ON owner.uid=w.owner_uid AND owner.deleted_at IS NULL
+     WHERE a.service_agent_id IS NOT NULL AND a.deleted_at IS NULL",
+  )
+  .fetch_all(connection)
+  .await?;
+  let metadata: Vec<_> = rows
+    .into_iter()
+    .map(|(id, user, name, visibility, owner_name)| {
+      (
+        id.to_string(),
+        json!({"id":user,"name":name,"visibility":visibility,"workspace_owner_name":owner_name}),
+      )
+    })
+    .collect();
+  send_resource_metadata(client, login, "agents/ponynotes/metadata", &metadata).await
+}
+
+async fn send_resource_metadata(
+  client: &Client,
+  login: &Value,
+  path: &str,
+  metadata: &[(String, Value)],
+) -> Result<()> {
+  for batch in metadata.chunks(100) {
+    let body = Value::Object(batch.iter().cloned().collect());
+    admin(client, login, path, Method::PUT, Some(&body)).await?;
+  }
+  Ok(())
+}
+
 async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> {
   let (mut state, settings): (Value, Value) =
     sqlx::query_as("SELECT state,settings FROM af_weknora_sync_state WHERE singleton")
@@ -543,15 +672,26 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
   );
   let workspaces: Vec<Value> = sqlx::query_scalar(
     "SELECT jsonb_build_object('workspace_id',w.workspace_id,'workspace_name',w.workspace_name, \
+     'owner_name',NULLIF(left(btrim(owner.name), 1024), ''), \
      'members',coalesce((SELECT jsonb_agg(jsonb_build_object('uuid',u.uuid,'email',u.email) ORDER BY (u.uid=w.owner_uid) DESC,u.uuid) \
      FROM af_workspace_member m JOIN af_user u ON u.uid=m.uid JOIN auth.users a ON a.id=u.uuid \
      WHERE m.workspace_id=w.workspace_id AND m.role_id<>3 AND a.deleted_at IS NULL \
      AND (a.banned_until IS NULL OR a.banned_until<now())),'[]'::jsonb)) \
-     FROM af_workspace w WHERE w.deleted_at IS NULL AND coalesce(w.is_initialized,true)")
+     FROM af_workspace w LEFT JOIN af_user owner ON owner.uid=w.owner_uid AND owner.deleted_at IS NULL \
+     WHERE w.deleted_at IS NULL AND coalesce(w.is_initialized,true)")
     .fetch_all(&mut *connection).await?;
   let login = provision(client, connection, &mut state).await?;
   let service = state["service"].clone();
   let mut report = json!({"at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"workspaces":[],"errors":[]});
+  if sync_library_metadata(connection, client, &login, &state, &settings, &workspaces)
+    .await
+    .is_err()
+  {
+    report["errors"]
+      .as_array_mut()
+      .unwrap()
+      .push(json!({"error":"ponynotes_library_metadata_sync_failed"}));
+  }
   let mut active = HashSet::new();
   for workspace in workspaces {
     let wid = text(&workspace, "workspace_id")?.to_owned();
@@ -617,6 +757,16 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
       .as_array_mut()
       .unwrap()
       .push(json!({"error":"agent_sync_failed"})),
+  }
+  workspace_agent_migration::run(connection, client, &login, &mut report).await?;
+  if sync_agent_metadata(connection, client, &login)
+    .await
+    .is_err()
+  {
+    report["errors"]
+      .as_array_mut()
+      .unwrap()
+      .push(json!({"error":"ponynotes_agent_metadata_sync_failed"}));
   }
   sqlx::query("UPDATE af_weknora_sync_state SET last_run=$1,updated_at=now() WHERE singleton")
     .bind(&report)

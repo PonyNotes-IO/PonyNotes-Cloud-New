@@ -1,9 +1,9 @@
 //! Agent identities come from the caller's WeKnora tenant and verified shares.
-use crate::{Client, array, not_found, text};
-use anyhow::{Result, ensure};
+use crate::{array, not_found, text, Client};
+use anyhow::{ensure, Result};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -12,9 +12,32 @@ const WORKSPACE_AGENT_MARKER: &str = "PonyNotes workspace agent:";
 pub fn workspace_agent_description(agent: &Value) -> &str {
   let description = agent["description"].as_str().unwrap_or("");
   if description.starts_with(WORKSPACE_AGENT_MARKER) {
-    return description.split_once('\n').map_or("", |(_, text)| text);
+    let body = description.split_once('\n').map_or("", |(_, text)| text);
+    if body.starts_with("小马笔记创建者：")
+      && body
+        .lines()
+        .nth(1)
+        .is_some_and(|line| line.starts_with("小马笔记工作区："))
+    {
+      return body.splitn(3, '\n').nth(2).unwrap_or("");
+    }
+    return body;
   }
   description
+}
+
+/// A caller chooses its PonyNotes row UUID. A rolled-back POST in a common tenant
+/// can only be recovered by the original creator in the original workspace.
+pub fn service_template_marker(id: Uuid, owner: Uuid, workspace: Uuid) -> Uuid {
+  Uuid::new_v5(
+    &id,
+    &[owner.as_bytes().as_slice(), workspace.as_bytes().as_slice()].concat(),
+  )
+}
+
+pub fn attributed_description(creator: &str, workspace: Uuid, description: &str) -> String {
+  let creator = creator.replace(['\n', '\r'], " ");
+  format!("小马笔记创建者：{creator}\n小马笔记工作区：{workspace}\n{description}")
 }
 
 pub fn marked_workspace_description(id: Uuid, description: &str) -> String {
@@ -35,19 +58,22 @@ pub struct Selection {
   pub source_tenant_id: Option<u64>,
 }
 
+fn is_builtin_id(id: &str) -> bool {
+  matches!(
+    id,
+    "builtin-quick-answer"
+      | "builtin-smart-reasoning"
+      | "builtin-wiki-researcher"
+      | "builtin-data-analyst"
+      | "builtin-deep-researcher"
+      | "builtin-knowledge-graph-expert"
+      | "builtin-document-assistant"
+  )
+}
+
 impl Selection {
   pub fn valid(&self) -> bool {
-    (Uuid::parse_str(&self.id).is_ok()
-      || matches!(
-        self.id.as_str(),
-        "builtin-quick-answer"
-          | "builtin-smart-reasoning"
-          | "builtin-wiki-researcher"
-          | "builtin-data-analyst"
-          | "builtin-deep-researcher"
-          | "builtin-knowledge-graph-expert"
-          | "builtin-document-assistant"
-      ))
+    (Uuid::parse_str(&self.id).is_ok() || is_builtin_id(&self.id))
       && self.source_tenant_id != Some(0)
   }
 }
@@ -156,6 +182,22 @@ pub fn merge_workspace_agent_config(
 }
 
 impl Client {
+  pub async fn workspace_agent_models(&self, token: &str, workspace: Uuid) -> Result<Vec<Value>> {
+    let response = self
+      .agent_request(token, "models", Method::GET, None)
+      .await?;
+    let wid = workspace.to_string();
+    let models = crate::optional_array(&response["data"])?;
+    Ok(models.into_iter()
+      .filter(|model| model["status"].as_str().unwrap_or("active") == "active"
+        && crate::models::visible(model, &wid, &Value::Null))
+      .map(|model| json!({
+        "id":model["id"], "type":model["type"],
+        "name":model["display_name"].as_str().filter(|n| !n.is_empty()).or(model["name"].as_str())
+      }))
+      .collect())
+  }
+
   pub async fn workspace_agent_options(
     &self,
     token: &str,
@@ -163,7 +205,6 @@ impl Client {
     sandbox: Option<Uuid>,
   ) -> Result<Vec<Value>> {
     let path = match kind {
-      "models" => "models",
       "prompts" => "tenants/kv/prompt-templates",
       "web" => "web-search-providers",
       "mcp" => "mcp-services",
@@ -213,15 +254,6 @@ impl Client {
     }
     for row in array(rows)? {
       let item = match kind {
-        "models"
-          if row["status"].as_str().unwrap_or("active") == "active"
-            && !row["description"]
-              .as_str()
-              .unwrap_or("")
-              .starts_with("PonyNotes knowledge chat agent ") =>
-        {
-          json!({"id":row["id"],"name":row["display_name"].as_str().filter(|n| !n.is_empty()).or(row["name"].as_str()),"type":row["type"]})
-        },
         "web" => json!({"id":row["id"],"name":row["name"]}),
         "mcp"
           if row["enabled"] == true
@@ -270,6 +302,7 @@ impl Client {
       .as_array()
       .into_iter()
       .flatten()
+      .filter(|model| !crate::models::runtime_model(model))
       .filter_map(|model| {
         let id = model["id"].as_str()?;
         let name = model["display_name"]
@@ -281,17 +314,43 @@ impl Client {
       .collect()
   }
 
-  pub async fn agent_catalog(&self, token: &str, runtime_ids: &[String]) -> Result<Vec<Value>> {
-    let own = self
-      .agent_request(token, "agents", Method::GET, None)
-      .await?;
-    let shared = self
-      .agent_request(token, "shared-agents", Method::GET, None)
-      .await?;
+  pub async fn agent_catalog(
+    &self,
+    token: &str,
+    runtime_ids: &[String],
+  ) -> Result<Vec<Value>> {
+    self.fetch_agent_catalog(token, runtime_ids, false).await
+  }
+
+  pub async fn builtin_agent_catalog(&self, token: &str) -> Result<Vec<Value>> {
+    self.fetch_agent_catalog(token, &[], true).await
+  }
+
+  async fn fetch_agent_catalog(
+    &self,
+    token: &str,
+    runtime_ids: &[String],
+    builtin_only: bool,
+  ) -> Result<Vec<Value>> {
+    let path = if builtin_only {
+      "agents?builtin_only=true"
+    } else {
+      "agents"
+    };
+    let own = self.agent_request(token, path, Method::GET, None).await?;
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut models = None;
     for agent in array(&own["data"])? {
+      // Older engines ignore the query parameter. Enforce the same allowlist here.
+      if builtin_only {
+        let Some(id) = agent["id"].as_str() else {
+          continue;
+        };
+        if agent["is_builtin"] != true || !is_builtin_id(id) {
+          continue;
+        }
+      }
       let id = text(agent, "id")?;
       if runtime_ids.iter().any(|runtime| runtime == id)
         || own["disabled_own_agent_ids"]
@@ -316,6 +375,12 @@ impl Client {
         result.push(item);
       }
     }
+    if builtin_only {
+      return Ok(result);
+    }
+    let shared = self
+      .agent_request(token, "shared-agents", Method::GET, None)
+      .await?;
     for item in array(&shared["data"])? {
       if item["disabled_by_me"] == true {
         continue;
@@ -353,9 +418,12 @@ impl Client {
       ensure!(item.is_some(), "shared agent unavailable");
       return Ok(item.unwrap()["agent"].clone());
     }
-    let own = self
-      .agent_request(token, "agents", Method::GET, None)
-      .await?;
+    let path = if is_builtin_id(&selection.id) {
+      "agents?builtin_only=true"
+    } else {
+      "agents"
+    };
+    let own = self.agent_request(token, path, Method::GET, None).await?;
     ensure!(
       !own["disabled_own_agent_ids"]
         .as_array()
@@ -377,6 +445,15 @@ impl Client {
       )
       .await?;
     Ok(agent["data"].clone())
+  }
+
+  pub async fn service_agent_token(&self, tenant: &Value) -> Result<String> {
+    let login = crate::sync::admin_login(self).await?;
+    ensure!(
+      !tenant.is_null() && login["active_tenant"]["id"] == *tenant,
+      "service tenant mismatch"
+    );
+    Ok(text(&login, "token")?.to_owned())
   }
 
   pub async fn workspace_agent(&self, token: &str, id: Uuid) -> Result<Option<Value>> {

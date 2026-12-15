@@ -784,7 +784,7 @@ async fn notion_markdown_preview(client: &Client, key: &str, id: Uuid) -> Result
   let mut response = client
     .http
     .get(format!("{}knowledge/{id}/preview", client.base))
-    .header("X-API-Key", key)
+    .headers(client.api_headers(key)?)
     .timeout(std::time::Duration::from_secs(3))
     .send()
     .await?
@@ -837,7 +837,7 @@ pub async fn download_document(
   let response = client
     .http
     .get(format!("{}knowledge/{id}/download", client.base))
-    .header("X-API-Key", key)
+    .headers(client.api_headers(key)?)
     .send()
     .await?;
   if !response.status().is_success() {

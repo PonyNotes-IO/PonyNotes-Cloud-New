@@ -664,7 +664,7 @@ impl WorkspaceNoteSource {
         "{}knowledge/{}/download",
         self.client.base, note.knowledge_id
       ))
-      .header("X-API-Key", &self.key)
+      .headers(self.client.api_headers(&self.key)?)
       .send()
       .await
       .map_err(|_| anyhow!("note download unavailable"))?;

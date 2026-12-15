@@ -1,5 +1,5 @@
 //! WeKnora conversations use only current, Cloud-authorized note copies.
-use crate::{array, library::Session, managed, source_url, text, Client};
+use crate::{array, library::Session, managed, source_url, text, Client, SessionAuth};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -45,9 +45,9 @@ fn is_note_view(view: &Value, wid: &str) -> bool {
 
 impl Client {
   /// Session-scoped uploads retain the original and a document ID for read_file and sandbox staging.
-  pub async fn agent_upload(
+  pub async fn agent_upload<'a>(
     &self,
-    token: &str,
+    auth: impl Into<SessionAuth<'a>>,
     session: &str,
     agent: &str,
     name: &str,
@@ -82,9 +82,11 @@ impl Client {
           .mime_str(mime)?,
       );
     let response = self
-      .http
-      .post(format!("{}sessions/{session}/attachments", self.base))
-      .bearer_auth(token)
+      .session_http(
+        auth.into(),
+        Method::POST,
+        &format!("{}sessions/{session}/attachments", self.base),
+      )?
       .multipart(form)
       .send()
       .await
@@ -221,6 +223,9 @@ impl Client {
   }
 
   pub async fn agent_login(&self, account: &Value) -> Result<String> {
+    if account["service"] == true {
+      return self.service_agent_token(&account["tenant_id"]).await;
+    }
     let login = self
       .request(
         &(self.base.clone() + "auth/login"),
@@ -303,17 +308,17 @@ impl Client {
   }
 
   /// Drop a staged upload that a failed submission will never reference.
-  pub async fn agent_delete_attachment(
+  pub async fn agent_delete_attachment<'a>(
     &self,
-    token: &str,
+    auth: impl Into<SessionAuth<'a>>,
     session: &str,
     attachment: &str,
   ) -> Result<()> {
     Uuid::parse_str(session)?;
     Uuid::parse_str(attachment)?;
     self
-      .agent_request(
-        token,
+      .session_request(
+        auth.into(),
         &format!("sessions/{session}/attachments/{attachment}"),
         Method::DELETE,
         None,
@@ -323,11 +328,15 @@ impl Client {
   }
 
   /// Current parse state for every attachment in the session.
-  pub async fn agent_attachments(&self, token: &str, session: &str) -> Result<Vec<Value>> {
+  pub async fn agent_attachments<'a>(
+    &self,
+    auth: impl Into<SessionAuth<'a>>,
+    session: &str,
+  ) -> Result<Vec<Value>> {
     Uuid::parse_str(session)?;
     let documents = self
-      .agent_request(
-        token,
+      .session_request(
+        auth.into(),
         &format!("sessions/{session}/attachments"),
         Method::GET,
         None,
@@ -336,17 +345,17 @@ impl Client {
     Ok(array(&documents["data"])?.to_vec())
   }
 
-  pub async fn agent_fork(
+  pub async fn agent_fork<'a>(
     &self,
-    token: &str,
+    auth: impl Into<SessionAuth<'a>>,
     session: &str,
     message_id: Uuid,
     title: &str,
   ) -> Result<(Uuid, bool)> {
     Uuid::parse_str(session)?;
     let result = self
-      .agent_request(
-        token,
+      .session_request(
+        auth.into(),
         &format!("sessions/{session}/fork"),
         Method::POST,
         Some(&json!({"message_id":message_id,"title":title})),
@@ -359,8 +368,13 @@ impl Client {
     ))
   }
 
-  pub async fn agent_history(&self, token: &str, session: &str) -> Result<Vec<Value>> {
+  pub async fn agent_history<'a>(
+    &self,
+    auth: impl Into<SessionAuth<'a>>,
+    session: &str,
+  ) -> Result<Vec<Value>> {
     Uuid::parse_str(session)?;
+    let auth = auth.into();
     let mut messages = Vec::new();
     let mut before = String::new();
     loop {
@@ -370,14 +384,8 @@ impl Client {
       if !before.is_empty() {
         url.query_pairs_mut().append_pair("before_time", &before);
       }
-      let page = self
-        .request(
-          url.as_str(),
-          Method::GET,
-          Some(("Authorization", &format!("Bearer {token}"))),
-          None,
-        )
-        .await?;
+      let request = self.session_http(auth, Method::GET, url.as_str())?;
+      let page = Self::send_json(request, None).await?;
       let batch = array(&page["data"])?;
       if batch.is_empty() {
         break;
@@ -409,7 +417,7 @@ impl Client {
         .as_array()
         .is_some_and(|files| files.iter().any(|file| file["id"].is_string()))
     }) {
-      let documents = self.agent_attachments(token, session).await?;
+      let documents = self.agent_attachments(auth, session).await?;
       for message in &mut messages {
         for file in message
           .get_mut("attachments")

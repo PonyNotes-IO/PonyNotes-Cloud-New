@@ -174,7 +174,7 @@ pub(crate) async fn image(
   let mut response = client
     .http
     .get(url)
-    .header("X-API-Key", key)
+    .headers(client.api_headers(key)?)
     .send()
     .await
     .map_err(|_| anyhow!("gallery image unavailable"))?;
