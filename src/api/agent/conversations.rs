@@ -871,7 +871,31 @@ fn active_message(messages: &[Value]) -> Option<&Value> {
     .iter()
     .rev()
     .find(|m| m["role"] == "assistant")
-    .filter(|m| m["is_completed"] == false)
+    .filter(|m| m["is_completed"] == false && m["run_state"] != "awaiting_input")
+}
+
+// WeKnora supersedes suspended prompts on the next question. Until then,
+// keep an explicitly stopped prompt closed across history reads and devices.
+fn apply_stopped_turn(message: &mut Value, record: &Value) {
+  if !message["id"].is_string() || message["id"] != record["stopped_message_id"] {
+    return;
+  }
+  message["is_completed"] = json!(true);
+  message["run_state"] = json!("");
+  message["pending_prompt"] = Value::Null;
+  if let Some(history) = message
+    .get_mut("prompt_history")
+    .and_then(Value::as_array_mut)
+  {
+    for prompt in history {
+      if matches!(
+        prompt["status"].as_str(),
+        None | Some("pending" | "suspended")
+      ) {
+        prompt["status"] = json!("canceled");
+      }
+    }
+  }
 }
 
 #[derive(Deserialize)]
@@ -1112,6 +1136,7 @@ async fn history(
       .map_err(unavailable)?;
   }
   for message in &mut messages {
+    apply_stopped_turn(message, &record);
     restore_reference_input(message, &record);
     ponynotes_weknora::attachments::restore_names(message, &record["attachment_names"]);
     if let Some(files) = message.get_mut("artifacts").and_then(Value::as_array_mut) {
@@ -1915,6 +1940,11 @@ async fn send(
     if active_message(&messages).is_some() {
       return Err(error::ErrorConflict("当前回答尚未结束，请先停止或恢复连接"));
     }
+    if let Some(waiting) = messages.iter().rev().find(|m| m["role"] == "assistant") {
+      if waiting["run_state"] == "awaiting_input" && waiting["id"] != record["stopped_message_id"] {
+        require_active_speaker(&ctx, &record)?;
+      }
+    }
     if payload.initial_request && !messages.is_empty() {
       return Err(error::ErrorConflict(
         "初始问题已提交，请重新打开文档恢复回答",
@@ -2398,6 +2428,18 @@ async fn stop(
     )
     .await
     .map_err(unavailable)?;
+  sqlx::query(
+    "UPDATE af_weknora_agent_sessions SET state=jsonb_set(state,'{stopped_message_id}',$4)
+     WHERE uid=$1 AND workspace_id=$2 AND document_id=$3 AND state->>'session_id'=$5",
+  )
+  .bind(ctx.session_uid)
+  .bind(ctx.workspace)
+  .bind(ctx.document)
+  .bind(&request["message_id"])
+  .bind(session_id(&record)?)
+  .execute(&state.pg_pool)
+  .await
+  .map_err(unavailable)?;
   Ok(HttpResponse::NoContent().finish())
 }
 
@@ -2501,9 +2543,10 @@ async fn resolve_prompt(
     .agent_history(ctx.session_auth(), session_id(&record)?)
     .await
     .map_err(unavailable)?;
-  if !messages
-    .iter()
-    .any(|message| owns_prompt(message, &payload))
+  if record["stopped_message_id"] == payload.message_id.to_string()
+    || !messages
+      .iter()
+      .any(|message| owns_prompt(message, &payload))
   {
     return Err(error::ErrorConflict(
       "此问题已结束或不属于当前对话，请刷新后重试",
@@ -2546,9 +2589,10 @@ async fn resume(
     .agent_history(ctx.session_auth(), session_id(&record)?)
     .await
     .map_err(unavailable)?;
-  if !messages
-    .iter()
-    .any(|m| m["id"] == query.message_id.to_string() && m["role"] == "assistant")
+  if record["stopped_message_id"] == query.message_id.to_string()
+    || !messages
+      .iter()
+      .any(|m| m["id"] == query.message_id.to_string() && m["role"] == "assistant")
   {
     return Err(error::ErrorNotFound("回答不存在"));
   }
@@ -2663,6 +2707,31 @@ mod tests {
     assert!(!scope_matches(&ctx, &record));
     assert!(require_active_speaker(&ctx, &record).is_ok());
   }
+  #[test]
+  fn waiting_for_input_does_not_replay_or_block_the_next_question() {
+    let mut messages = vec![json!({"id":"m","role":"assistant","is_completed":false})];
+    assert!(active_message(&messages).is_some());
+    messages[0]["run_state"] = json!("awaiting_input");
+    assert!(active_message(&messages).is_none());
+    assert_eq!(stop_request(&messages), Some(json!({"message_id":"m"})));
+  }
+
+  #[test]
+  fn stopped_prompt_stays_closed_without_losing_previous_answers() {
+    let mut message = json!({
+      "id":"m", "role":"assistant", "is_completed":false, "run_state":"awaiting_input",
+      "pending_prompt":{"id":"p","status":"suspended"},
+      "prompt_history":[{"id":"old","status":"answered"},{"id":"p","status":"suspended"}]
+    });
+    apply_stopped_turn(&mut message, &json!({"stopped_message_id":"other"}));
+    assert_eq!(message["pending_prompt"]["id"], "p");
+    apply_stopped_turn(&mut message, &json!({"stopped_message_id":"m"}));
+    assert!(message["pending_prompt"].is_null());
+    assert_eq!(message["prompt_history"][0]["status"], "answered");
+    assert_eq!(message["prompt_history"][1]["status"], "canceled");
+    assert_eq!(message["is_completed"], true);
+  }
+
   #[test]
   fn stop_targets_the_latest_assistant_instead_of_sending_an_empty_request() {
     assert!(stop_request(&[]).is_none());
