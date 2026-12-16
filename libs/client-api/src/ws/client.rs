@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 // use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use semver::Version;
-use tokio::sync::broadcast::{channel, Receiver, Sender};
+use tokio::sync::broadcast::{channel, error::RecvError, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -217,7 +217,12 @@ impl WSClient {
           _ = &mut stop_rx => break,
           result = rx.recv() => match result {
             Ok(msg) => msg,
-            Err(_) => break,
+            Err(RecvError::Lagged(skipped)) => {
+              // Document sinks will retry unacknowledged batches on this same receiver.
+              warn!("WebSocket aggregation lagged by {} batches", skipped);
+              continue;
+            },
+            Err(RecvError::Closed) => break,
           },
         };
         if let Some(aggregate_queue) = weak_aggregate_queue.upgrade() {
