@@ -34,8 +34,7 @@ pub struct SyncControl<Sink, Stream> {
   sink: Arc<CollabSink<Sink>>,
   /// The [ObserveCollab] will be spawned in a separate task It continuously receive
   /// the updates from the remote.
-  #[allow(dead_code)]
-  observe_collab: ObserveCollab<Sink, Stream>,
+  pub(super) observe_collab: ObserveCollab<Sink, Stream>,
   sync_state_tx: broadcast::Sender<CollabSyncState>,
 }
 
@@ -271,6 +270,8 @@ impl<Sink, Stream> Deref for SyncControl<Sink, Stream> {
 }
 
 pub struct SinkConfig {
+  /// Apply the connection snapshot before the WebSocket event listener starts.
+  pub start_paused: bool,
   /// `timeout` is the time to wait for the remote to ack the message. If the remote
   /// does not ack the message in time, the message will be sent again.
   pub send_timeout: Duration,
@@ -298,6 +299,12 @@ impl SinkConfig {
   pub fn new() -> Self {
     Self::default()
   }
+
+  pub fn start_paused(mut self, paused: bool) -> Self {
+    self.start_paused = paused;
+    self
+  }
+
   pub fn send_timeout(mut self, secs: u64) -> Self {
     self.send_timeout = Duration::from_secs(secs);
     self
@@ -319,6 +326,7 @@ impl SinkConfig {
 impl Default for SinkConfig {
   fn default() -> Self {
     Self {
+      start_paused: false,
       send_timeout: Duration::from_secs(DEFAULT_SYNC_TIMEOUT),
       send_delay: DEFAULT_SEND_DELAY,
       maximum_payload_size: 1024 * 10,

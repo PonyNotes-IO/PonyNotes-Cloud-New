@@ -9,9 +9,7 @@ use collab::lock::RwLock;
 use collab::preclude::Collab;
 use collab_entity::CollabType;
 use collab_rt_entity::user::RealtimeUser;
-use collab_rt_entity::{
-  AckCode, AwarenessSync, BroadcastSync, CollabAck, MessageByObjectId, MsgId,
-};
+use collab_rt_entity::{AckCode, AwarenessSync, BroadcastSync, CollabAck, MessageByObjectId};
 use collab_rt_entity::{ClientCollabMessage, CollabMessage};
 use collab_rt_protocol::{Message, MessageReader, RTProtocolError, SyncMessage};
 use collab_stream::client::CollabRedisStream;
@@ -42,7 +40,7 @@ use tracing::{debug, error, instrument, trace, warn};
 use uuid::Uuid;
 use yrs::sync::AwarenessUpdate;
 use yrs::updates::decoder::{Decode, DecoderV1};
-use yrs::updates::encoder::{Encode, Encoder, EncoderV1};
+use yrs::updates::encoder::Encode;
 use yrs::{DeleteSet, ReadTxn, StateVector, Update};
 
 /// A group used to manage a single [Collab] object
@@ -356,8 +354,8 @@ impl CollabGroup {
     &self,
     state_vector: StateVector,
   ) -> Result<Vec<u8>, RealtimeError> {
-    {
-      // first check if we need to send any updates
+    if self.state.collab_type != CollabType::Document {
+      // Document clocks alone cannot exclude missing deletions.
       let collab_sv = self.state.state_vector.read().await;
       if *collab_sv <= state_vector {
         return Ok(vec![]);
@@ -570,10 +568,7 @@ impl CollabGroup {
       ));
     }
 
-    let payload = collab_msg.payload();
-
-    // Spawn a blocking task to handle the message
-    let result = Self::handle_message(state, payload, &message_origin, msg_id).await;
+    let result = Self::handle_message(state, &collab_msg).await;
 
     match result {
       Ok(inner_result) => match inner_result {
@@ -589,17 +584,20 @@ impl CollabGroup {
 
   async fn handle_message(
     state: &CollabGroupState,
-    payload: &[u8],
-    message_origin: &CollabOrigin,
-    msg_id: MsgId,
+    message: &ClientCollabMessage,
   ) -> Result<Option<CollabAck>, RealtimeError> {
-    let mut decoder = DecoderV1::from(payload);
+    let msg_id = message.msg_id();
+    let document_init = state.collab_type == CollabType::Document
+      && matches!(message, ClientCollabMessage::ClientInitSync { .. });
+    // A snapshot can cover this sequence. Concurrent broadcasts may arrive while it loads.
+    let snapshot_seq = state.seq_no.load(Ordering::SeqCst);
+    let mut decoder = DecoderV1::from(message.payload().as_ref());
     let reader = MessageReader::new(&mut decoder);
     let mut ack_response = None;
     for msg in reader {
       match msg {
         Ok(msg) => {
-          match Self::handle_protocol_message(state, message_origin, msg).await {
+          match Self::handle_protocol_message(state, message.origin(), msg, document_init).await {
             Ok(payload) => {
               // One ClientCollabMessage can have multiple Yrs [Message] in it, but we only need to
               // send one ack back to the client.
@@ -609,7 +607,11 @@ impl CollabGroup {
                     CollabOrigin::Server,
                     state.object_id.to_string(),
                     msg_id,
-                    state.seq_no.load(Ordering::SeqCst),
+                    if document_init {
+                      snapshot_seq
+                    } else {
+                      state.seq_no.load(Ordering::SeqCst)
+                    },
                   )
                   .with_payload(payload.unwrap_or_default()),
                 );
@@ -656,12 +658,16 @@ impl CollabGroup {
     state: &CollabGroupState,
     origin: &CollabOrigin,
     msg: Message,
+    document_init: bool,
   ) -> Result<Option<Vec<u8>>, RTProtocolError> {
     match msg {
       Message::Sync(msg) => match msg {
+        SyncMessage::SyncStep1(sv) if document_init => {
+          Self::exchange_missing_updates(state, &sv).await
+        },
         SyncMessage::SyncStep1(sv) => Self::handle_sync_step1(state, &sv).await,
-        SyncMessage::SyncStep2(update) => Self::handle_sync_step2(state, origin, update).await,
-        SyncMessage::Update(update) => Self::handle_update(state, origin, update).await,
+        SyncMessage::SyncStep2(update) => Self::handle_update(state, origin, update, true).await,
+        SyncMessage::Update(update) => Self::handle_update(state, origin, update, false).await,
       },
       //FIXME: where is the QueryAwareness protocol?
       Message::Awareness(update) => Self::handle_awareness_update(state, origin, update).await,
@@ -714,7 +720,15 @@ impl CollabGroup {
       }
     }
 
-    // we need to reconstruct document state on the server side
+    Self::exchange_missing_updates(state, client_sv).await
+  }
+
+  // A reconnect also has to exchange delete sets when both insertion clocks match.
+  // The live Redis tail may contain edits newer than the persisted snapshot.
+  async fn exchange_missing_updates(
+    state: &CollabGroupState,
+    client_sv: &StateVector,
+  ) -> Result<Option<Vec<u8>>, RTProtocolError> {
     tracing::debug!("loading collab {}", state.object_id);
     let snapshot = state
       .persister
@@ -722,26 +736,15 @@ impl CollabGroup {
       .await
       .map_err(|err| RTProtocolError::Internal(err.into()))?;
 
-    // prepare document state update and state vector
     let tx = snapshot.collab.transact();
-    let doc_state = tx.encode_diff_v1(client_sv);
-    let local_sv = tx.state_vector();
-    drop(tx);
-
-    // Retrieve the latest document state from the client after they return online from offline editing.
-    tracing::trace!("sending missing data to client ({} bytes)", doc_state.len());
-    let mut encoder = EncoderV1::new();
-    Message::Sync(SyncMessage::SyncStep2(doc_state)).encode(&mut encoder);
-    //FIXME: this should never happen as response to sync step 1 from the client, but rather be
-    //  send when a connection is established
-    Message::Sync(SyncMessage::SyncStep1(local_sv)).encode(&mut encoder);
-    Ok(Some(encoder.to_vec()))
+    Ok(Some(collab_rt_protocol::encode_sync_reply(&tx, client_sv)))
   }
 
-  async fn handle_sync_step2(
+  async fn handle_update(
     state: &CollabGroupState,
     origin: &CollabOrigin,
     update: Vec<u8>,
+    handshake_reply: bool,
   ) -> Result<Option<Vec<u8>>, RTProtocolError> {
     state.metrics.collab_size.observe(update.len() as f64);
 
@@ -764,9 +767,28 @@ impl CollabGroup {
       .load_collab_time
       .observe(start.elapsed().as_millis() as f64);
 
+    if decoded_update.is_empty() {
+      return Ok(None);
+    }
+    let update_sv = decoded_update.state_vector_lower();
+    if handshake_reply && state.collab_type == CollabType::Document && update_sv.is_empty() {
+      // Yrs includes all historical deletes in a handshake reply. An unchanged reply
+      // must not create a new Redis entry and broadcast sequence on each reconnect.
+      let snapshot = state
+        .persister
+        .load_compact()
+        .await
+        .map_err(|err| RTProtocolError::Internal(err.into()))?;
+      let known = snapshot.collab.transact().snapshot().delete_set;
+      let mut combined = known.clone();
+      combined.merge(decoded_update.delete_set().clone());
+      if combined == known {
+        return Ok(None);
+      }
+    }
+
     let (should_apply_update, missing_updates) = {
       let current_sv = state.state_vector.read().await;
-      let update_sv = decoded_update.state_vector_lower();
       trace!(
         "Sync step2: {}/{} new update: {:#?}, state vector: {:#?}, server state vector: {:#?}",
         state.object_id,
@@ -836,14 +858,6 @@ impl CollabGroup {
     }
 
     Ok(missing_updates)
-  }
-
-  async fn handle_update(
-    state: &CollabGroupState,
-    origin: &CollabOrigin,
-    update: Vec<u8>,
-  ) -> Result<Option<Vec<u8>>, RTProtocolError> {
-    Self::handle_sync_step2(state, origin, update).await
   }
 
   async fn handle_awareness_update(

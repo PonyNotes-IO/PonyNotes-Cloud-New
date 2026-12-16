@@ -10,10 +10,18 @@ use collab::preclude::Collab;
 use tokio::task::spawn_blocking;
 
 use crate::yrs::updates::decoder::Decode;
-use crate::yrs::updates::encoder::{Encode, Encoder};
+use crate::yrs::updates::encoder::{Encode, Encoder, EncoderV1};
 use crate::yrs::{ReadTxn, StateVector, TransactionMut, Transact, Update};
 
 use crate::message::{CustomMessage, Message, RTProtocolError, SyncMessage, SyncMeta};
+
+/// Send the server diff (including its delete set), then request the client's diff.
+pub fn encode_sync_reply(txn: &impl ReadTxn, client_sv: &StateVector) -> Vec<u8> {
+  let mut encoder = EncoderV1::new();
+  Message::Sync(SyncMessage::SyncStep2(txn.encode_diff_v1(client_sv))).encode(&mut encoder);
+  Message::Sync(SyncMessage::SyncStep1(txn.state_vector())).encode(&mut encoder);
+  encoder.to_vec()
+}
 
 /// A implementation of [CollabSyncProtocol].
 #[derive(Clone)]

@@ -1,21 +1,22 @@
-use std::collections::BinaryHeap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Error;
+#[cfg(test)]
 use collab::core::origin::{CollabClient, CollabOrigin};
 use collab::lock::Mutex;
 use futures_util::SinkExt;
 use tokio::sync::{broadcast, watch, Notify};
-use tokio::time::{interval, sleep};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tracing::{error, trace, warn};
 
 use crate::collab_sync::collab_stream::SeqNumCounter;
-use crate::collab_sync::{SinkConfig, SyncError, SyncObject};
-use collab_rt_entity::{ClientCollabMessage, MsgId, ServerCollabMessage, SinkMessage};
+use crate::collab_sync::{MissUpdateReason, SinkConfig, SyncError, SyncObject};
+use client_api_entity::CollabType;
+use collab_rt_entity::{AckCode, ClientCollabMessage, MsgId, ServerCollabMessage, SinkMessage};
 
 pub struct CollabSink<Sink> {
   uid: i64,
@@ -23,16 +24,16 @@ pub struct CollabSink<Sink> {
   object: SyncObject,
   /// The [Sink] is used to send the messages to the remote. It might be a websocket sink or
   /// other sink that implements the [SinkExt] trait.
-  sender: Arc<Mutex<Sink>>,
+  sender: Mutex<Sink>,
   /// The [SinkQueue] is used to queue the messages that are waiting to be sent to the
   /// remote. It will merge the messages if possible.
   message_queue: Arc<parking_lot::Mutex<SinkQueue<ClientCollabMessage>>>,
-  sending_messages: Arc<parking_lot::Mutex<HashSet<MsgId>>>,
+  progress: watch::Sender<DocumentProgress>,
   /// The [watch::Sender] is used to notify the [CollabSinkRunner] to process the pending messages.
-  /// Sending `false` will stop the [CollabSinkRunner].
+  /// Sending [SinkSignal::Stop] will stop the [CollabSinkRunner].
   notifier: Arc<watch::Sender<SinkSignal>>,
   sync_state_tx: broadcast::Sender<CollabSyncState>,
-  state: Arc<CollabSinkState>,
+  state: CollabSinkState,
   /// 最近一次本地更新入队的时刻，用于「编辑静默」判定。
   last_queued_at: Arc<parking_lot::Mutex<Instant>>,
   /// 当前这批待发消息中，最早一条的入队时刻；队列清空后复位为 `None`。
@@ -75,7 +76,6 @@ impl<Sink> Drop for CollabSink<Sink> {
       trace!("Drop CollabSink {}", self.object.object_id);
     }
 
-    //
     let _ = self.notifier.send(SinkSignal::Stop);
   }
 }
@@ -94,54 +94,10 @@ where
     config: SinkConfig,
   ) -> Self {
     let notifier = Arc::new(notifier);
-    let sender = Arc::new(Mutex::from(sink));
+    let sender = Mutex::from(sink);
     let message_queue = Arc::new(parking_lot::Mutex::new(SinkQueue::new()));
-    let sending_messages = Arc::new(parking_lot::Mutex::new(HashSet::new()));
-    let state = Arc::new(CollabSinkState::new());
-    let send_timeout = config.send_timeout;
-    let mut interval = interval(send_timeout);
-    let weak_sending_messages = Arc::downgrade(&sending_messages);
-
-    let _weak_notifier = Arc::downgrade(&notifier);
-    let _origin = CollabOrigin::Client(CollabClient {
-      uid,
-      device_id: object.device_id.clone(),
-    });
-
-    let cloned_state = state.clone();
-    let weak_notifier = Arc::downgrade(&notifier);
-    tokio::spawn(async move {
-      // Initial delay to make sure the first tick waits for the configured ACK timeout.
-      sleep(send_timeout).await;
-      loop {
-        interval.tick().await;
-        match weak_notifier.upgrade() {
-          Some(notifier) => {
-            if cloned_state.pause_sync.load(Ordering::SeqCst) {
-              continue;
-            }
-
-            // Removing the flying messages allows for the re-sending of the top k messages in the message queue.
-            if let Some(sending_messages) = weak_sending_messages.upgrade() {
-              // Remove all in-flight messages after the ACK timeout so they can be retried.
-              if cloned_state
-                .latest_sync
-                .is_time_for_next_sync(send_timeout)
-                .await
-              {
-                sending_messages.lock().clear();
-              }
-            }
-
-            if notifier.send(SinkSignal::Proceed).is_err() {
-              break;
-            }
-          },
-          None => break,
-        }
-      }
-    });
-
+    let state = CollabSinkState::new(config.start_paused);
+    let (progress, _) = watch::channel(DocumentProgress::Idle);
     Self {
       uid,
       object,
@@ -150,12 +106,35 @@ where
       notifier,
       sync_state_tx,
       config,
-      sending_messages,
+      progress,
       state,
       last_queued_at: Arc::new(parking_lot::Mutex::new(Instant::now())),
       first_pending_at: Arc::new(parking_lot::Mutex::new(None)),
       force_notify: Arc::new(Notify::new()),
     }
+  }
+
+  pub(super) fn subscribe_progress(&self) -> watch::Receiver<DocumentProgress> {
+    self.progress.subscribe()
+  }
+
+  // Only a content ACK can restart the clock for an unconfirmed edit.
+  fn mark_pending(&self) {
+    if self.object.collab_type == CollabType::Document
+      && !self.state.pause_sync.load(Ordering::SeqCst)
+    {
+      self.progress.send_if_modified(|progress| {
+        if *progress != DocumentProgress::Idle {
+          return false;
+        }
+        *progress = DocumentProgress::Waiting(Instant::now());
+        true
+      });
+    }
+  }
+
+  pub(super) async fn replace_sender(&self, sender: Sink) {
+    *self.sender.lock().await = sender;
   }
 
   /// 距离可以推送还需等待多久。
@@ -193,10 +172,26 @@ where
   /// [PartialOrd] trait. Check out the [CollabMessage] for more details.
   ///
   pub fn queue_msg(&self, f: impl FnOnce(MsgId) -> ClientCollabMessage) {
-    let _ = self.sync_state_tx.send(CollabSyncState::Syncing);
     let mut msg_queue = self.message_queue.lock();
     let msg_id = self.state.id_counter.next();
     let new_msg = f(msg_id);
+    if new_msg.is_ping_sync() {
+      if self.state.pause_sync.load(Ordering::SeqCst)
+        || msg_queue.iter().any(|item| item.message().is_ping_sync())
+      {
+        return;
+      }
+      msg_queue.push_msg(msg_id, new_msg);
+      drop(msg_queue);
+      let _ = self.notifier.send(SinkSignal::Proceed);
+      return;
+    }
+    if !new_msg.is_awareness_sync() {
+      self.mark_pending();
+      if !self.state.write_denied.load(Ordering::SeqCst) {
+        let _ = self.sync_state_tx.send(CollabSyncState::Syncing);
+      }
+    }
     msg_queue.push_msg(msg_id, new_msg);
     drop(msg_queue);
     self.merge();
@@ -222,18 +217,24 @@ where
       .send(SinkSignal::ProcessAfter(self.config.send_delay));
   }
 
-  /// When queue the init message, the sink will clear all the pending messages and send the init
-  /// message immediately.
+  /// Prioritize the new handshake. Keep unacknowledged document edits for replay,
+  /// including when the peer still uses the old state-vector-only handshake.
   pub fn queue_init_sync(&self, f: impl FnOnce(MsgId) -> ClientCollabMessage) {
-    let _ = self.sync_state_tx.send(CollabSyncState::Syncing);
-    self.clear();
-
-    // When the client is connected, remove all pending messages and send the init message.
     let mut msg_queue = self.message_queue.lock();
+    if self.state.write_denied.swap(false, Ordering::SeqCst) {
+      self.progress.send_replace(DocumentProgress::Idle);
+    }
+    self.mark_pending();
+    let _ = self.sync_state_tx.send(CollabSyncState::Syncing);
+    msg_queue.in_flight.clear();
+    msg_queue.retain(|item| {
+      self.object.collab_type == CollabType::Document && item.message().is_update_sync()
+    });
     let msg_id = self.state.id_counter.next();
     let init_sync = f(msg_id);
     msg_queue.push_msg(msg_id, init_sync);
     self.state.did_queue_int_sync.store(true, Ordering::SeqCst);
+    drop(msg_queue);
     let _ = self.notifier.send(SinkSignal::Proceed);
   }
 
@@ -255,8 +256,22 @@ where
   }
 
   pub fn clear(&self) {
-    self.message_queue.lock().clear();
-    self.sending_messages.lock().clear();
+    let mut queue = self.message_queue.lock();
+    queue.clear();
+    queue.in_flight.clear();
+    self.progress.send_replace(DocumentProgress::Idle);
+  }
+
+  pub(crate) fn handle_missing_update_ack(&self, server_vector: &[u8]) -> SyncError {
+    if self.object.collab_type == CollabType::Document {
+      // Restart the two-way handshake. A negative ACK does not confirm any deletes.
+      return SyncError::CannotApplyUpdate;
+    }
+    self.clear();
+    SyncError::MissUpdates {
+      state_vector_v1: Some(server_vector.to_vec()),
+      reason: MissUpdateReason::ServerMissUpdates,
+    }
   }
 
   pub fn pause(&self) {
@@ -264,7 +279,10 @@ where
       trace!("{}:{} pause", self.uid, self.object.object_id);
     }
 
+    // Serialize with mark_pending and ACK progress updates.
+    let _queue = self.message_queue.lock();
     self.state.pause_sync.store(true, Ordering::SeqCst);
+    self.progress.send_replace(DocumentProgress::Idle);
   }
 
   pub fn resume(&self) {
@@ -272,7 +290,11 @@ where
       trace!("{}:{} resume", self.uid, self.object.object_id);
     }
 
+    let queue = self.message_queue.lock();
     self.state.pause_sync.store(false, Ordering::SeqCst);
+    if queue.iter().any(|item| tracks_sync(item.message())) {
+      self.mark_pending();
+    }
   }
 
   pub fn sync_trigger(&self) -> SyncTrigger {
@@ -283,6 +305,10 @@ where
     }
   }
 
+  pub(crate) fn awaiting_ack(&self, msg_id: MsgId) -> bool {
+    self.message_queue.lock().in_flight.contains_key(&msg_id)
+  }
+
   /// Notify the sink to process the next message and mark the current message as done.
   /// Returns bool value to indicate whether the message is valid.
   pub async fn validate_response(
@@ -291,194 +317,145 @@ where
     server_message: &ServerCollabMessage,
     seq_num_counter: &Arc<SeqNumCounter>,
   ) -> Result<bool, SyncError> {
-    // safety: msg_id is not None
-    let income_message_id = msg_id;
-    let mut sending_messages = self.sending_messages.lock();
-
-    // if the message id is not in the sending messages, it means the message is invalid.
-    if !sending_messages.contains(&income_message_id) {
-      if cfg!(feature = "sync_verbose_log") {
-        trace!(
-          "{}: sending messages:{:?} not contains {}",
-          self.object.object_id,
-          sending_messages,
-          income_message_id
-        );
-      }
+    let mut queue = self.message_queue.lock();
+    if queue.in_flight.remove(&msg_id).is_none() {
       return Ok(false);
     }
-
-    let mut message_queue = self.message_queue.lock();
-    let mut is_valid = false;
-
-    // 【修复协作同步中途停止 2026-07-30】
-    //
-    // 此前这里只比对**队首**：pop 出队首，若其 msg_id 与 ack 不符就原样 push 回去、
-    // 丢弃这条 ack（is_valid 保持 false，且不从 sending_messages 移除）。
-    //
-    // 但队列是按优先级排序的 BinaryHeap，并非发送顺序：
-    // ClientInitSync / ServerInitSync 一律排在最前（见 collab-rt-entity 的
-    // `impl Ord for ClientCollabMessage`），普通更新才按 msg_id 递增。
-    // 因此一旦发生重连或缺更新触发 InitSync，它会插到队首，
-    // 先前已发出的普通更新的 ack 回来时就与队首错配，**全部被丢弃**。
-    // 实测日志（两端合计 40 次）：
-    //   `expect message id:137, but receive:128 / 129 / 134 / 135`
-    //
-    // 后果：这些消息既不从队列移除、也不从 sending_messages 移除，
-    // 只能等 send_timeout（本项目配置为 8s）到期后被整体清空并**重发**——
-    // 服务端其实早已处理过，属纯粹重复；且 is_valid=false 使得
-    // seq_num 不被记录，后续 check_ack_broadcast_contiguous 更易判定为缺更新，
-    // 从而再触发一次 InitSync，形成"错配 → 重发 → 再错配"的自我强化循环，
-    // 表现为协作编辑一开始正常、过一会儿就不同步了。
-    //
-    // 改为按 msg_id 精确移除：ack 对应哪条就移除哪条，不再依赖它是否恰好在队首。
-    // 队首本就该等自己的 ack，不应因为别人的 ack 先到而被误判。
-    let before = message_queue.len();
-    message_queue.retain(|item| item.msg_id() != income_message_id);
-    if message_queue.len() < before {
-      is_valid = true;
-      sending_messages.remove(&income_message_id);
-    } else {
-      // 走到这里说明 sending_messages 认为它在途、队列里却没有，
-      // 属状态不一致（例如已被超时清理逻辑移出队列）。
-      // 仍从在途集合中摘除，避免它永久滞留、阻碍后续判定。
-      sending_messages.remove(&income_message_id);
-      if cfg!(feature = "sync_verbose_log") {
-        trace!(
-          "{}: ack {} not found in queue, dropped from sending set",
-          self.object.object_id,
-          income_message_id
-        );
-      }
-    }
-
-    if is_valid {
-      if let ServerCollabMessage::ClientAck(ack) = server_message {
-        if let Some(seq_num) = ack.get_seq_num() {
-          seq_num_counter.store_ack_seq_num(seq_num);
-          seq_num_counter.check_ack_broadcast_contiguous(&self.object.object_id)?;
-        }
-      }
-    }
-    // Check if all non-ping messages have been sent
-    let all_non_ping_messages_sent = !message_queue
-      .iter()
-      .any(|item| !item.message().is_ping_sync());
-
-    // If there are no non-ping messages left in the queue, it indicates all messages have been sent
-    if all_non_ping_messages_sent {
-      if let Err(err) = self.sync_state_tx.send(CollabSyncState::Finished) {
-        error!(
-          "Failed to send SinkState::Finished for object_id '{}': {}",
-          self.object.object_id, err
-        );
-      }
-    } else if cfg!(feature = "sync_verbose_log") {
-      trace!(
-        "{}: pending count:{} ids:{}",
-        self.object.object_id,
-        message_queue.len(),
-        message_queue
+    if let ServerCollabMessage::ClientAck(ack) = server_message {
+      if self.object.collab_type == CollabType::Document
+        && ack.get_code() == AckCode::PermissionDenied
+        && queue
           .iter()
-          .map(|item| item.msg_id().to_string())
-          .collect::<Vec<_>>()
-          .join(",")
-      );
-    }
-
-    Ok(is_valid)
-  }
-
-  async fn process_next_msg(&self) {
-    let is_empty_queue = self
-      .message_queue
-      .try_lock()
-      .map(|q| q.is_empty())
-      .unwrap_or(true);
-    if is_empty_queue {
-      return;
-    }
-
-    let items = {
-      let (mut msg_queue, mut sending_messages) = match (
-        self.message_queue.try_lock(),
-        self.sending_messages.try_lock(),
-      ) {
-        (Some(msg_queue), Some(sending_messages)) => (msg_queue, sending_messages),
-        _ => {
-          warn!(
-            "{}: failed to acquire the lock of the sink, retry later",
-            self.object.object_id
-          );
-          retry_later(Arc::downgrade(&self.notifier));
-          return;
-        },
-      };
-      let batch = get_next_batch_item(&self.state, &mut sending_messages, &mut msg_queue);
-      // 队列取空即复位 max_hold 计时起点，否则下一批会带着上一批的 hold 时长，
-      // 一入队就判定触顶，静默推送形同虚设。
-      if msg_queue.is_empty() {
-        *self.first_pending_at.lock() = None;
+          .any(|item| item.msg_id() == msg_id && tracks_sync(item.message()))
+      {
+        // Keep the local edit for the next authorized handshake.
+        self.state.write_denied.store(true, Ordering::SeqCst);
+        queue.in_flight.clear();
+        self.progress.send_replace(DocumentProgress::WriteDenied);
+        warn!(
+          "{}: write denied, msg_id={}, pending={}",
+          self.object.object_id,
+          msg_id,
+          queue.len()
+        );
+        return Ok(true);
       }
-      batch
+    }
+    // The heap is priority ordered. An ACK may refer to any in-flight item.
+    let mut acknowledged = None;
+    queue.retain(|item| {
+      if item.msg_id() == msg_id {
+        acknowledged = Some(item.message().clone());
+        false
+      } else {
+        true
+      }
+    });
+    let Some(message) = acknowledged else {
+      return Ok(false);
     };
-    self.send_immediately(items).await;
+    if let ServerCollabMessage::ClientAck(ack) = server_message {
+      let document = self.object.collab_type == CollabType::Document;
+      let Some(seq) = ack.get_seq_num() else {
+        return Ok(true);
+      };
+      if document {
+        if message.is_client_init_sync() && !ack.payload.is_empty() {
+          seq_num_counter.store_broadcast_seq_num(seq);
+        } else if message.is_ping_sync() {
+          seq_num_counter.check_document_sequence(seq)?;
+        }
+      } else {
+        seq_num_counter.store_ack_seq_num(seq);
+        seq_num_counter.check_ack_broadcast_contiguous(&self.object.object_id)?;
+      }
+    }
+
+    if tracks_sync(&message) && !self.state.write_denied.load(Ordering::SeqCst) {
+      if !queue.iter().any(|item| tracks_sync(item.message())) {
+        if let DocumentProgress::Waiting(since) = self.progress.send_replace(DocumentProgress::Idle)
+        {
+          if since.elapsed() >= self.config.send_timeout {
+            tracing::info!(
+              "{}: document sync recovered, msg_id={}, elapsed_ms={}",
+              self.object.object_id,
+              msg_id,
+              since.elapsed().as_millis()
+            );
+          }
+        }
+        *self.first_pending_at.lock() = None;
+        let _ = self.sync_state_tx.send(CollabSyncState::Finished);
+      } else if self.object.collab_type == CollabType::Document
+        && message.is_update_sync()
+        && !self.state.pause_sync.load(Ordering::SeqCst)
+        && !queue
+          .iter()
+          .any(|item| item.msg_id() < msg_id && item.message().is_update_sync())
+      {
+        self
+          .progress
+          .send_replace(DocumentProgress::Waiting(Instant::now()));
+      }
+    }
+    Ok(true)
   }
 
-  async fn send_immediately(&self, items: Vec<QueueItem<ClientCollabMessage>>) {
-    if items.is_empty() {
-      return;
+  async fn process_next_msg(&self) -> Option<Instant> {
+    let (items, deadline) = {
+      let Some(mut queue) = self.message_queue.try_lock() else {
+        warn!("{}: sync queue busy, retry in 200ms", self.object.object_id);
+        return Some(Instant::now() + Duration::from_millis(200));
+      };
+      if self.state.pause_sync.load(Ordering::SeqCst) {
+        return None;
+      }
+      let batch = get_next_batch_item(
+        &self.state,
+        &mut queue,
+        self.config.send_timeout,
+        &self.object,
+      );
+      let deadline = if self.object.collab_type == CollabType::Document {
+        queue.in_flight.values().copied().min()
+      } else {
+        queue
+          .peek()
+          .and_then(|item| queue.in_flight.get(&item.msg_id()).copied())
+      };
+      (batch, deadline)
+    };
+    if !items.is_empty() {
+      let message_ids: Vec<_> = items.iter().map(QueueItem::msg_id).collect();
+      let messages = items.into_iter().map(QueueItem::into_message).collect();
+      let mut sender = self.sender.lock().await;
+      match timeout(self.config.send_timeout, sender.send(messages)).await {
+        Ok(Ok(())) => {},
+        Ok(Err(err)) => {
+          error!(
+            "{}: send failed for {:?}: {:?}",
+            self.object.object_id,
+            message_ids,
+            err.into()
+          );
+        },
+        Err(_) => warn!(
+          "{}: send timed out for {:?}",
+          self.object.object_id, message_ids
+        ),
+      }
     }
-
-    let message_ids = items.iter().map(|item| item.msg_id()).collect::<Vec<_>>();
-    let messages = items
-      .into_iter()
-      .map(|item| item.into_message())
-      .collect::<Vec<_>>();
-    match self.sender.try_lock() {
-      Ok(mut sender) => {
-        self.state.latest_sync.update_timestamp().await;
-        match sender.send(messages).await {
-          Ok(_) => {
-            if cfg!(feature = "sync_verbose_log") {
-              trace!(
-                "🔥client sending {} messages {:?}",
-                self.object.object_id,
-                message_ids
-              );
-            }
-          },
-          Err(err) => {
-            error!("Failed to send error: {:?}", err.into());
-            self
-              .sending_messages
-              .lock()
-              .retain(|id| !message_ids.contains(id));
-          },
-        }
-      },
-      Err(_) => {
-        warn!("failed to acquire the lock of the sink, retry later");
-        self
-          .sending_messages
-          .lock()
-          .retain(|id| !message_ids.contains(id));
-        retry_later(Arc::downgrade(&self.notifier));
-      },
-    }
+    deadline
   }
 
   fn merge(&self) {
-    if let (Some(sending_messages), Some(mut msg_queue)) = (
-      self.sending_messages.try_lock(),
-      self.message_queue.try_lock(),
-    ) {
+    if let Some(mut msg_queue) = self.message_queue.try_lock() {
       let mut items: Vec<QueueItem<ClientCollabMessage>> = Vec::with_capacity(msg_queue.len());
       let mut merged_ids = HashMap::new();
       while let Some(next) = msg_queue.pop() {
         // If the message is in the flying messages, it means the message is sending to the remote.
         // So don't merge the message.
-        if sending_messages.contains(&next.msg_id()) {
+        if next.attempts > 0 {
           items.push(next);
           continue;
         }
@@ -488,11 +465,14 @@ where
         // 2. The last message can be merged and the next message can be merged.
         // 3. The last message's payload size is less than the maximum payload size.
         if let Some(last) = items.last_mut() {
-          let can_merge = !sending_messages.contains(&last.msg_id())
+          let can_merge = last.attempts == 0
             && last.message().payload_size() < self.config.maximum_payload_size
             && last.mergeable()
             && next.mergeable()
-            && last.merge(&next, &self.config.maximum_payload_size).is_ok();
+            && matches!(
+              last.merge(&next, &self.config.maximum_payload_size),
+              Ok(true)
+            );
           if can_merge {
             merged_ids
               .entry(last.msg_id())
@@ -526,60 +506,85 @@ where
   }
 }
 
-fn get_next_batch_item(
-  state: &Arc<CollabSinkState>,
-  sending_messages: &mut HashSet<MsgId>,
-  msg_queue: &mut SinkQueue<ClientCollabMessage>,
-) -> Vec<QueueItem<ClientCollabMessage>> {
-  let mut next_sending_items = vec![];
-  let mut requeue_items = vec![];
+fn tracks_sync(message: &ClientCollabMessage) -> bool {
+  !message.is_ping_sync() && !message.is_awareness_sync()
+}
 
-  while let Some(item) = msg_queue.pop() {
-    // If we've already selected 20 items for sending, or if the current message
-    // is already being sent (exists in sending_messages), we requeue the current item
-    // and break out of the loop to prevent sending too many messages at once or
-    // sending the same message twice.
-    if next_sending_items.len() >= 20 || sending_messages.contains(&item.msg_id()) {
-      requeue_items.push(item);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DocumentProgress {
+  Idle,
+  Waiting(Instant),
+  WriteDenied,
+}
+
+fn get_next_batch_item(
+  state: &CollabSinkState,
+  msg_queue: &mut SinkQueue<ClientCollabMessage>,
+  timeout: Duration,
+  object: &SyncObject,
+) -> Vec<QueueItem<ClientCollabMessage>> {
+  const MAX_IN_FLIGHT: usize = 20;
+  if !state.did_queue_int_sync.load(Ordering::SeqCst) {
+    return Vec::new();
+  }
+  let write_denied = state.write_denied.load(Ordering::SeqCst);
+  let mut batch = Vec::new();
+  let mut requeue = Vec::new();
+  let now = Instant::now();
+  while batch.len() < MAX_IN_FLIGHT {
+    let Some(mut item) = msg_queue.pop() else {
+      break;
+    };
+    let id = item.msg_id();
+    let init = item.message().is_client_init_sync();
+    // Read-only documents must still check for missed remote broadcasts.
+    if write_denied && tracks_sync(item.message()) {
+      requeue.push(item);
+      continue;
+    }
+    if let Some(deadline) = msg_queue.in_flight.get(&id) {
+      if now < *deadline {
+        requeue.push(item);
+        if init || object.collab_type != CollabType::Document {
+          break;
+        }
+        continue;
+      }
+      warn!(
+        "{}: ACK timeout, retry msg_id={}, attempt={}, pending={}",
+        object.object_id,
+        id,
+        item.attempts.saturating_add(1),
+        msg_queue.len() + requeue.len() + 1
+      );
+    } else if msg_queue.in_flight.len() >= MAX_IN_FLIGHT {
+      requeue.push(item);
+      if msg_queue
+        .in_flight
+        .values()
+        .any(|deadline| *deadline <= now)
+      {
+        continue;
+      }
       break;
     }
 
-    // Check if the current item is an initial synchronization message.
-    let is_init_sync = item.message().is_client_init_sync();
-
-    // Determine if the message should be sent. Messages are sent if the initial sync
-    // has already been queued (did_queue_int_sync is true) or if it's an initial sync message.
-    // This ensures that initial sync messages are prioritized and that other messages
-    // are only sent after the initial sync has been queued.
-    if state.did_queue_int_sync.load(Ordering::SeqCst) || is_init_sync {
-      next_sending_items.push(item.clone());
-      requeue_items.push(item);
-      // If the current item is an initial sync message, we've prioritized it for sending,
-      // so break the loop to handle its sending immediately.
-      if is_init_sync {
-        break;
-      }
+    // Keep a transmitted ID bound to its original payload even across a handshake.
+    item.attempts = item.attempts.saturating_add(1);
+    let delay = if object.collab_type == CollabType::Document && item.attempts > 3 {
+      (timeout * (1 << (item.attempts - 3).min(3))).min(Duration::from_secs(60))
     } else {
-      // If the current message does not meet the conditions for immediate sending
-      // (e.g., initial sync hasn't been queued yet and this isn't an initial sync message),
-      // we requeue it to attempt sending later.
-      requeue_items.push(item);
+      timeout
+    };
+    msg_queue.in_flight.insert(id, now + delay);
+    batch.push(item.clone());
+    requeue.push(item);
+    if init {
+      break;
     }
   }
-
-  msg_queue.extend(requeue_items);
-  let message_ids = next_sending_items
-    .iter()
-    .map(|item| item.msg_id())
-    .collect::<Vec<_>>();
-  sending_messages.extend(message_ids);
-  next_sending_items
-}
-
-fn retry_later(weak_notifier: Weak<watch::Sender<SinkSignal>>) {
-  if let Some(notifier) = weak_notifier.upgrade() {
-    let _ = notifier.send(SinkSignal::ProcessAfter(Duration::from_millis(200)));
-  }
+  msg_queue.extend(requeue);
+  batch
 }
 
 pub struct CollabSinkRunner;
@@ -593,19 +598,29 @@ impl CollabSinkRunner {
     E: Into<anyhow::Error> + Send + Sync + 'static,
     Sink: SinkExt<Vec<ClientCollabMessage>, Error = E> + Send + Sync + Unpin + 'static,
   {
+    let mut deadline = None;
     loop {
-      // stops the runner if the notifier was closed.
-      if notifier.changed().await.is_err() {
-        break;
-      }
+      let signal = if let Some(at) = deadline {
+        match timeout_at(at, notifier.changed()).await {
+          Ok(Ok(())) => notifier.borrow_and_update().clone(),
+          Ok(Err(_)) => break,
+          Err(_) => SinkSignal::Proceed,
+        }
+      } else {
+        if notifier.changed().await.is_err() {
+          break;
+        }
+        notifier.borrow_and_update().clone()
+      };
       if let Some(sync_sink) = weak_sink.upgrade() {
-        let value = notifier.borrow().clone();
-        match value {
+        match signal {
           SinkSignal::Stop => break,
-          SinkSignal::Proceed => {
-            sync_sink.process_next_msg().await;
-          },
+          SinkSignal::Proceed => {},
           SinkSignal::ProcessAfter(delay) => {
+            // A new batch must not postpone an earlier ACK or lock retry.
+            let delay = deadline.map_or(delay, |at| {
+              delay.min(at.saturating_duration_since(Instant::now()))
+            });
             tokio::select! {
               _ = sleep(delay) => {},
               _ = sync_sink.force_notify.notified() => {},
@@ -614,14 +629,20 @@ impl CollabSinkRunner {
             // 或自首条待发消息入队起已 hold 满 max_hold 时强制推。
             // 未启用时 remaining_idle_wait 恒为 None，行为与原先完全一致。
             while let Some(wait) = sync_sink.remaining_idle_wait() {
+              let wait = deadline.map_or(wait, |at| {
+                wait.min(at.saturating_duration_since(Instant::now()))
+              });
+              if wait.is_zero() {
+                break;
+              }
               tokio::select! {
                 _ = sleep(wait) => {},
                 _ = sync_sink.force_notify.notified() => break,
               }
             }
-            sync_sink.process_next_msg().await;
           },
         }
+        deadline = sync_sink.process_next_msg().await;
       } else {
         break;
       }
@@ -646,43 +667,19 @@ impl DefaultMsgIdCounter {
   }
 }
 
-pub(crate) struct SyncTimestamp {
-  last_sync: Mutex<Instant>,
-}
-
-impl SyncTimestamp {
-  fn new() -> Self {
-    let now = Instant::now();
-    SyncTimestamp {
-      last_sync: Mutex::from(now.checked_sub(Duration::from_secs(60)).unwrap_or(now)),
-    }
-  }
-
-  /// Indicate the duration is passed since the last sync. The last sync timestamp will be updated
-  /// after sending a new message
-  pub async fn is_time_for_next_sync(&self, duration: Duration) -> bool {
-    Instant::now().duration_since(*self.last_sync.lock().await) > duration
-  }
-
-  async fn update_timestamp(&self) {
-    let mut last_sync_locked = self.last_sync.lock().await;
-    *last_sync_locked = Instant::now();
-  }
-}
-
 pub(crate) struct CollabSinkState {
-  pub(crate) latest_sync: SyncTimestamp,
   pub(crate) pause_sync: AtomicBool,
+  write_denied: AtomicBool,
   pub(crate) id_counter: DefaultMsgIdCounter,
   pub(crate) did_queue_int_sync: AtomicBool,
 }
 
 impl CollabSinkState {
-  fn new() -> Self {
+  fn new(start_paused: bool) -> Self {
     let msg_id_counter = DefaultMsgIdCounter::new();
     CollabSinkState {
-      latest_sync: SyncTimestamp::new(),
-      pause_sync: AtomicBool::new(false),
+      pause_sync: AtomicBool::new(start_paused),
+      write_denied: AtomicBool::new(false),
       id_counter: msg_id_counter,
       did_queue_int_sync: Default::default(),
     }
@@ -737,6 +734,8 @@ mod sync_trigger_tests {
 
 pub(crate) struct SinkQueue<Msg> {
   queue: BinaryHeap<QueueItem<Msg>>,
+  // A single lock protects queue membership and each message's ACK deadline.
+  in_flight: HashMap<MsgId, Instant>,
 }
 
 impl<Msg> SinkQueue<Msg>
@@ -746,6 +745,7 @@ where
   pub(crate) fn new() -> Self {
     Self {
       queue: Default::default(),
+      in_flight: HashMap::new(),
     }
   }
 
@@ -782,6 +782,7 @@ where
 pub(crate) struct QueueItem<Msg> {
   inner: Msg,
   msg_id: MsgId,
+  attempts: u32,
 }
 
 impl<Msg> QueueItem<Msg>
@@ -789,7 +790,11 @@ where
   Msg: SinkMessage,
 {
   pub fn new(msg: Msg, msg_id: MsgId) -> Self {
-    Self { inner: msg, msg_id }
+    Self {
+      inner: msg,
+      msg_id,
+      attempts: 0,
+    }
   }
 
   pub fn message(&self) -> &Msg {
@@ -846,7 +851,6 @@ where
     self.inner.cmp(&other.inner)
   }
 }
-
 
 #[cfg(test)]
 mod ack_removal_tests {
