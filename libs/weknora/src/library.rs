@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub const ACTIONS: &[&str] = &[
   "bases",
   "create",
+  "create_configured",
   "save_answer",
   "note_import_options",
   "import_notes",
@@ -268,7 +269,7 @@ pub async fn execute(
   ) {
     return crate::content::execute(pool, client, session, token, action, payload).await;
   }
-  if matches!(action, "create" | "duplicate") {
+  if matches!(action, "create" | "create_configured" | "duplicate") {
     return create(pool, client, session, payload, action == "duplicate").await;
   }
   if matches!(
@@ -474,6 +475,50 @@ async fn manage_base(
   Ok(json!({"updated":true}))
 }
 
+fn create_base_settings(payload: &Value, faq: bool) -> Result<Value> {
+  let mut settings = json!({});
+  if let Some(description) = payload.get("description") {
+    let description = description
+      .as_str()
+      .ok_or_else(|| anyhow!(Rejected(400)))?
+      .trim();
+    require(description.chars().count() <= 200, 400)?;
+    settings["description"] = json!(description);
+  }
+  if let Some(strategy) = payload.get("indexing_strategy") {
+    let rag = strategy["vector_enabled"].as_bool();
+    let wiki = strategy["wiki_enabled"].as_bool();
+    require(
+      !faq
+        && strategy.as_object().is_some_and(|fields| fields.len() == 3)
+        && rag.is_some()
+        && strategy["keyword_enabled"].as_bool() == rag
+        && wiki.is_some()
+        && (rag == Some(true) || wiki == Some(true)),
+      400,
+    )?;
+    settings["indexing_strategy"] = strategy.clone();
+    settings["indexing_strategy"]["graph_enabled"] = json!(false);
+  }
+  if let Some(config) = payload.get("faq_config") {
+    require(
+      faq
+        && config.as_object().is_some_and(|fields| fields.len() == 2)
+        && matches!(
+          config["index_mode"].as_str(),
+          Some("question_only" | "question_answer")
+        )
+        && matches!(
+          config["question_index_mode"].as_str(),
+          Some("combined" | "separate")
+        ),
+      400,
+    )?;
+    settings["faq_config"] = config.clone();
+  }
+  Ok(settings)
+}
+
 async fn create(
   pool: &PgPool,
   client: &Client,
@@ -509,6 +554,10 @@ async fn create(
       None if payload.get("type").is_none() => {},
       _ => require(false, 400)?,
     }
+    let settings = create_base_settings(payload, expected["type"] == "faq")?;
+    if settings != json!({}) {
+      expected["create_settings"] = settings;
+    }
   }
   if let Some(source) = &source {
     expected["copied_from"] = json!(source);
@@ -520,6 +569,7 @@ async fn create(
     require(
       record.get("copied_from") == expected.get("copied_from")
         && record.get("type") == expected.get("type")
+        && record.get("create_settings") == expected.get("create_settings")
         && expected
           .as_object()
           .unwrap()
@@ -579,6 +629,9 @@ async fn create(
         let mut body = json!({"id":bid,"name":record["name"],"type":record["type"].as_str().unwrap_or("document"),
           "embedding_model_id":embedding,"summary_model_id":state["service"]["summary_model_id"].as_str().unwrap_or(""),
           "description":"小马笔记知识库"});
+        if let Some(settings) = record["create_settings"].as_object() {
+          body.as_object_mut().unwrap().extend(settings.clone());
+        }
         if let Some(source) = &source {
           let info = session.accessible(&wid, source, &config, &state)?;
           require(info["can_manage"] == true, 403)?;
@@ -645,6 +698,12 @@ async fn create(
       kb["id"] == bid && kb["embedding_model_id"] == embedding,
       "knowledge base binding mismatch"
     );
+    if let Some(settings) = record["create_settings"].as_object() {
+      ensure!(
+        settings.iter().all(|(field, value)| kb[field] == *value),
+        "engine did not apply requested knowledge base settings"
+      );
+    }
     config["bases"][&bid]["ready"] = json!(true);
     save(&mut transaction, &config).await?;
   }

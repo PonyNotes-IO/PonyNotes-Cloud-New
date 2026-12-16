@@ -335,6 +335,16 @@ pub async fn execute(
 ) -> Result<Value> {
   use crate::knowledge_chat as chat;
   let wid = library::uuid(input, "workspace_id")?.to_string();
+  if input["creating"] == true && matches!(action, "settings_catalog" | "preview_chunking") {
+    session.can_write(&wid)?;
+    let mut connection = pool.acquire().await?;
+    let (state, _) = library::load(&mut connection, false).await?;
+    drop(connection);
+    if action == "settings_catalog" {
+      return catalog(client, &state, &wid, text(input, "kind")?, "").await;
+    }
+    return preview_chunking(client, text(&state["service"], "api_key")?, input).await;
+  }
   let bid = library::base_id(input, &wid)?;
   let write = action == "save_base_settings";
   if write {
