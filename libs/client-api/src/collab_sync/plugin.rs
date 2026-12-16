@@ -12,28 +12,19 @@ use collab::core::collab_state::SyncState;
 use collab::core::origin::CollabOrigin;
 use collab::preclude::{Collab, CollabPlugin};
 use futures_util::SinkExt;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::time::{sleep_until, Instant};
 use tokio_retry::strategy::FixedInterval;
 use tokio_retry::{Action, Condition, RetryIf};
 use tokio_stream::StreamExt;
-use tracing::{error, trace, warn};
+use tracing::{error, trace};
 use uuid::Uuid;
 
 use client_api_entity::{CollabObject, CollabType};
 use collab_rt_entity::{ClientCollabMessage, ServerCollabMessage, UpdateSync};
 use collab_rt_protocol::{Message, SyncMessage};
 
-use crate::collab_sync::collab_sink::DocumentProgress;
 use crate::collab_sync::collab_stream::CollabRef;
 use crate::collab_sync::{CollabSyncState, SinkConfig, SyncControl, SyncReason, SyncTrigger};
 use crate::ws::{ConnectState, WSConnectStateReceiver};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentSyncIssue {
-  Delayed,
-  WriteDenied,
-}
 
 pub struct SyncPlugin<Sink, Stream, Channel> {
   object: SyncObject,
@@ -89,12 +80,7 @@ where
     let mut sync_state_stream = sync_queue.subscribe_sync_state();
     let sync_state_collab = collab.clone();
     tokio::spawn(async move {
-      loop {
-        let sink_state = match sync_state_stream.recv().await {
-          Ok(state) => state,
-          Err(RecvError::Lagged(_)) => continue,
-          Err(RecvError::Closed) => break,
-        };
+      while let Ok(sink_state) = sync_state_stream.recv().await {
         if let Some(collab) = sync_state_collab.upgrade() {
           let sync_state = match sink_state {
             CollabSyncState::Syncing => SyncState::Syncing,
@@ -112,12 +98,7 @@ where
     let weak_local_collab = collab.clone();
     let weak_sync_queue = Arc::downgrade(&sync_queue);
     tokio::spawn(async move {
-      loop {
-        let connect_state = match ws_connect_state.recv().await {
-          Ok(state) => state,
-          Err(RecvError::Lagged(_)) => continue,
-          Err(RecvError::Closed) => break,
-        };
+      while let Ok(connect_state) = ws_connect_state.recv().await {
         match connect_state {
           ConnectState::Connected => {
             // If the websocket is connected, initialize a new init sync
@@ -155,131 +136,8 @@ where
     }
   }
 
-  /// Recover a single document without disconnecting other open objects.
-  pub fn with_document_recovery(
-    mut self,
-    reopen: impl Fn() -> Option<(Arc<Channel>, Sink, Stream)> + Send + 'static,
-    report: impl Fn(DocumentSyncIssue) + Send + 'static,
-  ) -> Self {
-    if self.object.collab_type != CollabType::Document {
-      return self;
-    }
-    let weak_queue = Arc::downgrade(&self.sync_queue);
-    let weak_collab = self.collab.clone();
-    let mut progress = self.sync_queue.subscribe_progress();
-    let object_id = self.object.object_id;
-    let mut channel = self.channel.take();
-    let destroyed = self.is_destroyed.clone();
-    tokio::spawn(async move {
-      let mut recovery = RecoverySchedule::default();
-      loop {
-        let state = *progress.borrow_and_update();
-        if destroyed.load(std::sync::atomic::Ordering::SeqCst) {
-          break;
-        }
-        let DocumentProgress::Waiting(since) = state else {
-          if state == DocumentProgress::WriteDenied {
-            report(DocumentSyncIssue::WriteDenied);
-          }
-          if progress.changed().await.is_err() {
-            break;
-          }
-          continue;
-        };
-        let (deadline, action) = recovery.next(since);
-        tokio::select! {
-          biased;
-          changed = progress.changed() => {
-            if changed.is_err() { break; }
-            continue;
-          }
-          _ = sleep_until(deadline) => {}
-        }
-        let (Some(queue), Some(collab)) = (weak_queue.upgrade(), weak_collab.upgrade()) else {
-          break;
-        };
-        if progress.has_changed().unwrap_or(true)
-          || destroyed.load(std::sync::atomic::Ordering::SeqCst)
-        {
-          continue;
-        }
-        recovery.stage = recovery.stage.saturating_add(1);
-        warn!(
-          "{}: document sync {:?}, stalled for {}s",
-          object_id,
-          action,
-          since.elapsed().as_secs()
-        );
-        if action == Recovery::Report {
-          report(DocumentSyncIssue::Delayed);
-          continue;
-        }
-        if action == Recovery::Reopen {
-          if let Some((new_channel, sender, stream)) = reopen() {
-            if !queue.observe_collab.replace_stream(stream) {
-              error!("{}: document receive task stopped", object_id);
-              break;
-            }
-            queue.replace_sender(sender).await;
-            channel = Some(new_channel);
-          } else {
-            warn!("{}: could not reopen document channel", object_id);
-          }
-        }
-        // A busy document must not block later recovery stages or the UI warning.
-        let Ok(lock) = tokio::time::timeout(Duration::from_secs(2), collab.read()).await else {
-          warn!("{}: document busy during sync recovery", object_id);
-          continue;
-        };
-        if !progress.has_changed().unwrap_or(true)
-          && !destroyed.load(std::sync::atomic::Ordering::SeqCst)
-        {
-          if let Err(err) = queue.init_sync(lock.borrow(), SyncReason::CollabInitialize) {
-            warn!("{}: document recovery failed: {}", object_id, err);
-          }
-        }
-      }
-      drop(channel);
-    });
-    self
-  }
-
   pub fn sync_trigger(&self) -> SyncTrigger {
     self.sync_queue.sync_trigger()
-  }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recovery {
-  Handshake,
-  Reopen,
-  Report,
-}
-
-#[derive(Default)]
-struct RecoverySchedule {
-  since: Option<Instant>,
-  stage: u32,
-}
-
-impl RecoverySchedule {
-  fn next(&mut self, since: Instant) -> (Instant, Recovery) {
-    if self.since != Some(since) {
-      self.since = Some(since);
-      self.stage = 0;
-    }
-    match self.stage {
-      0 => (since + Duration::from_secs(20), Recovery::Handshake),
-      1 => (since + Duration::from_secs(40), Recovery::Reopen),
-      2 => (since + Duration::from_secs(60), Recovery::Report),
-      stage => {
-        let backoff = (60 << (stage - 3).min(3)).min(300);
-        (
-          Instant::now() + Duration::from_secs(backoff),
-          Recovery::Reopen,
-        )
-      },
-    }
   }
 }
 
