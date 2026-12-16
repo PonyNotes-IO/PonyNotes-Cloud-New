@@ -105,7 +105,8 @@ impl Provisioning {
       .expect("HMAC accepts arbitrary-length keys");
     mac.update(b"ponynotes-automation-v1\0");
     mac.update(uid.to_string().as_bytes());
-    mac.finalize()
+    mac
+      .finalize()
       .into_bytes()
       .iter()
       .take(16)

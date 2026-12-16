@@ -3,16 +3,15 @@ mod models;
 
 use super::conversations::{knowledge_account_for, unavailable, workspace_user};
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
-use actix_web::{HttpResponse, Scope, error, web};
+use actix_web::{error, web, HttpResponse, Scope};
 use database_entity::dto::AFRole;
-use ponynotes_weknora::conversations::{Visibility, create_on};
+use ponynotes_weknora::conversations::{create_on, Visibility};
 use ponynotes_weknora::{
-  Client,
-  agent_catalog::{Selection, marked_workspace_description, metadata, workspace_agent_description},
-  agent_library, library,
+  agent_catalog::{marked_workspace_description, metadata, workspace_agent_description, Selection},
+  agent_library, library, Client,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -116,17 +115,15 @@ fn add_execution_settings(profile: &mut Value, config: &Value) {
       .min(8);
     let enabled = starters.get("enabled") == Some(&Value::Bool(true));
     let curated = starters.get("mode").and_then(Value::as_str) != Some("knowledge");
-    profile["starter_prompts"] = json!(
-      starters
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|item| enabled && curated && !item.trim().is_empty())
-        .take(count as usize)
-        .collect::<Vec<_>>()
-    );
+    profile["starter_prompts"] = json!(starters
+      .get("items")
+      .and_then(Value::as_array)
+      .into_iter()
+      .flatten()
+      .filter_map(Value::as_str)
+      .filter(|item| enabled && curated && !item.trim().is_empty())
+      .take(count as usize)
+      .collect::<Vec<_>>());
   }
 }
 
@@ -526,16 +523,13 @@ async fn add_editor_settings(
       .await
       .map_err(unavailable)?;
     let selected = config["knowledge_bases"].as_array();
-    profile["knowledge_base_ids"] = json!(
-      available
-        .into_iter()
-        .filter(|(base, _)| !shared_scope || base["visibility"] == "shared")
-        .filter(|(base, native)| selected.is_some_and(
-          |ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())
-        ))
-        .map(|(base, _)| base["id"].clone())
-        .collect::<Vec<_>>()
-    );
+    profile["knowledge_base_ids"] = json!(available
+      .into_iter()
+      .filter(|(base, _)| !shared_scope || base["visibility"] == "shared")
+      .filter(|(base, native)| selected
+        .is_some_and(|ids| ids.contains(&base["id"]) || ids.iter().any(|id| id == native.as_str())))
+      .map(|(base, _)| base["id"].clone())
+      .collect::<Vec<_>>());
   }
   profile["retrieve_kb_only_when_mentioned"] =
     json!(config["retrieve_kb_only_when_mentioned"] == true);

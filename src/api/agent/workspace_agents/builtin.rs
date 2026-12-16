@@ -1,17 +1,17 @@
 use super::{
-  Settings, add_editor_settings, add_execution_settings, missing, owner_token, require_editor,
+  add_editor_settings, add_execution_settings, missing, owner_token, require_editor,
   settings_patch, settings_response, unavailable, upstream, validate_settings,
-  validate_skill_settings, workspace_user,
+  validate_skill_settings, workspace_user, Settings,
 };
 use crate::state::AppState;
-use actix_web::{HttpResponse, error, web};
+use actix_web::{error, web, HttpResponse};
 use ponynotes_weknora::{
-  Client,
-  agent_catalog::{Selection, merge_workspace_agent_config, metadata},
+  agent_catalog::{merge_workspace_agent_config, metadata, Selection},
   conversations::Visibility,
+  Client,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use sqlx::PgExecutor;
 use std::collections::HashMap;
 use uuid::Uuid;
