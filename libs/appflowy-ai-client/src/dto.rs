@@ -92,7 +92,7 @@ pub struct AvailableModelsResponse {
 }
 
 /// AI 模型枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AIModel {
   DeepSeek,
   Qwen3VlPlus,

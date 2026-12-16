@@ -1,25 +1,27 @@
 //! Cloud owns identity, note scope and billing; WeKnora owns the agent loop.
 use super::issue_session_token;
+use super::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS};
 mod artifacts;
-pub(super) use artifacts::list_artifacts;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use access_control::act::Action;
-use actix_web::{FromRequest, HttpRequest, HttpResponse, Scope, error, web};
+use actix_web::{error, web, FromRequest, HttpRequest, HttpResponse, Scope};
+use appflowy_ai_client::ModelLimits;
 use appflowy_collaborate::ws2::WorkspaceCollabInstanceCache;
+pub(super) use artifacts::list_artifacts;
 use base64::Engine;
 use database_entity::dto::AFRole;
-use futures_util::{StreamExt, stream};
-use ponynotes_weknora::agent_catalog::{Selection, metadata as agent_metadata};
+use futures_util::{stream, StreamExt};
+use ponynotes_weknora::agent_catalog::{metadata as agent_metadata, Selection};
 use ponynotes_weknora::conversations::{
   Access as ConversationAccess, Visibility as ConversationVisibility,
 };
 use ponynotes_weknora::references::{
-  Catalog, Reference, cited_knowledge_ids, restore_reference_input,
+  cited_knowledge_ids, restore_reference_input, Catalog, Reference,
 };
-use ponynotes_weknora::{Client, SessionAuth, agent, agent_library, conversations, library};
+use ponynotes_weknora::{agent, agent_library, conversations, library, Client, SessionAuth};
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
@@ -538,7 +540,10 @@ pub fn scope() -> Scope {
       web::get().to(conversation_reference_file),
     )
     .route("/artifacts", web::post().to(save_cloud_artifact))
-    .route("/messages/{message_id}/artifacts/sync", web::post().to(artifacts::retry))
+    .route(
+      "/messages/{message_id}/artifacts/sync",
+      web::post().to(artifacts::retry),
+    )
     .route(
       "/messages/{message_id}/artifacts/{index}",
       web::get().to(download_artifact),
@@ -1219,10 +1224,17 @@ async fn save_cloud_artifact(
   let key = format!("{}/{}", body.message_id, body.index);
   let blob = url.path().rsplit('/').next().unwrap_or_default();
   let suffix = url.path().strip_prefix(&prefix).unwrap_or_default();
-  if !suffix.is_empty() && !suffix.strip_prefix('.').is_some_and(artifacts::valid_extension) {
+  if !suffix.is_empty()
+    && !suffix
+      .strip_prefix('.')
+      .is_some_and(artifacts::valid_extension)
+  {
     return Err(error::ErrorBadRequest("产物地址无效"));
   }
-  let metadata = state.upload_storage().get_blob_metadata(&workspace, blob).await?;
+  let metadata = state
+    .upload_storage()
+    .get_blob_metadata(&workspace, blob)
+    .await?;
   if metadata.file_size != body.file_size as i64 {
     return Err(error::ErrorBadRequest("产物大小不一致"));
   }
@@ -1231,9 +1243,18 @@ async fn save_cloud_artifact(
     "message_id": body.message_id, "index": body.index, "file_name": body.file_name,
     "file_size": metadata.file_size, "cloud_url": body.cloud_url
   });
-  sqlx::query("UPDATE af_agent_conversations SET artifacts=jsonb_set(artifacts,ARRAY[$4]::text[],$5,true)
-    WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3 AND NOT artifacts ? $4")
-    .bind(access.owner_uid).bind(workspace).bind(conversation).bind(key).bind(file).execute(&state.pg_pool).await.map_err(unavailable)?;
+  sqlx::query(
+    "UPDATE af_agent_conversations SET artifacts=jsonb_set(artifacts,ARRAY[$4]::text[],$5,true)
+    WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3 AND NOT artifacts ? $4",
+  )
+  .bind(access.owner_uid)
+  .bind(workspace)
+  .bind(conversation)
+  .bind(key)
+  .bind(file)
+  .execute(&state.pg_pool)
+  .await
+  .map_err(unavailable)?;
   Ok(HttpResponse::NoContent().finish())
 }
 
@@ -1936,8 +1957,30 @@ async fn send(
         .to_owned();
       credential = payload.model.api_key.clone();
     }
+    // Builtin models carry the window and output cap their provider declares;
+    // a provider that never answered keeps the conservative default.
+    let limits = if payload.model.is_internal {
+      super::builtin_limits(&state, &payload.model.model_name)
+    } else {
+      ModelLimits::default()
+    };
+    let limits = custom_config
+      .as_ref()
+      .map(|config| ModelLimits {
+        context_window: config["parameters"]["context_window"]
+          .as_u64()
+          .filter(|value| *value > 0)
+          .unwrap_or(limits.context_window as u64) as u32,
+        max_output_tokens: config["parameters"]["max_output_tokens"]
+          .as_u64()
+          .filter(|value| *value > 0)
+          .unwrap_or(limits.max_output_tokens as u64) as u32,
+      })
+      .unwrap_or(limits);
+    let window = u64::from(limits.context_window.max(DEFAULT_CONTEXT_WINDOW));
+    let output = u64::from(limits.max_output_tokens.max(DEFAULT_MAX_OUTPUT_TOKENS));
     let mut model_payload = json!({"name":payload.model.model_name,"display_name":format!("小马笔记 · {runtime_id}"),"description":format!("PonyNotes conversation:{runtime_id}"),"type":"KnowledgeQA","source":"remote",
-    "parameters":{"base_url":base,"api_key":credential,"provider":"generic","interface_type":"openai","supports_vision":true,"context_window":128000,"max_output_tokens":8192,"spec":{"reasoning":payload.model.supports_reasoning,"context_window":128000,"max_output_tokens":8192}}});
+    "parameters":{"base_url":base,"api_key":credential,"provider":"generic","interface_type":"openai","supports_vision":true,"context_window":window,"max_output_tokens":output,"spec":{"reasoning":payload.model.supports_reasoning,"context_window":window,"max_output_tokens":output}}});
     if let Some(config) = custom_config {
       for field in [
         "supports_vision",
@@ -2267,7 +2310,12 @@ async fn send(
   ctx.scope.documents.extend(local_note_sources);
   Ok(stream_response(
     upstream,
-    ctx.shared.then(|| (artifacts::SharedRun::new(state, client, &ctx, &record),None)),
+    ctx.shared.then(|| {
+      (
+        artifacts::SharedRun::new(state, client, &ctx, &record),
+        None,
+      )
+    }),
     json!({"response_type":"scope","data":{"sources":ctx.scope.documents,
       "attachments":payload.attachments.iter().zip(&attachment_ids).map(|(file,id)|{
         let document = parsed.iter().find(|document| document["id"] == json!(id));
@@ -2284,17 +2332,28 @@ async fn send(
   ))
 }
 
-fn stream_response(upstream: reqwest::Response, shared: Option<(artifacts::SharedRun,Option<Uuid>)>, metadata: Value) -> HttpResponse {
+fn stream_response(
+  upstream: reqwest::Response,
+  shared: Option<(artifacts::SharedRun, Option<Uuid>)>,
+  metadata: Value,
+) -> HttpResponse {
   let first = web::Bytes::from(format!("data: {metadata}\n\n"));
   let mut response = HttpResponse::Ok();
-  response.content_type("text/event-stream")
+  response
+    .content_type("text/event-stream")
     .insert_header(("Cache-Control", "no-store"))
     .insert_header(("X-Accel-Buffering", "no"));
   let head = stream::once(async move { Ok::<_, actix_web::Error>(first) });
   if let Some((run, message)) = shared {
     return response.streaming(head.chain(run.forward(upstream, message)));
   }
-  response.streaming(head.chain(upstream.bytes_stream().map(|chunk| chunk.map_err(unavailable))))
+  response.streaming(
+    head.chain(
+      upstream
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(unavailable)),
+    ),
+  )
 }
 
 async fn stop(
@@ -2505,7 +2564,12 @@ async fn resume(
     .map_err(unavailable)?;
   Ok(stream_response(
     upstream,
-    ctx.shared.then(|| (artifacts::SharedRun::new(state, client, &ctx, &record),Some(query.message_id))),
+    ctx.shared.then(|| {
+      (
+        artifacts::SharedRun::new(state, client, &ctx, &record),
+        Some(query.message_id),
+      )
+    }),
     json!({"response_type":"scope","data":{"sources":ctx.scope.documents}}),
   ))
 }
@@ -2516,6 +2580,8 @@ mod tests {
   #[test]
   fn shared_history_survives_speaker_changes_but_personal_approvals_do_not() {
     let mut ctx = Context {
+      runtime_tenant: Value::Null,
+      external: false,
       uid: 2,
       session_uid: 1,
       shared: true,

@@ -61,9 +61,9 @@ use crate::api::file_storage::file_storage_scope;
 use crate::api::guest::sharing_scope;
 use crate::api::integrations::baidu::baidu_scope;
 use crate::api::internal::internal_scope;
-use crate::api::knowledge::{knowledge_embedding_scope, knowledge_scope};
 use crate::api::invite_code::invite_code_scope;
 use crate::api::invite_landing;
+use crate::api::knowledge::{knowledge_embedding_scope, knowledge_scope};
 use crate::api::metrics::metrics_scope;
 use crate::api::search::search_scope;
 use crate::api::server_info::server_info_scope;
@@ -73,9 +73,9 @@ use crate::api::user::user_scope;
 use crate::api::workspace::{collab_scope, collab_share_scope, workspace_scope};
 use crate::api::ws::ws_scope;
 use crate::biz::notification::email::EmailNotificationWorker;
-use crate::biz::subscription::subscription_expiry_task::start_subscription_expiry_task;
-use crate::biz::subscription::resource_cleanup_task::start_resource_cleanup_task;
 use crate::biz::pg_listener::PgListeners;
+use crate::biz::subscription::resource_cleanup_task::start_resource_cleanup_task;
+use crate::biz::subscription::subscription_expiry_task::start_subscription_expiry_task;
 use crate::biz::workspace::publish::{
   PublishedCollabPostgresStore, PublishedCollabS3StoreWithPostgresFallback, PublishedCollabStore,
 };
@@ -424,6 +424,10 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
     appflowy_ai_client::chat_client::ChatClient::from_env()
       .expect("Failed to initialize ChatClient"),
   );
+  tokio::spawn({
+    let chat_client = chat_client.clone();
+    async move { chat_client.warm_model_limits().await }
+  });
   info!("ChatClient initialized");
 
   // Initialize Qiniu Cloud S3-compatible bucket storage for document file uploads
@@ -441,13 +445,19 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
           qiniu_s3_bucket_client,
           pg_pool.clone(),
         ));
-        info!("✅ [七牛云S3存储] 文档文件存储初始化成功！bucket: {}", config.qiniu.bucket);
+        info!(
+          "✅ [七牛云S3存储] 文档文件存储初始化成功！bucket: {}",
+          config.qiniu.bucket
+        );
         Some(storage)
       },
       Err(e) => {
-        error!("❌ [七牛云S3存储] 初始化失败: {}，将使用MinIO作为文件存储", e);
+        error!(
+          "❌ [七牛云S3存储] 初始化失败: {}，将使用MinIO作为文件存储",
+          e
+        );
         None
-      }
+      },
     }
   } else {
     info!("ℹ️ [七牛云S3存储] 未启用，文档文件将存储到MinIO");
@@ -468,11 +478,21 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
     info!("   - Bucket: {}", config.qiniu.bucket);
     info!("   - Region: {}", config.qiniu.region);
     info!("   - S3 Endpoint: {}", config.qiniu.s3_endpoint);
-    info!("   - Domain: {}", if config.qiniu.domain.is_empty() { "(未配置，将使用默认域名)" } else { &config.qiniu.domain });
+    info!(
+      "   - Domain: {}",
+      if config.qiniu.domain.is_empty() {
+        "(未配置，将使用默认域名)"
+      } else {
+        &config.qiniu.domain
+      }
+    );
     info!("   - Private: {}", config.qiniu.private_bucket);
     info!("   - Use HTTPS: {}", config.qiniu.use_https);
-    info!("   - Access Key: {}... (前10位)", &config.qiniu.access_key[..config.qiniu.access_key.len().min(10)]);
-    
+    info!(
+      "   - Access Key: {}... (前10位)",
+      &config.qiniu.access_key[..config.qiniu.access_key.len().min(10)]
+    );
+
     let qiniu_config = infra::qiniu_client::QiniuClientConfig {
       access_key: config.qiniu.access_key.clone(),
       secret_key: config.qiniu.secret_key.expose_secret().clone(),
@@ -484,17 +504,17 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
       url_expire_seconds: config.qiniu.url_expire_seconds,
       use_https: config.qiniu.use_https,
     };
-    
+
     match infra::qiniu_client::QiniuClient::new(qiniu_config).await {
       Ok(client) => {
         info!("✅ [七牛云] 初始化成功！");
         Some(Arc::new(client))
-      }
+      },
       Err(e) => {
         error!("❌ [七牛云] 初始化失败: {}", e);
         error!("   将继续运行，但图片上传功能不可用");
         None
-      }
+      },
     }
   } else {
     info!("ℹ️ [七牛云] 未启用（QINIU_ENABLED=false）");
@@ -581,7 +601,9 @@ async fn get_redis_client(
 }
 
 /// 创建七牛云S3兼容客户端（用于文档文件存储）
-pub async fn get_qiniu_s3_client(qiniu_setting: &QiniuSetting) -> Result<aws_sdk_s3::Client, Error> {
+pub async fn get_qiniu_s3_client(
+  qiniu_setting: &QiniuSetting,
+) -> Result<aws_sdk_s3::Client, Error> {
   let credentials = Credentials::new(
     qiniu_setting.access_key.clone(),
     qiniu_setting.secret_key.expose_secret().clone(),

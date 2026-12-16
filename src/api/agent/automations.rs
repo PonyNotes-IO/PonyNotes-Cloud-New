@@ -4,6 +4,7 @@ use super::conversations::{knowledge_account, unavailable, workspace_user};
 use super::gateway;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
+use appflowy_ai_client::ModelLimits;
 use ponynotes_weknora::{library, Client};
 use reqwest::Method;
 use secrecy::{ExposeSecret, Secret};
@@ -274,6 +275,17 @@ async fn configure_model(
       config.api_key.clone(),
     )
   };
+  let limits = if config.is_internal {
+    super::builtin_limits(state, &config.model_name)
+  } else {
+    ModelLimits::default()
+  };
+  let window = u64::from(limits.context_window.max(super::DEFAULT_CONTEXT_WINDOW));
+  let output = u64::from(
+    limits
+      .max_output_tokens
+      .max(super::DEFAULT_MAX_OUTPUT_TOKENS),
+  );
   let payload = json!({
     "name": config.model_name,
     "display_name": "小马笔记 · 自动化",
@@ -286,12 +298,12 @@ async fn configure_model(
       "provider": "generic",
       "interface_type": "openai",
       "supports_vision": true,
-      "context_window": 128000,
-      "max_output_tokens": 8192,
+      "context_window": window,
+      "max_output_tokens": output,
       "spec": {
         "reasoning": config.supports_reasoning,
-        "context_window": 128000,
-        "max_output_tokens": 8192
+        "context_window": window,
+        "max_output_tokens": output
       }
     }
   });

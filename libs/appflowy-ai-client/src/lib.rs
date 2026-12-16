@@ -14,7 +14,7 @@ pub mod error;
 
 // Re-exports
 #[cfg(feature = "client-api")]
-pub use chat_client::ChatClient;
+pub use chat_client::{ChatClient, ModelLimits};
 
 #[cfg(feature = "dto")]
 pub use dto::{AIModel, AIModelInfo, AvailableModelsResponse, ChatMessage, ChatRequestParams};

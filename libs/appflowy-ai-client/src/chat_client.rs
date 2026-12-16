@@ -32,6 +32,49 @@ pub struct ChatClient {
   doubao_api_key: String,
   doubao_api_base: String,
   doubao_model: String,
+  /// 上游模型目录里的窗口与输出上限，启动后按需拉取一次。
+  limits: tokio::sync::RwLock<std::collections::HashMap<AIModel, ModelLimits>>,
+}
+
+/// A model's context window and per-response output cap as its provider
+/// declares them. Zero means the provider did not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+  pub context_window: u32,
+  pub max_output_tokens: u32,
+}
+
+fn dashscope_limits(base: &reqwest::Url, name: &str, body: &Value) -> Option<ModelLimits> {
+  let positive = |value: &Value| {
+    value
+      .as_u64()
+      .and_then(|n| u32::try_from(n).ok())
+      .or_else(|| value.as_str()?.parse::<u32>().ok())
+      .filter(|&n| n > 0)
+  };
+  let env = &body["extra_info"]["default_envs"];
+  let context = positive(&env["context_window"]).or_else(|| positive(&body["context_window"]));
+  let output = positive(&env["max_output_tokens"]).or_else(|| positive(&body["max_output_tokens"]));
+  // The input limit excludes reserved tokens: https://help.aliyun.com/zh/model-studio/qwen3-vl-plus
+  let aliyun = base.host_str().is_some_and(|host| {
+    matches!(
+      host,
+      "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
+    ) || host.ends_with(".maas.aliyuncs.com")
+  });
+  if name == "qwen3-vl-plus" && aliyun {
+    if context.is_none() || output.is_none() {
+      info!("Using published qwen3-vl-plus limits for missing DashScope catalog fields");
+    }
+    return Some(ModelLimits {
+      context_window: context.unwrap_or(262_144),
+      max_output_tokens: output.unwrap_or(32_768),
+    });
+  }
+  Some(ModelLimits {
+    context_window: context.or_else(|| positive(&env["max_input_tokens"]))?,
+    max_output_tokens: output.unwrap_or_default(),
+  })
 }
 
 impl ChatClient {
@@ -123,6 +166,7 @@ impl ChatClient {
         .unwrap_or_else(|_| "https://ark.cn-beijing.volces.com/api/v3".to_string()),
       doubao_model: std::env::var("AI_CHAT_DOUBAO_MODEL")
         .unwrap_or_else(|_| "ep-m-20250814175607-b77g6".to_string()),
+      limits: tokio::sync::RwLock::new(std::collections::HashMap::new()),
     })
   }
 
@@ -205,6 +249,69 @@ impl ChatClient {
     }
   }
 
+  /// Fetches each available model's window and output cap from its provider
+  /// catalog once and remembers them. A provider that cannot be reached keeps
+  /// the last known values, and the caller falls back to its own default.
+  pub async fn warm_model_limits(&self) {
+    for model in self.get_available_models() {
+      let Some(limits) = self.fetch_model_limits(model).await else {
+        warn!("No upstream limits for {model:?}; keeping the default");
+        continue;
+      };
+      debug!("Upstream limits for {model:?}: {limits:?}");
+      self.limits.write().await.insert(model, limits);
+    }
+  }
+
+  /// What the provider declares for this model, or None when it never answered.
+  pub fn model_limits(&self, model: AIModel) -> Option<ModelLimits> {
+    self.limits.try_read().ok()?.get(&model).copied()
+  }
+
+  async fn fetch_model_limits(&self, model: AIModel) -> Option<ModelLimits> {
+    let (base, key, upstream) = self.agent_provider(model, false);
+    // Volcengine Ark lists context_window per model; DashScope's compatible
+    // endpoint omits it and only the native model endpoint carries it.
+    let limits = if model == AIModel::Qwen3VlPlus {
+      let base = reqwest::Url::parse(base).ok()?;
+      let mut endpoint = base.join("/api/v1/models/").ok()?;
+      endpoint
+        .path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push(upstream);
+      let body = self.upstream_json(endpoint.as_str(), key).await;
+      dashscope_limits(&base, upstream, body.as_ref().unwrap_or(&Value::Null))?
+    } else {
+      let body = self
+        .upstream_json(&format!("{}/models", base.trim_end_matches('/')), key)
+        .await?;
+      body["data"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"].as_str() == Some(upstream))
+        .map(|row| ModelLimits {
+          context_window: row["context_window"].as_u64().unwrap_or_default() as u32,
+          max_output_tokens: row["max_output_tokens"].as_u64().unwrap_or_default() as u32,
+        })?
+    };
+    (limits.context_window > 0).then_some(limits)
+  }
+
+  async fn upstream_json(&self, url: &str, key: &str) -> Option<Value> {
+    let response = self
+      .http_client
+      .get(url)
+      .bearer_auth(key)
+      .timeout(Duration::from_secs(20))
+      .send()
+      .await
+      .ok()?
+      .error_for_status()
+      .ok()?;
+    response.json::<Value>().await.ok()
+  }
+
   /// Metadata and execution resolve the same provider configuration; credentials stay server-side.
   pub fn agent_models(&self) -> Vec<Value> {
     self
@@ -231,10 +338,13 @@ impl ChatClient {
           AIModel::Qwen3VlPlus => "通义千问",
           AIModel::Doubao => "豆包",
         };
+        let limits = self.model_limits(model).unwrap_or_default();
         json!({"id":model.to_str(),"name":name,"provider_name":provider,
         "upstream_model":upstream,"reasoning_model":reasoning,
         "supports_reasoning":true,
-        "supports_vision":model != AIModel::DeepSeek})
+        "supports_vision":model != AIModel::DeepSeek,
+        "context_window":limits.context_window,
+        "max_output_tokens":limits.max_output_tokens})
       })
       .collect()
   }
@@ -1224,6 +1334,92 @@ impl ChatClient {
 mod tests {
   use super::*;
   use crate::usage::ChatUsage;
+
+  #[test]
+  fn model_limits_use_published_window_only_for_the_matching_dashscope_model() {
+    let url = reqwest::Url::parse("https://dashscope.aliyuncs.com/compatible-mode/v1").unwrap();
+    let other = reqwest::Url::parse("https://example.org/v1").unwrap();
+    let name = "qwen3-vl-plus";
+    let published = ModelLimits {
+      context_window: 262_144,
+      max_output_tokens: 32_768,
+    };
+    assert_eq!(dashscope_limits(&url, name, &Value::Null), Some(published));
+    let partial = json!({"extra_info":{"default_envs":{"max_input_tokens":260096}}});
+    assert_eq!(dashscope_limits(&url, name, &partial), Some(published));
+    let live =
+      json!({"extra_info":{"default_envs":{"context_window":"524288","max_output_tokens":65536}}});
+    assert_eq!(
+      dashscope_limits(&url, name, &live),
+      Some(ModelLimits {
+        context_window: 524_288,
+        max_output_tokens: 65_536
+      })
+    );
+    let dedicated =
+      reqwest::Url::parse("https://llm-example.cn-beijing.maas.aliyuncs.com/v1").unwrap();
+    assert_eq!(
+      dashscope_limits(&dedicated, name, &Value::Null),
+      Some(published)
+    );
+    let unrelated = reqwest::Url::parse("https://maas.aliyuncs.com.example.org/v1").unwrap();
+    assert_eq!(dashscope_limits(&unrelated, name, &Value::Null), None);
+    assert_eq!(dashscope_limits(&other, name, &Value::Null), None);
+    assert_eq!(dashscope_limits(&url, "another-model", &Value::Null), None);
+  }
+
+  #[tokio::test]
+  async fn model_limits_come_from_the_provider_and_show_in_the_catalog() {
+    use std::{io::BufRead, io::BufReader, io::Write, net::TcpListener};
+
+    fn test_client() -> ChatClient {
+      ChatClient::from_env().unwrap()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+      let (mut socket, _) = listener.accept().unwrap();
+      let path = BufReader::new(socket.try_clone().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+      assert_eq!(path, "GET /models HTTP/1.1");
+      let body = r#"{"data":[{"id":"configured-deepseek","context_window":1048576,"max_output_tokens":393216}]}"#;
+      socket
+        .write_all(
+          format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          )
+          .as_bytes(),
+        )
+        .unwrap();
+      path
+    });
+
+    let mut client = test_client();
+    client.deepseek_api_base = base;
+    client.deepseek_api_key = "test-provider-key".into();
+    client.qwen_api_key.clear();
+    client.doubao_api_key.clear();
+    client.deepseek_model = "configured-deepseek".into();
+
+    assert_eq!(client.model_limits(AIModel::DeepSeek), None);
+    client.warm_model_limits().await;
+    assert_eq!(
+      client.model_limits(AIModel::DeepSeek),
+      Some(ModelLimits {
+        context_window: 1_048_576,
+        max_output_tokens: 393_216,
+      })
+    );
+    let catalog = client.agent_models();
+    assert_eq!(catalog[0]["context_window"], 1_048_576);
+    assert_eq!(catalog[0]["max_output_tokens"], 393_216);
+    server.join().unwrap();
+  }
 
   #[tokio::test]
   async fn agent_requests_reuse_provider_config_and_preserve_tools() {

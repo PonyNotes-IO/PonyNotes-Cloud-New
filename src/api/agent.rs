@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use actix_web::{error, web, HttpRequest, HttpResponse, Scope};
-use appflowy_ai_client::AIModel;
+use appflowy_ai_client::{AIModel, ModelLimits};
 use futures_util::StreamExt;
 use redis::AsyncCommands;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
@@ -250,6 +250,16 @@ async fn models(user: UserUuid, state: web::Data<AppState>) -> actix_web::Result
       .insert_header(("Cache-Control", "no-store"))
       .json(json!({"data": models})),
   )
+}
+
+/// Conservative floor used when a provider never reported its real limits.
+pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
+pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
+
+pub(crate) fn builtin_limits(state: &AppState, name: &str) -> ModelLimits {
+  AIModel::from_str(name)
+    .and_then(|model| state.chat_client.model_limits(model))
+    .unwrap_or_default()
 }
 
 fn builtin_model(state: &AppState, name: &str) -> actix_web::Result<AIModel> {
