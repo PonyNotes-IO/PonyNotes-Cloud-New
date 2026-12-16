@@ -1,6 +1,8 @@
 use crate::api::util::client_version_from_headers;
 use crate::biz::authentication::jwt::{Authorization, UserUuid};
-use crate::biz::user::image_asset::{get_user_image_asset, upload_user_image_asset};
+use crate::biz::user::image_asset::{
+  delete_user_image_asset, get_user_image_asset, upload_user_image_asset,
+};
 use crate::biz::user::otp_rate_limit::{check_email_otp_rate_limit, check_phone_otp_rate_limit};
 use crate::biz::user::user_delete::delete_user;
 use crate::biz::user::user_info::{get_profile, get_user_workspace_info, update_user};
@@ -48,7 +50,8 @@ pub fn user_scope() -> Scope {
     .service(web::resource("/asset/image").route(web::post().to(post_user_image_asset_handler)))
     .service(
       web::resource("/asset/image/person/{person_id}/file/{file_id}")
-        .route(web::get().to(get_user_image_asset_handler)),
+        .route(web::get().to(get_user_image_asset_handler))
+        .route(web::delete().to(delete_user_image_asset_handler)),
     )
     .service(web::resource("/search").route(web::get().to(search_user_handler)))
     .service(web::resource("/get-uid").route(web::get().to(get_uid_by_email_or_phone_handler)))
@@ -224,6 +227,19 @@ async fn delete_user_handler(
 struct UploadUserImageAssetForm {
   #[multipart(limit = "1MB")]
   asset: Bytes,
+}
+
+async fn delete_user_image_asset_handler(
+  user_uuid: UserUuid,
+  path: web::Path<(Uuid, String)>,
+  state: Data<AppState>,
+) -> Result<JsonAppResponse<()>> {
+  let (person, file) = path.into_inner();
+  if *user_uuid != person {
+    return Err(actix_web::error::ErrorForbidden("只能删除自己的头像"));
+  }
+  delete_user_image_asset(&state.pg_pool, &state.bucket_client, person, &file).await?;
+  Ok(AppResponse::Ok().into())
 }
 
 async fn get_user_image_asset_handler(

@@ -402,6 +402,25 @@ mod tests {
         .unwrap(),
       0
     );
+    let key = format!("pn-agent-v1-{doc}-{}-1.md", Uuid::new_v4());
+    database::resource_usage::insert_blob_metadata(&pool, &key, &ws, "text/plain", 31)
+      .await
+      .unwrap();
+    sqlx::query("UPDATE af_agent_conversations SET artifacts = artifacts || $1 WHERE conversation_id=$2")
+      .bind(json!({"answer/1":{"cloud_url":format!("/blob/{key}")}}))
+      .bind(doc)
+      .execute(&pool)
+      .await
+      .unwrap();
+    assert_eq!(database::subscription::get_user_total_usage_bytes(&pool, 1).await.unwrap(), 65);
+    let mut tx = pool.begin().await.unwrap();
+    database::resource_usage::delete_blob_metadata(&mut tx, &ws, &key).await.unwrap();
+    tx.commit().await.unwrap();
+    let links: Value = sqlx::query_scalar("SELECT artifacts FROM af_agent_conversations WHERE conversation_id=$1")
+      .bind(doc).fetch_one(&pool).await.unwrap();
+    assert!(links.get("answer/1").is_none());
+    assert_eq!(links["answer/0"]["cloud_url"], "/blob/a");
+    assert_eq!(database::subscription::get_user_total_usage_bytes(&pool, 1).await.unwrap(), 34);
   }
 
   #[test]

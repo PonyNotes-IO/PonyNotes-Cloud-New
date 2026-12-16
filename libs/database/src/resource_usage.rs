@@ -130,6 +130,21 @@ pub async fn delete_blob_metadata(
   .execute(tx.deref_mut())
   .await?;
   let n = result.rows_affected();
+  if file_id.starts_with("pn-agent-v1-") {
+    // Remove only the matching cloud link; preserve the conversation and sibling files.
+    sqlx::query(
+      r#"UPDATE af_agent_conversations c
+         SET artifacts = artifacts - ARRAY(
+           SELECT key FROM jsonb_each(c.artifacts)
+           WHERE regexp_replace(value->>'cloud_url', '^.*/', '') = $2
+         )
+         WHERE workspace_id = $1 AND starts_with($2, 'pn-agent-v1-' || conversation_id::text || '-')"#,
+    )
+    .bind(workspace_id)
+    .bind(file_id)
+    .execute(tx.deref_mut())
+    .await?;
+  }
   tracing::info!("delete_blob_metadata: rows_affected: {}", n);
   Ok(())
 }

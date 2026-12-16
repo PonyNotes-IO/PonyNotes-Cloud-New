@@ -55,6 +55,38 @@ pub async fn upload_user_image_asset(
   Ok(file_id.to_string())
 }
 
+pub async fn delete_user_image_asset(
+  pool: &sqlx::PgPool,
+  client: &AwsS3BucketClientImpl,
+  person: Uuid,
+  file: &str,
+) -> Result<(), AppError> {
+  if !file.split_once('.').is_some_and(|(id, ext)| {
+    Uuid::parse_str(id).is_ok() && !ext.is_empty() && !ext.contains(['/', '\\'])
+  }) {
+    return Err(AppError::InvalidRequest("头像地址无效".into()));
+  }
+  // Match and lock the current avatar so an old library tab cannot clear a replacement.
+  let mut tx = pool.begin().await?;
+  let suffix = format!("/api/user/asset/image/person/{person}/file/{file}");
+  let updated = sqlx::query(
+    "UPDATE af_user SET metadata = metadata - 'icon_url' - 'avatar_file_size'
+     WHERE uuid = $1 AND right(metadata->>'icon_url', length($2::text)) = $2",
+  )
+  .bind(person)
+  .bind(suffix)
+  .execute(&mut *tx)
+  .await?;
+  if updated.rows_affected() != 1 {
+    return Err(AppError::InvalidRequest("头像已更换，请刷新资料库".into()));
+  }
+  client
+    .delete_blob(&user_image_asset_object_key(&person, file))
+    .await?;
+  tx.commit().await?;
+  Ok(())
+}
+
 pub async fn get_user_image_asset(
   client: AwsS3BucketClientImpl,
   person_id: &Uuid,
