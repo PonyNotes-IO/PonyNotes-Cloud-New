@@ -14,6 +14,7 @@ use collab::lock::RwLock;
 use collab::preclude::Collab;
 use futures_util::{SinkExt, StreamExt};
 use tokio::select;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, instrument, trace, warn};
 use uuid::Uuid;
@@ -39,7 +40,7 @@ pub struct ObserveCollab<Sink, Stream> {
   #[allow(dead_code)]
   weak_collab: CollabRef,
   phantom_sink: PhantomData<Sink>,
-  phantom_stream: PhantomData<Stream>,
+  replacement: mpsc::UnboundedSender<Stream>,
   // Use sequence number to check if the received updates/broadcasts are continuous.
   #[allow(dead_code)]
   seq_num_counter: Arc<SeqNumCounter>,
@@ -83,10 +84,11 @@ where
         arc_object.clone(),
       ));
     }
+    let (replacement, replacements) = mpsc::unbounded_channel();
     tokio::spawn(ObserveCollab::<Sink, Stream>::observer_collab_message(
       origin,
       arc_object,
-      stream,
+      (stream, replacements),
       cloned_weak_collab,
       sink,
       cloned_seq_num_counter,
@@ -96,9 +98,13 @@ where
       object_id,
       weak_collab,
       phantom_sink: Default::default(),
-      phantom_stream: Default::default(),
+      replacement,
       seq_num_counter,
     }
+  }
+
+  pub(super) fn replace_stream(&self, stream: Stream) -> bool {
+    self.replacement.send(stream).is_ok()
   }
 
   /// Periodically run sync step 1 to make sure that there are no missing updates from other clients.
@@ -155,13 +161,38 @@ where
   async fn observer_collab_message(
     origin: CollabOrigin,
     object: Arc<SyncObject>,
-    mut stream: Stream,
+    (mut stream, mut replacements): (Stream, mpsc::UnboundedReceiver<Stream>),
     weak_collab: CollabRef,
     weak_sink: Weak<CollabSink<Sink>>,
     seq_num_counter: Arc<SeqNumCounter>,
     cancel_token: ArcSwap<CancellationToken>,
   ) {
-    while let Some(collab_message_result) = stream.next().await {
+    loop {
+      // Switch between messages so an update already being applied can finish.
+      // The periodic check and the sequence counter belong to the document.
+      let incoming = select! {
+        biased;
+        next = replacements.recv() => {
+          let Some(next) = next else { break };
+          stream = next;
+          continue;
+        }
+        message = stream.next() => message,
+      };
+      let msg = match incoming {
+        Some(Ok(msg)) => msg,
+        result => {
+          let error = result
+            .and_then(Result::err)
+            .map(Into::<anyhow::Error>::into);
+          warn!("{}: collab stream ended: {:?}", object.object_id, error);
+          let Some(next) = replacements.recv().await else {
+            break;
+          };
+          stream = next;
+          continue;
+        },
+      };
       let collab = match weak_collab.upgrade() {
         Some(collab) => collab,
         None => break, // Collab dropped, stop the stream.
@@ -170,18 +201,6 @@ where
       let sink = match weak_sink.upgrade() {
         Some(sink) => sink,
         None => break, // Sink dropped, stop the stream.
-      };
-
-      let msg = match collab_message_result {
-        Ok(msg) => msg,
-        Err(err) => {
-          warn!(
-            "{} stream error:{}, stop receive incoming changes",
-            object.object_id,
-            err.into()
-          );
-          break;
-        },
       };
 
       if let Err(error) = ObserveCollab::<Sink, Stream>::process_remote_message(
