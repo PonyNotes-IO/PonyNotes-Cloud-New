@@ -1,5 +1,6 @@
 use super::disk_cache::CollabDiskCache;
 use super::mem_cache::{cache_exp_secs_from_collab_type, CollabMemCache, MillisSeconds};
+use crate::collab::block_history::BlockHistory;
 use crate::collab::cache::DECODE_SPAWN_THRESHOLD;
 use crate::config::get_env_var;
 use crate::CollabMetrics;
@@ -13,8 +14,9 @@ use collab::core::origin::CollabOrigin;
 use collab::entity::{EncodedCollab, EncoderVersion};
 use collab::preclude::Collab;
 use collab_entity::CollabType;
-use collab_stream::model::UpdateStreamMessage;
+use collab_stream::model::{CollabStreamUpdate, UpdateStreamMessage};
 use dashmap::DashMap;
+use database::collab::BlockEdit;
 use database::file::s3_client_impl::AwsS3BucketClientImpl;
 use database_entity::dto::{
   CollabParams, CollabUpdateData, PendingCollabWrite, QueryCollab, QueryCollabResult,
@@ -393,56 +395,51 @@ impl CollabCache {
     &self,
     workspace_id: Uuid,
     windows: &[(Uuid, Rid, Rid)],
+    edits: &[BlockEdit],
   ) -> Result<(), AppError> {
-    if windows.is_empty() {
-      return Ok(());
-    }
-    let mut ids = Vec::with_capacity(windows.len());
-    let mut first_times = Vec::with_capacity(windows.len());
-    let mut last_times = Vec::with_capacity(windows.len());
-    let mut last_sequences = Vec::with_capacity(windows.len());
-    for &(oid, first, last) in windows {
-      ids.push(oid);
-      first_times.push(first.timestamp as i64);
-      last_times.push(last.timestamp as i64);
-      last_sequences.push(i32::from(last.seq_no));
-    }
-    sqlx::query(
-      "INSERT INTO af_document_version_pending AS pending
-         (workspace_id, oid, first_edit_ms, last_edit_ms, last_edit_seq)
-       SELECT $1, edit.oid, edit.first_ms, edit.last_ms, edit.last_seq
-       FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[], $5::integer[])
-         AS edit(oid, first_ms, last_ms, last_seq)
-       WHERE EXISTS (
-         SELECT 1 FROM af_workspace w
-         JOIN LATERAL (
-           SELECT p.version_history_days FROM af_user_subscriptions s
-           JOIN af_subscription_plans p ON p.id=s.plan_id
-           WHERE s.uid=w.owner_uid AND s.status='active'
-             AND s.start_date<=NOW() AND s.end_date>NOW()
-           ORDER BY s.end_date DESC, s.id DESC LIMIT 1
-         ) plan ON plan.version_history_days > 0
-         WHERE w.workspace_id=$1 AND w.deleted_at IS NULL
-       )
-       ORDER BY edit.oid
-       ON CONFLICT (workspace_id, oid) DO UPDATE
-         SET first_edit_ms=LEAST(pending.first_edit_ms,
-               GREATEST(pending.covered_edit_ms, EXCLUDED.first_edit_ms)),
-             last_edit_ms=EXCLUDED.last_edit_ms,
-             last_edit_seq=EXCLUDED.last_edit_seq
-         WHERE (EXCLUDED.last_edit_ms, EXCLUDED.last_edit_seq) >
-           (pending.covered_edit_ms, pending.covered_edit_seq)
-           AND (pending.last_edit_ms IS NULL OR (EXCLUDED.last_edit_ms, EXCLUDED.last_edit_seq) >
-                (pending.last_edit_ms, pending.last_edit_seq))",
-    )
-    .bind(workspace_id)
-    .bind(&ids)
-    .bind(&first_times)
-    .bind(&last_times)
-    .bind(&last_sequences)
-    .execute(&self.pg_pool)
-    .await?;
+    database::history::blocks::record_edits(&self.pg_pool, workspace_id, windows, edits).await?;
     Ok(())
+  }
+
+  /// History can be opened immediately after a save, before either sync worker compacts the edits.
+  pub async fn pending_block_edits(
+    &self,
+    workspace: &Uuid,
+    oid: Uuid,
+  ) -> Result<Vec<BlockEdit>, AppError> {
+    let updates = self
+      .get_workspace_updates(workspace, Some(&oid), None, None)
+      .await?;
+    if updates.is_empty() {
+      return Ok(vec![]);
+    }
+    let (_, encoded) = self
+      .get_snapshot_collab(workspace, QueryCollab::new(oid, CollabType::Document))
+      .await?;
+    self
+      .thread_pool
+      .install(|| {
+        let options =
+          CollabOptions::new(oid.to_string(), default_client_id()).with_data_source(encoded.into());
+        let mut collab = Collab::new_with_options(CollabOrigin::Server, options)
+          .map_err(|err| AppError::Internal(err.into()))?;
+        let mut history = BlockHistory::default();
+        history.observe(&collab);
+        for msg in updates {
+          let rid = msg.last_message_id;
+          let uid = msg.sender.client_user_id();
+          let update = CollabStreamUpdate::from(msg)
+            .into_update()
+            .map_err(|err| AppError::DecodeUpdateError(err.to_string()))?;
+          collab
+            .transact_mut()
+            .apply_update(update)
+            .map_err(|err| AppError::ApplyUpdateError(err.to_string()))?;
+          history.record(&collab, oid, rid, uid);
+        }
+        Ok(history.edits)
+      })
+      .map_err(|err| AppError::Internal(err.into()))?
   }
 
   pub async fn get_document_history_state(

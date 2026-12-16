@@ -31,6 +31,7 @@ async fn desktop_websocket_edit_creates_automatic_history() -> anyhow::Result<()
     .find(|view| view.is_space)
     .ok_or_else(|| anyhow::anyhow!("missing test space"))?;
   let document = Uuid::new_v4();
+  let block_id = Uuid::new_v4().to_string();
   let marker = format!("history-v1-{document}");
   client
     .api_client
@@ -76,7 +77,7 @@ async fn desktop_websocket_edit_creates_automatic_history() -> anyhow::Result<()
     body.insert_block(
       &mut collab.transact_mut(),
       Block {
-        id: Uuid::new_v4().to_string(),
+        id: block_id.clone(),
         ty: "paragraph".into(),
         parent,
         children: Uuid::new_v4().to_string(),
@@ -95,6 +96,11 @@ async fn desktop_websocket_edit_creates_automatic_history() -> anyhow::Result<()
     if let Some(version) = history.items.first() {
       assert_eq!(history.items.len(), 1);
       assert_eq!(version.source, "automatic");
+      assert!(history.block_edits.iter().any(|edit| {
+        edit.snapshot_id == version.snapshot_id
+          && edit.block_id == block_id
+          && edit.edited_at <= version.created_at
+      }));
       assert!(started.elapsed() >= Duration::from_secs(115));
       let payload = client
         .api_client

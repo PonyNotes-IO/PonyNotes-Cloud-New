@@ -253,12 +253,13 @@ pub async fn list(
     .await
     .map_err(permission_error)?;
   let days = target.days;
-  let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(
-    "SELECT snapshot_id, (EXTRACT(EPOCH FROM created_at)*1000)::BIGINT, COALESCE(source, '')
-     FROM af_document_version
-     WHERE workspace_id=$1 AND oid=$2 AND expires_at>NOW()
-       AND created_at>=NOW()-make_interval(days=>$3)
-     ORDER BY created_at DESC, snapshot_id DESC LIMIT $4 OFFSET $5",
+  let rows: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
+    "SELECT v.snapshot_id, (EXTRACT(EPOCH FROM v.created_at)*1000)::BIGINT,
+            COALESCE(v.source, ''), COALESCE(u.name, '')
+     FROM af_document_version v LEFT JOIN af_user u ON u.uid=v.created_by
+     WHERE v.workspace_id=$1 AND v.oid=$2 AND v.expires_at>NOW()
+       AND v.created_at>=NOW()-make_interval(days=>$3)
+     ORDER BY v.created_at DESC, v.snapshot_id DESC LIMIT $4 OFFSET $5",
   )
   .bind(workspace)
   .bind(oid)
@@ -270,6 +271,38 @@ pub async fn list(
   .map_err(AppError::from)
   .map_err(permission_error)?;
   let has_more = rows.len() > PAGE_SIZE as usize;
+  let snapshots: Vec<_> = rows
+    .iter()
+    .take(PAGE_SIZE as usize)
+    .map(|row| row.0)
+    .collect();
+  let pending = if query.offset == 0 {
+    match state
+      .collab_cache
+      .pending_block_edits(&workspace, oid)
+      .await
+    {
+      Ok(edits) => edits,
+      Err(err) => {
+        tracing::warn!(%err, %oid, "only persisted document edit metadata is available");
+        vec![]
+      },
+    }
+  } else {
+    vec![]
+  };
+  let block_edits = database::history::blocks::list_edits(
+    &state.pg_pool,
+    workspace,
+    oid,
+    days,
+    &snapshots,
+    query.offset == 0,
+    &pending,
+  )
+  .await
+  .map_err(AppError::from)
+  .map_err(permission_error)?;
   let storage_limited = sqlx::query_scalar::<_, bool>(
     "SELECT storage_limited FROM af_document_version_pending WHERE workspace_id=$1 AND oid=$2",
   )
@@ -283,12 +316,13 @@ pub async fn list(
   let items = rows
     .into_iter()
     .take(PAGE_SIZE as usize)
-    .map(|(id, created_at, source)| DocumentVersionMeta {
+    .map(|(id, created_at, source, saved_by)| DocumentVersionMeta {
       snapshot_id: id.to_string(),
       object_id: oid.to_string(),
       created_at,
       reused: false,
       source,
+      saved_by,
     })
     .collect();
   Ok(
@@ -298,6 +332,7 @@ pub async fn list(
         has_more,
         retention_days: days,
         storage_limited,
+        block_edits,
       })
       .into(),
   )
@@ -403,9 +438,17 @@ pub async fn save(
     .map_err(AppError::from)
     .map_err(permission_error)?;
   }
-  let version = write_version(&state, &mut tx, &target, Some(uid), document, source)
-    .await
-    .map_err(permission_error)?;
+  let version = write_version(
+    &state,
+    &mut tx,
+    &target,
+    Some(uid),
+    document,
+    source,
+    coverage,
+  )
+  .await
+  .map_err(permission_error)?;
   if let Some(rid) = coverage {
     let latest_id = sqlx::query_scalar::<_, Uuid>(
       "SELECT snapshot_id FROM af_document_version
@@ -440,6 +483,7 @@ async fn write_version(
   uid: Option<i64>,
   document: DocumentData,
   source: &str,
+  coverage: Option<appflowy_proto::Rid>,
 ) -> Result<DocumentVersionMeta, AppError> {
   let VersionTarget {
     workspace,
@@ -482,6 +526,7 @@ async fn write_version(
       created_at,
       reused: true,
       source: existing_source,
+      saved_by: String::new(),
     });
   }
   let used = database::subscription::get_user_total_usage_bytes(&mut **tx, owner).await?;
@@ -489,8 +534,8 @@ async fn write_version(
     return Err(AppError::PlanLimitExceeded("cloud_storage_full".into()));
   }
   let (id, created_at): (Uuid, i64) = sqlx::query_as(
-    "INSERT INTO af_document_version(workspace_id,oid,created_by,document,expires_at,source)
-     VALUES($1,$2,$3,$4,NOW()+make_interval(days=>$5),$6)
+    "INSERT INTO af_document_version(workspace_id,oid,created_by,document,expires_at,source,edit_ms,edit_seq)
+     VALUES($1,$2,$3,$4,NOW()+make_interval(days=>$5),$6,$7,$8)
      RETURNING snapshot_id,(EXTRACT(EPOCH FROM created_at)*1000)::BIGINT",
   )
   .bind(workspace)
@@ -499,6 +544,8 @@ async fn write_version(
   .bind(bytes)
   .bind(days)
   .bind(source)
+  .bind(coverage.map(|rid| rid.timestamp as i64))
+  .bind(coverage.map(|rid| i32::from(rid.seq_no)))
   .fetch_one(&mut **tx)
   .await?;
   Ok(DocumentVersionMeta {
@@ -507,6 +554,7 @@ async fn write_version(
     created_at,
     reused: false,
     source: source.to_owned(),
+    saved_by: String::new(),
   })
 }
 
@@ -514,6 +562,121 @@ async fn write_version(
 mod tests {
   use super::*;
   use collab_document::document_data::default_document_data;
+
+  #[tokio::test]
+  #[ignore = "requires a disposable TEST_DATABASE_URL ending in /block_history_test"]
+  async fn block_history_matches_version_windows_and_workspace_retention() -> anyhow::Result<()> {
+    use appflowy_proto::Rid;
+    use database::{
+      collab::BlockEdit,
+      history::blocks::{list_edits, record_edits},
+    };
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    assert!(url.ends_with("/block_history_test"));
+    let pool = sqlx::postgres::PgPoolOptions::new()
+      .max_connections(1)
+      .connect(&url)
+      .await?;
+    sqlx::raw_sql(r#"
+      CREATE TEMP TABLE af_user(uid bigint PRIMARY KEY, name text, metadata jsonb);
+      CREATE TEMP TABLE af_workspace(workspace_id uuid PRIMARY KEY, owner_uid bigint, deleted_at timestamptz);
+      CREATE TEMP TABLE af_subscription_plans(id int, version_history_days integer, plan_code text);
+      CREATE TEMP TABLE af_user_subscriptions(id int, uid bigint, plan_id int, status text, start_date timestamptz, end_date timestamptz);
+      CREATE TEMP TABLE af_document_version(snapshot_id uuid, workspace_id uuid, oid uuid, created_at timestamptz, expires_at timestamptz,
+        edit_ms bigint, edit_seq integer);
+      CREATE TEMP TABLE af_document_version_pending(workspace_id uuid, oid uuid, first_edit_ms bigint, last_edit_ms bigint,
+        last_edit_seq int, covered_edit_ms bigint DEFAULT 0, covered_edit_seq int DEFAULT 0, PRIMARY KEY(workspace_id,oid));
+      CREATE TEMP TABLE af_document_block_edit(workspace_id uuid, oid uuid, edit_ms bigint, edit_seq int, block_id text,
+        editor_uid bigint, expires_at timestamptz, deleted boolean NOT NULL, PRIMARY KEY(workspace_id,oid,edit_ms,edit_seq,block_id));
+      INSERT INTO af_user VALUES(1,'Alpha','{}'), (2,'Beta','{"icon_url":"https://example.org/b.png"}');
+      INSERT INTO af_subscription_plans VALUES(1,7,'standard');
+      INSERT INTO af_user_subscriptions VALUES(1,1,1,'active',NOW()-INTERVAL '1 day',NOW()+INTERVAL '1 day');
+    "#).execute(&pool).await?;
+    let (workspace, other, oid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query("INSERT INTO af_workspace VALUES($1,1,NULL),($2,2,NULL)")
+      .bind(workspace)
+      .bind(other)
+      .execute(&pool)
+      .await?;
+    sqlx::query("INSERT INTO af_document_version SELECT id,$1,$2,to_timestamp(ms/1000.0),NOW()+INTERVAL '7 days'
+                 FROM unnest($3::uuid[], $4::bigint[]) AS s(id,ms)")
+      .bind(workspace).bind(oid).bind([first,second]).bind([now-3000,now-1000]).execute(&pool).await?;
+    let edit = |id: &str, editor_uid, offset| BlockEdit {
+      oid,
+      block_id: id.into(),
+      editor_uid,
+      edit_ms: now - offset,
+      deleted: false,
+      edit_seq: 0,
+    };
+    let events = [
+      edit("title", 1, 4000),
+      edit("body", 2, 2500),
+      edit("body", 2, 2300),
+      edit("body", 1, 2000),
+      edit("expired", 2, 8 * 86400000),
+    ];
+    let windows = [(
+      oid,
+      Rid::new((now - 4000) as u64, 0),
+      Rid::new((now - 2000) as u64, 0),
+    )];
+    for ws in [workspace, workspace, other] {
+      record_edits(&pool, ws, &windows, &events).await?;
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM af_document_block_edit")
+      .fetch_one(&pool)
+      .await?;
+    assert_eq!(count, 4);
+    let pending = [edit("body", 2, 2300), edit("unsaved", 1, 500)];
+    let page = list_edits(&pool, workspace, oid, 7, &[second], true, &pending).await?;
+    assert_eq!(page.len(), 3);
+    assert!(page[0].snapshot_id.is_empty());
+    assert_eq!(page[0].block_id, "unsaved");
+    assert_eq!(page[1].editor_name, "Alpha");
+    assert_eq!(page[2].editor_name, "Beta");
+    assert_eq!(page[2].edited_at, now - 2300);
+    assert!(page[2].avatar_url.ends_with("b.png"));
+    assert_eq!(page[2].snapshot_id, second.to_string());
+    let mut deletion = edit("body", 1, 2000);
+    deletion.edit_seq = 1;
+    deletion.deleted = true;
+    let actions = list_edits(&pool, workspace, oid, 7, &[second], false, &[deletion]).await?;
+    assert_eq!(
+      actions
+        .iter()
+        .map(|e| (e.editor_name.as_str(), e.deleted))
+        .collect::<Vec<_>>(),
+      vec![("Alpha", true), ("Alpha", false), ("Beta", false)]
+    );
+    let earlier = list_edits(&pool, workspace, oid, 7, &[first], false, &[]).await?;
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].block_id, "title");
+    // Two edits arrived in the same millisecond; the second wasn't in the saved document.
+    sqlx::query("UPDATE af_document_version SET edit_ms=$1, edit_seq=0 WHERE snapshot_id=$2")
+      .bind(now - 2000)
+      .bind(second)
+      .execute(&pool)
+      .await?;
+    let mut later = edit("arrived during save", 1, 2000);
+    later.edit_seq = 1;
+    let tail = list_edits(&pool, workspace, oid, 7, &[second], true, &[later]).await?;
+    assert_eq!(tail.len(), 3);
+    assert!(tail
+      .iter()
+      .any(|e| e.block_id == "arrived during save" && e.snapshot_id.is_empty()));
+    assert!(tail
+      .iter()
+      .any(|e| e.editor_name == "Alpha" && e.snapshot_id == second.to_string()));
+    assert!(
+      list_edits(&pool, other, oid, 7, &[first, second], true, &[])
+        .await?
+        .is_empty()
+    );
+    Ok(())
+  }
 
   fn example() -> DocumentData {
     serde_json::from_value(serde_json::json!({

@@ -14,6 +14,16 @@ pub const COLLAB_SNAPSHOT_LIMIT: i64 = 30;
 pub const SNAPSHOT_PER_HOUR: i64 = 6;
 pub type AppResult<T, E = AppError> = core::result::Result<T, E>;
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct BlockEdit {
+  pub oid: Uuid,
+  pub block_id: String,
+  pub editor_uid: i64,
+  pub edit_ms: i64,
+  pub edit_seq: i32,
+  pub deleted: bool,
+}
+
 #[derive(Clone)]
 pub enum GetCollabOrigin {
   User { uid: i64 },
@@ -45,7 +55,15 @@ pub trait CollabStore: Send + Sync + 'static {
     object_id: Uuid,
     first_edit: Rid,
     last_edit: Rid,
+    edits: &[BlockEdit],
   ) -> AppResult<()>;
+
+  /// Before replaying individual edits, load the persisted base without the Redis tail.
+  async fn document_history_base(
+    &self,
+    workspace_id: &Uuid,
+    object_id: Uuid,
+  ) -> AppResult<TimestampedEncodedCollab>;
 
   async fn upsert_collab_background(
     &self,

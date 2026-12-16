@@ -1,9 +1,10 @@
+use crate::collab::block_history::BlockHistory;
 use crate::error::RealtimeError;
 use anyhow::anyhow;
 use app_error::AppError;
 use arc_swap::ArcSwap;
 use collab::core::collab::{default_client_id, CollabOptions, DataSource};
-use collab::core::origin::CollabOrigin;
+use collab::core::origin::{CollabClient, CollabOrigin};
 use collab::entity::EncodedCollab;
 use collab::lock::RwLock;
 use collab::preclude::Collab;
@@ -26,7 +27,7 @@ use collab_stream::model::{
   AwarenessStreamUpdate, CollabStreamUpdate, MessageId, UpdateFlags, UpdateStreamMessage,
 };
 use dashmap::DashMap;
-use database::collab::{CollabStore, GetCollabOrigin};
+use database::collab::{BlockEdit, CollabStore, GetCollabOrigin};
 use database_entity::dto::CollabParams;
 use futures::{pin_mut, Sink, Stream};
 use futures_util::{SinkExt, StreamExt};
@@ -445,7 +446,10 @@ impl CollabGroup {
       self.state.clone(),
       sink.clone(),
       stream,
-      subscriber_origin.clone(),
+      CollabOrigin::Client(CollabClient {
+        uid: user.uid,
+        device_id: user.device_id.clone(),
+      }),
     ));
 
     let sub = Subscription::new(sink, subscriber_origin, subscriber_shutdown);
@@ -492,7 +496,7 @@ impl CollabGroup {
         msg = stream.next() => {
           match msg {
             None => break,
-            Some(msg) => if let Err(err) =  Self::handle_messages(&state, &mut sink, msg).await {
+            Some(msg) => if let Err(err) =  Self::handle_messages(&state, &mut sink, msg, &origin).await {
               tracing::warn!(
                 "collab `{}` failed to handle message from `{}`: {}",
                 state.object_id,
@@ -511,6 +515,7 @@ impl CollabGroup {
     state: &CollabGroupState,
     sink: &mut Sink,
     msg: MessageByObjectId,
+    origin: &CollabOrigin,
   ) -> Result<(), RealtimeError>
   where
     Sink: SubscriptionSink + 'static,
@@ -525,7 +530,7 @@ impl CollabGroup {
         continue;
       }
       for message in messages {
-        match Self::handle_client_message(state, message).await {
+        match Self::handle_client_message(state, message, origin).await {
           Ok(response) => match sink.send(response.into()).await {
             Ok(()) => {},
             Err(err) => {
@@ -550,6 +555,7 @@ impl CollabGroup {
   async fn handle_client_message(
     state: &CollabGroupState,
     collab_msg: ClientCollabMessage,
+    origin: &CollabOrigin,
   ) -> Result<CollabAck, RealtimeError> {
     let msg_id = collab_msg.msg_id();
     let message_origin = collab_msg.origin().clone();
@@ -568,7 +574,7 @@ impl CollabGroup {
       ));
     }
 
-    let result = Self::handle_message(state, &collab_msg).await;
+    let result = Self::handle_message(state, &collab_msg, origin).await;
 
     match result {
       Ok(inner_result) => match inner_result {
@@ -585,6 +591,7 @@ impl CollabGroup {
   async fn handle_message(
     state: &CollabGroupState,
     message: &ClientCollabMessage,
+    origin: &CollabOrigin,
   ) -> Result<Option<CollabAck>, RealtimeError> {
     let msg_id = message.msg_id();
     let document_init = state.collab_type == CollabType::Document
@@ -597,7 +604,13 @@ impl CollabGroup {
     for msg in reader {
       match msg {
         Ok(msg) => {
-          match Self::handle_protocol_message(state, message.origin(), msg, document_init).await {
+          // Attribute document updates to the authenticated connection, not the payload.
+          let sender = if state.collab_type == CollabType::Document {
+            origin
+          } else {
+            message.origin()
+          };
+          match Self::handle_protocol_message(state, sender, msg, document_init).await {
             Ok(payload) => {
               // One ClientCollabMessage can have multiple Yrs [Message] in it, but we only need to
               // send one ack back to the client.
@@ -1033,7 +1046,7 @@ impl CollabPersister {
     tracing::trace!("requested to load compact collab {}", self.object_id);
     // 1. Try to load the latest snapshot from storage
     let start = Instant::now();
-    let (rid, mut collab) = match self.load_collab_full().await? {
+    let (rid, mut collab) = match self.load_collab_full(false).await? {
       Some((rid, collab)) => (rid, collab),
       None => {
         let options = CollabOptions::new(self.object_id.to_string(), default_client_id());
@@ -1078,6 +1091,7 @@ impl CollabPersister {
       collab,
       rid,
       applied_messages,
+      edits: vec![],
     };
     Ok(snapshot)
   }
@@ -1096,7 +1110,8 @@ impl CollabPersister {
       return Ok(None);
     }
 
-    let (rid, mut collab) = match self.load_collab_full().await? {
+    let document = self.collab_type == CollabType::Document;
+    let (rid, mut collab) = match self.load_collab_full(document).await? {
       Some(collab) => collab,
       None => {
         let options = CollabOptions::new(self.object_id.to_string(), default_client_id());
@@ -1107,13 +1122,23 @@ impl CollabPersister {
     let start = Instant::now();
     let mut i = 0;
     let mut applied_messages = Vec::new();
+    let mut history = BlockHistory::default();
+    if document {
+      history.observe(&collab);
+    }
     let mut tx = collab.transact_mut();
     for (message_id, update) in updates {
       i += 1;
+      let uid = update.sender.client_user_id();
       let update: Update = update.into_update()?;
       tx.apply_update(update).map_err(|err| {
         RTProtocolError::YrsApplyUpdate(format!("collab {} - {}", self.object_id, err))
       })?;
+      if document {
+        drop(tx);
+        history.record(&collab, self.object_id, message_id.into(), uid);
+        tx = collab.transact_mut();
+      }
       applied_messages.push(message_id); //TODO: shouldn't this happen before decoding?
       self.metrics.apply_update_count.inc();
     }
@@ -1144,6 +1169,7 @@ impl CollabPersister {
       collab,
       rid,
       applied_messages,
+      edits: history.edits,
     }))
   }
 
@@ -1193,6 +1219,7 @@ impl CollabPersister {
             self.object_id,
             first_message_id.into(),
             last_message_id.into(),
+            &snapshot.edits,
           )
           .await
           .map_err(|err| RealtimeError::Internal(err.into()))?;
@@ -1286,26 +1313,36 @@ impl CollabPersister {
   }
 
   #[instrument(level = "trace", skip_all)]
-  async fn load_collab_full(&self) -> Result<Option<(Rid, Collab)>, RealtimeError> {
+  async fn load_collab_full(
+    &self,
+    before_replay: bool,
+  ) -> Result<Option<(Rid, Collab)>, RealtimeError> {
     // we didn't find a snapshot, or we want a lightweight collab version
-    let result = self
-      .storage
-      .get_full_encode_collab(
-        GetCollabOrigin::Server,
-        &self.workspace_id,
-        &self.object_id,
-        self.collab_type,
-      )
-      .await;
-    let (rid, doc_state) = match result {
-      Ok(value) => (value.rid, value.encoded_collab.doc_state),
+    let result = if before_replay {
+      self
+        .storage
+        .document_history_base(&self.workspace_id, self.object_id)
+        .await
+    } else {
+      self
+        .storage
+        .get_full_encode_collab(
+          GetCollabOrigin::Server,
+          &self.workspace_id,
+          &self.object_id,
+          self.collab_type,
+        )
+        .await
+    };
+    let (rid, encoded) = match result {
+      Ok(value) => (value.rid, value.encoded_collab),
       Err(AppError::RecordNotFound(_)) => return Ok(None),
       Err(err) => return Err(RealtimeError::Internal(err.into())),
     };
 
     let collab: Collab = {
       let options = CollabOptions::new(self.object_id.to_string(), default_client_id())
-        .with_data_source(DataSource::DocStateV1(doc_state.into()));
+        .with_data_source(encoded.into());
       Collab::new_with_options(CollabOrigin::Server, options)?
     };
     Ok(Some((rid, collab)))
@@ -1316,6 +1353,7 @@ pub struct CollabSnapshot {
   pub collab: Collab,
   pub rid: Rid,
   pub applied_messages: Vec<MessageId>,
+  edits: Vec<BlockEdit>,
 }
 
 fn history_edit_window(messages: &[MessageId]) -> Option<(MessageId, MessageId)> {

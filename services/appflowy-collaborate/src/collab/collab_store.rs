@@ -17,7 +17,8 @@ use collab_entity::CollabType;
 use collab_rt_entity::ClientCollabMessage;
 use collab_rt_protocol::validate_encode_collab;
 use database::collab::{
-  insert_into_af_collab_bulk_for_user, AppResult, CollabMetadata, CollabStore, GetCollabOrigin,
+  insert_into_af_collab_bulk_for_user, AppResult, BlockEdit, CollabMetadata, CollabStore,
+  GetCollabOrigin,
 };
 use database_entity::dto::{
   AFAccessLevel, AFSnapshotMeta, AFSnapshotMetas, CollabParams, InsertSnapshotParams,
@@ -168,16 +169,35 @@ impl CollabStoreImpl {
 
 #[async_trait]
 impl CollabStore for CollabStoreImpl {
+  async fn document_history_base(
+    &self,
+    workspace_id: &Uuid,
+    object_id: Uuid,
+  ) -> AppResult<TimestampedEncodedCollab> {
+    let (rid, encoded_collab) = self
+      .cache
+      .get_snapshot_collab(
+        workspace_id,
+        QueryCollab::new(object_id, CollabType::Document),
+      )
+      .await?;
+    Ok(TimestampedEncodedCollab {
+      rid,
+      encoded_collab,
+    })
+  }
+
   async fn record_document_history_edits(
     &self,
     workspace_id: Uuid,
     object_id: Uuid,
     first_edit: Rid,
     last_edit: Rid,
+    edits: &[BlockEdit],
   ) -> AppResult<()> {
     self
       .cache
-      .record_document_history_edits(workspace_id, &[(object_id, first_edit, last_edit)])
+      .record_document_history_edits(workspace_id, &[(object_id, first_edit, last_edit)], edits)
       .await
   }
 

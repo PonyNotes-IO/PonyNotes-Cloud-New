@@ -12,6 +12,21 @@ pub struct DocumentVersionMeta {
   pub reused: bool,
   #[serde(default)]
   pub source: String,
+  /// The snapshot creator, not necessarily an editor of its blocks.
+  #[serde(default)]
+  pub saved_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentBlockEdit {
+  /// Empty for changes newer than the latest snapshot.
+  pub snapshot_id: String,
+  pub block_id: String,
+  pub editor_name: String,
+  pub avatar_url: String,
+  pub edited_at: i64,
+  #[serde(default)]
+  pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +52,8 @@ pub struct DocumentVersionList {
   pub retention_days: i32,
   #[serde(default)]
   pub storage_limited: bool,
+  #[serde(default)]
+  pub block_edits: Vec<DocumentBlockEdit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

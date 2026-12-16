@@ -1,3 +1,4 @@
+pub(crate) mod block_history;
 pub mod cache;
 pub mod collab_manager;
 pub mod collab_store;

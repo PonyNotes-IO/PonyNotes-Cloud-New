@@ -199,14 +199,24 @@ async fn checkpoint(
     return Ok(Checkpoint::Wait);
   }
   let document = decode_document(oid, encoded).await?;
-  write_version(state, tx, &target, None, document, "automatic").await?;
   // Persisted collab states retain milliseconds, but omit the Redis sequence.
   let seq_no = if rid.timestamp == pending.last_edit_ms as u64 {
     rid.seq_no.max(pending.last_edit_seq as u16)
   } else {
     rid.seq_no
   };
-  Ok(Checkpoint::Covered(Rid::new(rid.timestamp, seq_no)))
+  let covered = Rid::new(rid.timestamp, seq_no);
+  write_version(
+    state,
+    tx,
+    &target,
+    None,
+    document,
+    "automatic",
+    Some(covered),
+  )
+  .await?;
+  Ok(Checkpoint::Covered(covered))
 }
 
 pub(super) async fn decode_document(

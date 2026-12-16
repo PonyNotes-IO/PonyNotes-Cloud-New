@@ -8,6 +8,8 @@ INSERT INTO af_user VALUES(1);
 INSERT INTO af_workspace VALUES('00000000-0000-0000-0000-000000000001',1),('00000000-0000-0000-0000-000000000002',1);
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \ir ../migrations/20261105000000_manual_document_versions.sql
+\ir ../migrations/20261123000000_automatic_document_versions.sql
+\ir ../migrations/20261216000000_document_block_history.sql
 
 DO $$
 DECLARE
@@ -46,11 +48,18 @@ BEGIN
   IF EXISTS(SELECT 1 FROM af_document_version WHERE snapshot_id=id) THEN
     RAISE EXCEPTION 'expiration cleanup failed';
   END IF;
+  INSERT INTO af_document_block_edit VALUES
+    ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010',
+     10,0,'paragraph',1,NOW()+INTERVAL '1 day',true);
   DELETE FROM af_user WHERE uid=1;
+  IF EXISTS(SELECT 1 FROM af_document_block_edit WHERE editor_uid IS NOT NULL) THEN
+    RAISE EXCEPTION 'deleted user is still attributed';
+  END IF;
   IF EXISTS(SELECT 1 FROM af_document_version WHERE created_by IS NOT NULL) THEN
     RAISE EXCEPTION 'creator deletion should preserve workspace history';
   END IF;
   DELETE FROM af_workspace;
+  IF EXISTS(SELECT 1 FROM af_document_block_edit) THEN RAISE EXCEPTION 'block history survived workspace deletion'; END IF;
   IF EXISTS(SELECT 1 FROM af_document_version) THEN RAISE EXCEPTION 'workspace cascade failed'; END IF;
 END $$;
 ROLLBACK;

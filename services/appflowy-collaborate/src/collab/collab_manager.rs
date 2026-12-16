@@ -1,3 +1,4 @@
+use crate::collab::block_history::BlockHistory;
 use crate::collab::cache::mem_cache::MillisSeconds;
 use crate::collab::cache::CollabCache;
 use access_control::act::Action;
@@ -19,7 +20,7 @@ use collab_stream::awareness_gossip::AwarenessGossip;
 use collab_stream::lease::Lease;
 use collab_stream::model::{AwarenessStreamUpdate, MessageId, UpdateStreamMessage};
 use collab_stream::stream_router::StreamRouter;
-use database::collab::AppResult;
+use database::collab::{AppResult, BlockEdit};
 use database_entity::dto::{CollabParams, CollabUpdateData, QueryCollab};
 use indexer::scheduler::{IndexerScheduler, UnindexedCollabTask, UnindexedData};
 use infra::thread_pool::ThreadPoolNoAbort;
@@ -420,7 +421,7 @@ impl CollabManager {
           Some((task.object_id, (first, last)))
         })
         .collect();
-      let processing_results = self.process_snapshot_tasks(snapshot_tasks)?;
+      let mut processing_results = self.process_snapshot_tasks(snapshot_tasks)?;
       let history_windows: Vec<_> = processing_results
         .iter()
         .filter(|snapshot| snapshot.content_updated)
@@ -429,9 +430,14 @@ impl CollabManager {
           Some((snapshot.object_id, first, last))
         })
         .collect();
+      let edits: Vec<_> = processing_results
+        .iter_mut()
+        .filter(|snapshot| snapshot.content_updated)
+        .flat_map(|snapshot| std::mem::take(&mut snapshot.edits))
+        .collect();
       self
         .collab_cache
-        .record_document_history_edits(workspace_id, &history_windows)
+        .record_document_history_edits(workspace_id, &history_windows, &edits)
         .await?;
 
       self
@@ -536,6 +542,7 @@ impl CollabManager {
           .into_par_iter()
           .filter_map(|task| {
             let previous = task.update_snapshot.clone();
+            let mut history = BlockHistory::default();
             match apply_updates_to_snapshot(
               client_id,
               task.object_id,
@@ -543,6 +550,7 @@ impl CollabManager {
               task.rid,
               task.update_snapshot,
               task.updates,
+              &mut history,
             ) {
               Ok((rid, full_state, state_vector, paragraphs)) => Some(ProcessedSnapshot {
                 workspace_id: task.workspace_id,
@@ -551,6 +559,7 @@ impl CollabManager {
                 user_id: task.user_id,
                 rid,
                 content_updated: full_state != previous,
+                edits: history.edits,
                 full_state,
                 state_vector: state_vector.encode_v1().into(),
                 paragraphs,
@@ -742,6 +751,7 @@ fn apply_updates_to_snapshot(
   rid_snapshot: Rid,
   update_snapshot: Bytes,
   updates: Vec<UpdateStreamMessage>,
+  history: &mut BlockHistory,
 ) -> anyhow::Result<(Rid, Bytes, StateVector, Vec<String>)> {
   let options = CollabOptions::new(object_id.to_string(), client_id);
   let mut collab = Collab::new_with_options(CollabOrigin::Server, options)
@@ -769,6 +779,9 @@ fn apply_updates_to_snapshot(
 
   // Then apply updates from redis stream.
   {
+    if collab_type == CollabType::Document {
+      history.observe(&collab);
+    }
     let mut tx = collab.transact_mut();
     trace!(
       "processing {} updates for {}:{}",
@@ -780,11 +793,21 @@ fn apply_updates_to_snapshot(
     for update in updates {
       if update.object_id == object_id {
         rid = rid.max(update.last_message_id);
-        let update = match update.update_flags {
+        let decoded = match update.update_flags {
           UpdateFlags::Lib0v1 => Update::decode_v1(&update.update),
           UpdateFlags::Lib0v2 => Update::decode_v2(&update.update),
         }?;
-        tx.apply_update(update)?;
+        tx.apply_update(decoded)?;
+        if collab_type == CollabType::Document {
+          drop(tx);
+          history.record(
+            &collab,
+            object_id,
+            update.last_message_id,
+            update.sender.client_user_id(),
+          );
+          tx = collab.transact_mut();
+        }
       }
     }
     drop(tx); // commit the transaction
@@ -919,6 +942,7 @@ struct SnapshotTask {
 
 struct ProcessedSnapshot {
   content_updated: bool,
+  edits: Vec<BlockEdit>,
   workspace_id: WorkspaceId,
   object_id: ObjectId,
   collab_type: CollabType,
