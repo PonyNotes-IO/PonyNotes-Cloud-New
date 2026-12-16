@@ -481,6 +481,29 @@ async fn update_manual(client: &Client, target: &Target, id: &str, payload: &Val
   Ok(())
 }
 
+fn existing_note<'a>(entries: &'a [Value], target: &Target, id: Uuid) -> Option<&'a Value> {
+  let candidates = entries.iter().filter(|entry| {
+    entry["knowledge_base_id"] == target.base
+      && entry["type"] == "manual"
+      && entry["parse_status"] != "deleting"
+  });
+  if let Some(entry) = candidates.clone().find(|entry| note_id(entry) == Some(id)) {
+    return Some(entry);
+  }
+  // Legacy channels encode the document and part number. Never overwrite one
+  // part of a split archive with the entire document.
+  let channel = |part: usize| {
+    let identity = format!("{}/document/{id}/{part}", target.workspace);
+    format!("pn:{:x}", Sha256::digest(identity.as_bytes()))[..43].to_owned()
+  };
+  let first = channel(0);
+  let second = channel(1);
+  let mut legacy =
+    candidates.filter(|entry| entry["channel"] == first || entry["channel"] == second);
+  let entry = legacy.next()?;
+  (entry["channel"] == first && legacy.next().is_none()).then_some(entry)
+}
+
 async fn import_notes(
   pool: &PgPool,
   client: &Client,
@@ -510,19 +533,6 @@ async fn import_notes(
   for id in ids {
     let result = async {
       let view = selected_note(notes, id)?;
-      let selected = HashSet::from([id.to_string()]);
-      let already_synced = entries.iter().any(|entry| {
-        let channel = entry["channel"].as_str().unwrap_or("");
-        let content = entry["metadata"]["content"].as_str().unwrap_or("");
-        managed(channel)
-          && entry["knowledge_base_id"] == target.base
-          && entry["parse_status"] != "deleting"
-          && crate::source_url(content, &target.workspace, &selected)
-            .is_some_and(|url| !url.is_empty())
-      });
-      if already_synced {
-        return Ok("unchanged");
-      }
       let doc = client
         .cloud(
           token,
@@ -545,14 +555,26 @@ async fn import_notes(
       } else {
         title.trim()
       };
-      let body = json!({"title":title,"content":markdown,"status":"publish",
+      let mut body = json!({"title":title,"content":markdown,"status":"publish",
         "channel":format!("{NOTE_CHANNEL}{id}")});
-      if let Some(entry) = entries.iter().find(|entry| {
-        entry["knowledge_base_id"] == target.base
-          && entry["type"] == "manual"
-          && note_id(entry) == Some(id)
-          && entry["parse_status"] != "deleting"
-      }) {
+      if let Some(entry) = existing_note(&entries, target, id) {
+        if managed(entry["channel"].as_str().unwrap_or("")) {
+          // PUT keeps the old channel. Preserve its source link for permission checks.
+          let old = entry["metadata"]["content"].as_str().unwrap_or("");
+          let mut parts = old.splitn(4, "\n\n");
+          let header = parts.by_ref().take(3).collect::<Vec<_>>().join("\n\n");
+          let selected = HashSet::from([id.to_string()]);
+          require(
+            parts.next().is_some()
+              && crate::source_url(&header, &target.workspace, &selected)
+                .is_some_and(|url| !url.is_empty()),
+            403,
+          )?;
+          let content = format!("{header}\n\n{markdown}");
+          require(content.chars().count() <= MAX_MARKDOWN, 413)?;
+          body["content"] = json!(content);
+          body["channel"] = entry["channel"].clone();
+        }
         if entry["title"] == body["title"]
           && entry["metadata"]["content"] == body["content"]
           && !matches!(entry["parse_status"].as_str(), Some("failed" | "draft"))
