@@ -1062,6 +1062,11 @@ async fn history(
     };
     // Private history keeps the saved authorization guard, including legacy scopes.
     // Shared history follows workspace membership and only needs its cited sources.
+    let quick_notes = record["note_sources"]
+      .as_object()
+      .into_iter()
+      .flat_map(|sources| sources.keys())
+      .filter_map(|id| id.strip_prefix("note:"));
     if shared {
       (messages, fetch_ms) = fetch.await?;
       let ids = history_knowledge_ids(cited_knowledge_ids(&messages));
@@ -1071,6 +1076,7 @@ async fn history(
         .flatten()
         .filter(|item| item["kind"] == "note")
         .filter_map(|item| item["id"].as_str())
+        .chain(quick_notes)
         .collect();
       (sources, source_ms) = load_sources(&ids, &note_ids).await?;
     } else {
@@ -1082,6 +1088,7 @@ async fn history(
       let ids = history_knowledge_ids(saved_ids.clone());
       let note_ids = saved_ids
         .filter_map(|id| id.strip_prefix("note:"))
+        .chain(quick_notes)
         .collect();
       let (fetched, loaded_sources) = tokio::join!(fetch, load_sources(&ids, &note_ids));
       (sources, source_ms) = loaded_sources?;
@@ -1103,15 +1110,6 @@ async fn history(
       )
       .await
       .map_err(unavailable)?;
-  }
-  if !changed {
-    if let Some(saved) = record["note_sources"].as_object() {
-      sources.extend(
-        saved
-          .iter()
-          .map(|(id, source)| (id.clone(), source.clone())),
-      );
-    }
   }
   for message in &mut messages {
     restore_reference_input(message, &record);
@@ -1319,6 +1317,18 @@ struct QuickNote {
   page_id: Uuid,
   title: String,
   content: String,
+}
+
+fn authorize_quick_notes(scope: &agent::Scope, notes: &[QuickNote]) -> actix_web::Result<()> {
+  if notes
+    .iter()
+    .any(|note| !scope.notes.contains_key(&note.page_id.to_string()))
+  {
+    return Err(error::ErrorForbidden(
+      "笔记已移出当前可访问范围，请重新检索",
+    ));
+  }
+  Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1532,6 +1542,7 @@ async fn send(
   } = request.into_inner();
   validate(&payload)?;
   let mut ctx = context(&auth, &path, &state, &client).await?;
+  authorize_quick_notes(&ctx.scope, &payload.note_context)?;
   let selection = payload.agent.clone().unwrap_or_else(|| Selection {
     id: format!("builtin-{}", payload.mode),
     source_tenant_id: None,
@@ -2577,6 +2588,33 @@ async fn resume(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn quick_notes_require_current_speakers_catalog_even_in_shared_conversations() {
+    let personal = Uuid::new_v4();
+    let shared = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let mut scope = agent::Scope {
+      token: String::new(),
+      workspace_name: String::new(),
+      documents: Default::default(),
+      notes: [personal, shared]
+        .into_iter()
+        .map(|id| (id.to_string(), json!({})))
+        .collect(),
+    };
+    let note = |page_id| QuickNote {
+      page_id,
+      title: String::new(),
+      content: String::new(),
+    };
+    assert!(authorize_quick_notes(&scope, &[note(personal), note(shared)]).is_ok());
+    assert!(authorize_quick_notes(&scope, &[note(shared), note(other)]).is_err());
+    scope.notes.remove(&personal.to_string());
+    scope.notes.insert(other.to_string(), json!({}));
+    assert!(authorize_quick_notes(&scope, &[note(personal)]).is_err());
+    assert!(authorize_quick_notes(&scope, &[note(other), note(shared)]).is_ok());
+  }
+
   #[test]
   fn shared_history_survives_speaker_changes_but_personal_approvals_do_not() {
     let mut ctx = Context {
