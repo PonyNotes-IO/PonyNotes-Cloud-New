@@ -33,6 +33,8 @@ pub const ACTIONS: &[&str] = &[
   "add_document_tag",
   "edit_document_tags",
   "manage_documents",
+  "rename_document",
+  "graph_search",
   "document_move_targets",
   "regenerate_summary",
   "sources",
@@ -301,7 +303,7 @@ pub async fn execute(
   }
   if matches!(
     action,
-    "regenerate_summary" | "add_document_tag" | "edit_document_tags"
+    "regenerate_summary" | "add_document_tag" | "edit_document_tags" | "rename_document"
   ) {
     session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
     let id = uuid(payload, "document_id")?;
@@ -311,6 +313,9 @@ pub async fn execute(
       sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(if action == "regenerate_summary" {
           format!("summary:{id}")
+        } else if action == "rename_document" {
+          // Coordinate with save_manual, which also edits the title.
+          format!("weknora:manual:{id}")
         } else {
           format!(
             "document-tags:{}",
@@ -964,6 +969,7 @@ pub(crate) async fn read(
       | "wiki_update_page"
       | "wiki_delete_page"
       | "wiki_revert"
+      | "rename_document"
       | "regenerate_summary"
       | "add_document_tag"
       | "edit_document_tags"
@@ -984,7 +990,7 @@ pub(crate) async fn read(
     require((1..=2000).contains(&query.trim().chars().count()), 400)?;
   }
   if mapping["ready"] != true {
-    require(!requires_write, 503)?;
+    require(!requires_write && action != "graph_search", 503)?;
     if action == "search" {
       return Ok(json!({"sources":[],"status":"awaiting_sync"}));
     }
@@ -1081,6 +1087,32 @@ pub(crate) async fn read(
     }
     return Ok(json!({"updated":true}));
   }
+  if action == "graph_search" {
+    let query = payload["query"].as_str().unwrap_or_default().trim();
+    require((1..=512).contains(&query.chars().count()), 400)?;
+    let result = client
+      .weknora(
+        key,
+        &format!("knowledge-bases/{kb}/graph-search"),
+        Method::POST,
+        Some(&json!({"query":query})),
+      )
+      .await?;
+    let graph = &result["data"];
+    require(graph["knowledge_base_id"] == kb, 403)?;
+    let ids = optional_array(&graph["entities"])?
+      .into_iter()
+      .filter_map(|entity| entity["knowledge_id"].as_str())
+      .collect::<HashSet<_>>();
+    let ids = ids.into_iter().collect::<Vec<_>>();
+    let entries = client.knowledge_batch(key, &ids, Some(kb)).await?;
+    let allowed = entries
+      .iter()
+      .filter(|entry| entry_source(entry, kb, &wid, &uid, &visible).is_some())
+      .filter_map(|entry| entry["id"].as_str())
+      .collect();
+    return crate::document_actions::visible_graph(graph, &allowed);
+  }
   if action == "search" {
     return search(
       crate::wiki_store::scope(client, state, kb)?.as_ref(),
@@ -1120,7 +1152,7 @@ pub(crate) async fn read(
   }
   if matches!(
     action,
-    "document" | "regenerate_summary" | "add_document_tag" | "edit_document_tags"
+    "document" | "regenerate_summary" | "add_document_tag" | "edit_document_tags" | "rename_document"
   ) {
     let id = uuid(payload, "document_id")?;
     let response = client
@@ -1130,6 +1162,33 @@ pub(crate) async fn read(
     let mut source =
       entry_source(entry, kb, &wid, &uid, &visible).ok_or_else(|| anyhow!(Rejected(403)))?;
     require(entry["id"] == id.to_string(), 403)?;
+    if action == "rename_document" {
+      let title = payload["title"].as_str().unwrap_or_default().trim();
+      require(
+        (1..=100).contains(&title.chars().count()) && !title.chars().any(char::is_control),
+        400,
+      )?;
+      require(
+        payload["expected_title"].is_string() && entry["title"] == payload["expected_title"],
+        409,
+      )?;
+      let response = client
+        .weknora(
+          key,
+          &format!("knowledge/{id}"),
+          Method::PUT,
+          Some(&json!({"title": title})),
+        )
+        .await?;
+      let updated = &response["data"];
+      require(
+        updated["id"] == entry["id"]
+          && updated["knowledge_base_id"] == kb
+          && updated["title"] == title,
+        409,
+      )?;
+      return Ok(json!({"document_id":id,"title":title}));
+    }
     if matches!(action, "add_document_tag" | "edit_document_tags") {
       let current = optional_array(&entry["tags"])?;
       let current_names = current
@@ -2352,7 +2411,8 @@ mod tests {
     assert_eq!(
       listing["pages"],
       json!([
-        {"id":"guide","title":"Guide","summary":"","status":"published","out_links":[]}
+        {"id":"guide","title":"Guide","summary":"","status":"published","out_links":[],
+         "page_type":null,"category_path":null,"updated_at":null}
       ])
     );
     let error = wiki(

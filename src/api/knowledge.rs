@@ -258,6 +258,7 @@ async fn knowledge(
         | "regenerate_summary"
         | "edit_document_tags"
         | "manage_documents"
+        | "rename_document"
         | "document_move_targets"
         | "add_document_tag"
         | "download_document"

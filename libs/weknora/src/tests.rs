@@ -136,6 +136,62 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
 }
 
 #[tokio::test]
+async fn mcp_knowledge_checks_titles_and_filters_graph_in_the_mapped_base() {
+  let wid = Uuid::new_v4();
+  let kb = Uuid::new_v4();
+  let id = Uuid::new_v4();
+  let session = library::Session {
+    uid: Uuid::new_v4(),
+    user_id: 1,
+    workspaces: vec![json!({"workspace_id":wid,"owner_uid":1,"role":"Owner"})],
+  };
+  let state = json!({"service":{"api_key":"test"},"workspaces":{wid.to_string():{"ready":true,"id":kb}}});
+  let folder = (
+    format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+    200,
+    json!({"data":{"view_id":wid,"name":"Workspace","children":[]}}),
+  );
+  let entry = json!({"id":id,"knowledge_base_id":kb,"type":"file","title":"before"});
+  let get = (format!("GET /api/v1/knowledge/{id} "), 200, json!({"data":entry}));
+  let (client, task, requests) = mock_recorded(vec![
+    folder.clone(), get.clone(), folder.clone(), get,
+    (
+      format!("PUT /api/v1/knowledge/{id} "),
+      200,
+      json!({"data":{"id":id,"knowledge_base_id":kb,"title":"after"}}),
+    ),
+    folder,
+    (
+      format!("POST /api/v1/knowledge-bases/{kb}/graph-search "),
+      200,
+      json!({"data":{"knowledge_base_id":kb,"entities":[{"id":"entity","knowledge_id":id}],
+        "source_chunks":[{"id":"private","knowledge_id":Uuid::new_v4()}]}}),
+    ),
+    (
+      format!("GET /api/v1/knowledge/batch?kb_id={kb}&ids={id} "),
+      200,
+      json!({"data":[entry]}),
+    ),
+  ]);
+  let mut payload = json!({"workspace_id":wid,"document_id":id,"expected_title":"stale","title":"after"});
+  let config = json!({});
+  let stale = library::read(&client, &session, "t", "rename_document", &payload, &state, &config).await.unwrap_err();
+  assert_eq!(library::status(&stale), 409, "{stale:?}");
+  payload["expected_title"] = json!("before");
+  let updated = library::read(&client, &session, "t", "rename_document", &payload, &state, &config).await.unwrap();
+  assert_eq!(updated["title"], "after");
+  let graph = library::read(
+    &client, &session, "t", "graph_search", &json!({"workspace_id":wid,"query":"entity"}), &state, &config,
+  ).await.unwrap();
+  assert_eq!(graph["entities"][0]["id"], "entity");
+  assert_eq!(graph["source_chunks"], json!([]));
+  task.join().unwrap();
+  let requests = requests.lock().unwrap();
+  assert_eq!(requests[4].1, json!({"title":"after"}));
+  assert_eq!(requests[6].1, json!({"query":"entity"}));
+}
+
+#[tokio::test]
 async fn document_status_batch_only_returns_requested_visible_entries_in_the_mapped_base() {
   let wid = Uuid::new_v4();
   let kb = Uuid::new_v4();

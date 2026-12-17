@@ -105,6 +105,71 @@ pub(super) async fn manage(
   Ok(json!({"submitted":true,"task_id":response["data"]["task_id"]}))
 }
 
+// A service-space graph can also contain other members' private notes.
+// Only return evidence and edges belonging to visible documents.
+pub(crate) fn visible_graph(graph: &Value, allowed: &HashSet<&str>) -> Result<Value> {
+  let visible = |item: &&Value| {
+    item["knowledge_id"]
+      .as_str()
+      .is_some_and(|id| allowed.contains(id))
+  };
+  let chunks: Vec<_> = optional_array(&graph["source_chunks"])?
+    .into_iter()
+    .filter(visible)
+    .collect();
+  let sources: std::collections::HashMap<_, _> = chunks
+    .iter()
+    .filter_map(|chunk| Some((chunk["id"].as_str()?, chunk["knowledge_id"].as_str()?)))
+    .collect();
+  let mut entities = Vec::new();
+  let mut docs = std::collections::HashMap::new();
+  let clean = |item: &Value, doc: &str| {
+    let mut row = item.clone();
+    if let Some(ids) = row["source_chunk_ids"].as_array_mut() {
+      ids.retain(|id| id.as_str().and_then(|key| sources.get(key)).copied() == Some(doc));
+    }
+    row
+  };
+  for entity in optional_array(&graph["entities"])?
+    .into_iter()
+    .filter(visible)
+  {
+    let doc = text(entity, "knowledge_id")?;
+    docs.insert(text(entity, "id")?, doc);
+    entities.push(clean(entity, doc));
+  }
+  let mut relationships = Vec::new();
+  for edge in optional_array(&graph["relationships"])? {
+    if let Some(doc) = docs.get(text(edge, "source_id")?) {
+      if docs.get(text(edge, "target_id")?) == Some(doc) {
+        relationships.push(clean(edge, doc));
+      }
+    }
+  }
+  Ok(
+    json!({"entities":entities,"relationships":relationships,"source_chunks":chunks,
+    "truncated":graph["meta"]["truncated"] == true}),
+  )
+}
+
+#[test]
+fn graph_excludes_hidden_sources_and_dangling_edges() {
+  let graph = json!({
+    "entities":[{"id":"a","knowledge_id":"ok","source_chunk_ids":["1","2"]},
+      {"id":"b","knowledge_id":"ok"},{"id":"c","knowledge_id":"hidden"}],
+    "relationships":[{"source_id":"a","target_id":"b"},{"source_id":"b","target_id":"c"}],
+    "source_chunks":[{"id":"1","knowledge_id":"ok"},{"id":"2","knowledge_id":"hidden"}]
+  });
+  let result = visible_graph(&graph, &HashSet::from(["ok"])).unwrap();
+  assert_eq!(result["entities"][0]["source_chunk_ids"], json!(["1"]));
+  assert_eq!(result["relationships"].as_array().unwrap().len(), 1);
+  assert!(!result.to_string().contains("hidden"));
+  assert_eq!(
+    visible_graph(&graph, &HashSet::new()).unwrap()["entities"],
+    json!([])
+  );
+}
+
 fn document_ids(payload: &Value) -> Result<Vec<&str>> {
   let values = payload["document_ids"]
     .as_array()
