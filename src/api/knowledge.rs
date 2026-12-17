@@ -42,7 +42,7 @@ struct KnowledgeUpload {
   name: Text<String>,
   #[multipart(limit = "1024 B")]
   relative_path: Option<Text<String>>,
-  #[multipart(limit = "16 KiB")]
+  #[multipart(limit = "64 KiB")]
   options: Option<Text<String>>,
 }
 

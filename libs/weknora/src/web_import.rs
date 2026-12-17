@@ -175,7 +175,12 @@ pub(crate) fn validate_for(
   )?;
   let enabled = boolean(&questions["enabled"])?;
   number(&questions["question_count"], 1, 10)?;
-  short_text(&questions["custom_instructions"], 4000)?;
+  require(
+    questions["custom_instructions"]
+      .as_str()
+      .is_some_and(|s| s.chars().count() <= 4000 && !s.contains('\0')),
+    400,
+  )?;
   if summary || enabled {
     require(
       base["summary_model_id"]
