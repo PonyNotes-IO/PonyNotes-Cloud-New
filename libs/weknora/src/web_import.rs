@@ -109,7 +109,10 @@ pub(crate) fn defaults(base: &Value, service: &Value) -> Value {
       "chunk_overlap":chunk["chunk_overlap"].as_u64().unwrap_or(80),"strategy":chunk["strategy"].as_str().filter(|s|!s.is_empty()).unwrap_or("auto"),
       "enable_parent_child":chunk["enable_parent_child"] == true,
       "parent_chunk_size":chunk["parent_chunk_size"].as_u64().filter(|n|*n>0).unwrap_or(4096),
-      "child_chunk_size":chunk["child_chunk_size"].as_u64().filter(|n|*n>0).unwrap_or(384)},
+      "child_chunk_size":chunk["child_chunk_size"].as_u64().filter(|n|*n>0).unwrap_or(384),
+      "separators":chunk["separators"].as_array().cloned().unwrap_or_default(),
+      "token_limit":chunk["token_limit"].as_u64().unwrap_or(0),
+      "languages":chunk["languages"].as_array().cloned().unwrap_or_default()},
     "enable_multimodel":vlm["enabled"],"vlm_config":vlm,"asr_config":asr,
     "question_generation_config":{"enabled":base["question_generation_config"]["enabled"] == true && summary,
       "question_count":base["question_generation_config"]["question_count"].as_u64().filter(|n|(1..=10).contains(n)).unwrap_or(3),
@@ -237,6 +240,9 @@ pub(crate) fn validate_for(
       "enable_parent_child",
       "parent_chunk_size",
       "child_chunk_size",
+      "separators",
+      "token_limit",
+      "languages",
     ],
   )?;
   let size = number(&chunk["chunk_size"], 100, 4000)?;
@@ -254,6 +260,19 @@ pub(crate) fn validate_for(
     number(&chunk["child_chunk_size"], 100, 4000)? <= parent,
     400,
   )?;
+  if let Some(limit) = chunk.get("token_limit") {
+    number(limit, 0, 100_000)?;
+  }
+  for (field, max_bytes) in [("separators", 256), ("languages", 32)] {
+    if let Some(values) = chunk.get(field) {
+      let values = values.as_array().ok_or_else(|| anyhow!(Rejected(400)))?;
+      require(values.len() <= 20, 400)?;
+      for value in values {
+        short_text(value, max_bytes)?;
+        require(value.as_str().is_some_and(|s| !s.is_empty()), 400)?;
+      }
+    }
+  }
   for (field, kind, fields) in [
     (
       "vlm_config",
@@ -286,7 +305,7 @@ pub(crate) fn validate_for(
     400,
   )?;
   let mut output = config.clone();
-  // Preserve unexposed splitter settings without accepting arbitrary model URLs or credentials.
+  // Preserve KB settings omitted by older clients or unedited in the import form.
   let mut chunking = base["chunking_config"]
     .as_object()
     .cloned()

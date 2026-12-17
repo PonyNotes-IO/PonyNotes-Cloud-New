@@ -354,7 +354,15 @@ pub(crate) async fn execute(
       if action == "note_import_options" {
         let mut entries: Vec<_> = notes
           .iter()
-          .map(|(view, path)| json!({"id":view["view_id"],"title":view["name"],"path":path}))
+          .map(|(view, path)| {
+            json!({
+              "id": view["view_id"],
+              "title": view["name"],
+              "path": path,
+              "is_private": view["is_private"],
+              "space_name": view["space_name"],
+            })
+          })
           .collect();
         entries.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         return Ok(json!({"notes":entries}));
