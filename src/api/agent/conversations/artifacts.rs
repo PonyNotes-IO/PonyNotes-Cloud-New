@@ -192,7 +192,8 @@ impl SharedRun {
     }
     let (mut guard, exists) = artifact_quota(&self.state, self.speaker, &blob, size).await?;
     let pending = sqlx::query_scalar::<_, bool>(
-      "SELECT artifacts->$3::text->>'cloud_url' IS NULL FROM af_agent_conversations
+      "SELECT artifacts->$3::text->>'cloud_url' IS NULL
+        AND artifacts->$3::text->'deleted' IS DISTINCT FROM 'true'::jsonb FROM af_agent_conversations
         WHERE workspace_id=$1 AND conversation_id=$2 AND visibility='shared' FOR UPDATE",
     )
     .bind(workspace)
@@ -252,7 +253,8 @@ async fn begin_sync(
     "UPDATE af_agent_conversations SET artifacts=jsonb_set(artifacts,ARRAY[$3]::text[],
       COALESCE(artifacts->$3::text, $4::jsonb || jsonb_build_object('author_id',(SELECT uuid FROM af_user WHERE uid=$5))),true)
       WHERE workspace_id=$1 AND conversation_id=$2 AND visibility='shared'
-        AND artifacts->$3::text->>'cloud_url' IS NULL")
+        AND artifacts->$3::text->>'cloud_url' IS NULL
+        AND artifacts->$3::text->'deleted' IS DISTINCT FROM 'true'::jsonb")
     .bind(workspace).bind(document).bind(key).bind(metadata).bind(speaker)
     .execute(pool).await.map_err(unavailable)?;
   Ok(pending.rows_affected() == 1)
@@ -418,7 +420,11 @@ mod tests {
     tx.commit().await.unwrap();
     let links: Value = sqlx::query_scalar("SELECT artifacts FROM af_agent_conversations WHERE conversation_id=$1")
       .bind(doc).fetch_one(&pool).await.unwrap();
-    assert!(links.get("answer/1").is_none());
+    assert_eq!(links["answer/1"], json!({"deleted":true}));
+    assert!(!begin_sync(&pool, ws, doc, "answer/1", json!({"index":1}), 2)
+      .await
+      .unwrap());
+    assert_eq!(visible_files(&pool, 3, ws).await.unwrap().len(), 1);
     assert_eq!(links["answer/0"]["cloud_url"], "/blob/a");
     assert_eq!(database::subscription::get_user_total_usage_bytes(&pool, 1).await.unwrap(), 34);
   }

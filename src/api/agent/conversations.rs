@@ -1045,10 +1045,10 @@ async fn history(
     if access.is_none() {
       return Ok(json!({}));
     }
-    sqlx::query_scalar("SELECT artifacts FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
+    sqlx::query_scalar::<_, Value>("SELECT artifacts FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
       .bind(owner).bind(workspace).bind(document).fetch_one(&state.pg_pool).await.map_err(unavailable)
   };
-  let (record, artifacts, ()) = tokio::try_join!(
+  let (record, mut artifacts, ()) = tokio::try_join!(
     stored_session(&state, owner, workspace, document),
     load_artifacts,
     verify_identity,
@@ -1139,9 +1139,20 @@ async fn history(
     apply_stopped_turn(message, &record);
     restore_reference_input(message, &record);
     ponynotes_weknora::attachments::restore_names(message, &record["attachment_names"]);
+    let id = shared.then(|| message["id"].as_str().unwrap_or_default().to_owned());
     if let Some(files) = message.get_mut("artifacts").and_then(Value::as_array_mut) {
       *files = public_artifacts(files);
+      if let Some(id) = id {
+        files.retain(|file| {
+          !file["index"]
+            .as_u64()
+            .is_some_and(|index| artifact_deleted(&artifacts, &id, index))
+        });
+      }
     }
+  }
+  if let Some(links) = artifacts.as_object_mut() {
+    links.retain(|_, file| file.get("deleted").and_then(Value::as_bool) != Some(true));
   }
   tracing::info!(
     authorization_ms,
@@ -1287,6 +1298,14 @@ fn public_artifacts(files: &[Value]) -> Vec<Value> {
   }).collect()
 }
 
+fn artifact_deleted(artifacts: &Value, message: &str, index: u64) -> bool {
+  artifacts
+    .get(format!("{message}/{index}"))
+    .and_then(|file| file.get("deleted"))
+    .and_then(Value::as_bool)
+    == Some(true)
+}
+
 async fn download_artifact(
   auth: Authorization,
   path: web::Path<(Uuid, Uuid, Uuid, u32)>,
@@ -1299,6 +1318,19 @@ async fn download_artifact(
   let record = stored(&ctx, &state).await?;
   if !scope_matches(&ctx, &record) {
     return Err(error::ErrorForbidden("笔记授权范围已变化"));
+  }
+  if ctx.shared {
+    let artifacts: Value = sqlx::query_scalar(
+      "SELECT artifacts FROM af_agent_conversations WHERE workspace_id=$1 AND conversation_id=$2",
+    )
+    .bind(workspace)
+    .bind(ctx.document)
+    .fetch_one(&state.pg_pool)
+    .await
+    .map_err(unavailable)?;
+    if artifact_deleted(&artifacts, &message.to_string(), u64::from(index)) {
+      return Err(error::ErrorNotFound("此产物已从云端删除"));
+    }
   }
   let upstream = client
     .agent_file(
