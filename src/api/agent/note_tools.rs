@@ -69,6 +69,7 @@ pub(super) async fn bind_library(
   token: &str,
   auth: &Authorization,
   sources: &BTreeMap<String, Value>,
+  bases: &agent_library::BaseGrant,
   rerank_model_id: Option<Uuid>,
 ) -> actix_web::Result<()> {
   let mut value = record(state, token).await?;
@@ -76,6 +77,7 @@ pub(super) async fn bind_library(
     "uuid": auth.uuid()?,
     "token": auth.token,
     "sources": sources,
+    "bases": bases,
     "rerank_model_id": rerank_model_id,
   });
   let _: () = state
@@ -334,12 +336,20 @@ pub(super) async fn rpc(
       .iter()
       .any(|server| server["name"] == tool["name"])
   });
-  if value["library_access"]["sources"]
-    .as_object()
-    .is_some_and(|m| !m.is_empty())
-  {
-    tools.extend(library_tools.clone());
-  }
+  let access = &value["library_access"];
+  let documents = access["sources"].as_object().is_some_and(|m| !m.is_empty());
+  tools.extend(
+    library_tools
+      .iter()
+      .filter(|tool| {
+        if tool["name"] == agent_library::LIST_BASES {
+          access["bases"].as_object().is_some_and(|m| !m.is_empty())
+        } else {
+          documents
+        }
+      })
+      .cloned(),
+  );
   let result=match payload["method"].as_str() {
     Some("initialize")=>json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"小马笔记","version":"1.0.0"},"instructions":"小马 Agent 的笔记操作入口。客户端负责实际授权、审批与执行。"}),
     Some("ping")=>json!({}),
@@ -354,11 +364,15 @@ pub(super) async fn rpc(
         let uid=value["uid"].as_i64().ok_or_else(||unavailable("invalid library identity"))?;
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
         let cloud_token=access["token"].as_str().ok_or_else(||unavailable("missing library authorization"))?;
-        let sources:BTreeMap<String,Value>=serde_json::from_value(access["sources"].clone()).map_err(unavailable)?;
         let rerank_model_id=access["rerank_model_id"].as_str().and_then(|id|Uuid::parse_str(id).ok());
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("知识库权限已失效"))?;
         let output=async {
           let session=library::Session::authenticate(&client,uuid,uid,cloud_token).await?;
+          if name == agent_library::LIST_BASES {
+            let grant = serde_json::from_value(access["bases"].clone())?;
+            return agent_library::list_bases(&state.pg_pool,&session,wid,&grant,&args).await;
+          }
+          let sources:BTreeMap<String,Value>=serde_json::from_value(access["sources"].clone())?;
           agent_library::execute(&state.pg_pool,&client,&session,cloud_token,wid,&sources,name,&args,rerank_model_id).await
         }.await;
         match output {

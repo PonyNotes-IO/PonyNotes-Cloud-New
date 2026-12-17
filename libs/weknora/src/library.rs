@@ -725,7 +725,7 @@ pub(crate) fn bases(session: &Session, state: &Value, config: &Value) -> Result<
   Ok(bases)
 }
 
-fn workspace_bases(
+pub(crate) fn workspace_bases(
   session: &Session,
   workspace: &Value,
   state: &Value,
@@ -934,6 +934,17 @@ pub async fn gallery_image(
   .await
 }
 
+/// Count visible libraries independently of indexing and document availability.
+pub(crate) fn base_listing(mut bases: Vec<Value>, args: &Value) -> Result<Value> {
+  if let Some(filter) = args.get("visibility") {
+    require(matches!(filter.as_str(), Some("private" | "shared")), 400)?;
+    bases.retain(|base| base["visibility"] == *filter);
+  }
+  let private = bases.iter().filter(|b| b["visibility"] == "private").count();
+  let shared = bases.iter().filter(|b| b["visibility"] == "shared").count();
+  Ok(json!({"total":bases.len(),"private_count":private,"shared_count":shared,"bases":bases}))
+}
+
 pub(crate) async fn read(
   client: &Client,
   session: &Session,
@@ -950,7 +961,7 @@ pub(crate) async fn read(
     } else {
       bases(session, state, config)?
     };
-    return Ok(json!({"bases":entries}));
+    return base_listing(entries, payload);
   }
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
