@@ -1048,7 +1048,7 @@ pub(crate) async fn read(
     return crate::web_import::file_options(client, key, kb, state, &wid).await;
   }
   if matches!(action, "web_import_options" | "import_url") {
-    return crate::web_import::execute(client, key, kb, &state["service"], action, payload).await;
+    return crate::web_import::execute(client, key, kb, state, action, payload).await;
   }
   if action == "sources" {
     let mut url = reqwest::Url::parse("http://internal/datasource")?;

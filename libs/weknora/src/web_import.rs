@@ -1,5 +1,5 @@
 //! Per-import parsing choices. Only server metadata selects models and engines.
-use crate::library::{require, Rejected};
+use crate::library::{require, status, Rejected};
 use crate::{array, text, Client};
 use anyhow::{anyhow, Result};
 use reqwest::Method;
@@ -119,6 +119,134 @@ pub(crate) fn defaults(base: &Value, service: &Value) -> Value {
       "custom_instructions":base["question_generation_config"]["custom_instructions"].as_str().unwrap_or("")}})
 }
 
+pub(crate) async fn image_pipelines(client: &Client, login: &Value) -> Result<Value> {
+  match crate::sync::admin(client, login, "image-pipelines", Method::GET, None).await {
+    Ok(response) => Ok(json!(array(&response["data"])?)),
+    Err(error) if matches!(status(&error), 403 | 404) => Ok(json!([])),
+    Err(error) => Err(error),
+  }
+}
+
+fn add_image_options(options: &mut Value, base: &Value, pipelines: Value, model: &Value) {
+  let image = &base["image_processing_config"];
+  let default = if image["image_attrs_enabled"] == true {
+    "smartocr"
+  } else {
+    "default"
+  };
+  let id = match image["image_pipeline"].as_str().map(str::trim) {
+    Some("caption_ocr") => "default",
+    Some("ob_cap_ocr") => "smartocr",
+    Some(id) if !id.is_empty() => id,
+    _ => default,
+  };
+  let registered = pipelines
+    .as_array()
+    .is_some_and(|items| items.iter().any(|p| p["id"] == id));
+  options["image_options"] = json!({
+    "pipelines":pipelines,
+    "pipeline":if registered { id } else { "default" },
+    "params":image["image_pipeline_params"].as_object().cloned().unwrap_or_default(),
+    "vector_enabled":image["image_vector_enabled"] == true,
+    "vector_available":image_vector_available(base) && model["capabilities"]["input"]
+      .as_array().is_none_or(|input| input.iter().any(|v| v == "image")),
+    "embedding_model":model["display_name"].as_str().filter(|s| !s.is_empty())
+      .or_else(|| model["name"].as_str().filter(|s| !s.is_empty()))
+      .or_else(|| base["embedding_model_id"].as_str()),
+    "table_metadata_instructions":base["chunking_config"]["table_metadata_instructions"]
+      .as_str().unwrap_or(""),
+  });
+}
+
+async fn image_options(
+  client: &Client,
+  state: &Value,
+  base: &Value,
+  options: &mut Value,
+) -> Result<()> {
+  if state["service"]["tenant_id"].is_null() {
+    return Ok(());
+  }
+  let login = crate::base_settings::tenant_login(client, state).await?;
+  let pipelines = image_pipelines(client, &login).await?;
+  if pipelines.as_array().is_some_and(Vec::is_empty) {
+    return Ok(());
+  }
+  let mut model = Value::Null;
+  if let Some(id) = base["embedding_model_id"]
+    .as_str()
+    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+  {
+    match crate::sync::admin(client, &login, &format!("models/{id}"), Method::GET, None).await {
+      Ok(response) => model = response["data"].clone(),
+      Err(error) if matches!(status(&error), 403 | 404) => {},
+      Err(error) => return Err(error),
+    }
+  }
+  add_image_options(options, base, pipelines, &model);
+  Ok(())
+}
+
+fn image_vector_available(base: &Value) -> bool {
+  base["indexing_strategy"]["vector_enabled"] == true
+    && base["embedding_model_id"]
+      .as_str()
+      .is_some_and(|id| !id.is_empty())
+}
+
+fn validate_image(config: &Value, base: &Value, service: &Value) -> Result<()> {
+  let enabled = config["enable_multimodel"] == true;
+  if let Some(value) = config.get("image_vector_enabled") {
+    require(
+      !boolean(value)? || (enabled && image_vector_available(base)),
+      400,
+    )?;
+  }
+  let Some(id) = config.get("image_pipeline") else {
+    return require(config.get("image_pipeline_params").is_none(), 400);
+  };
+  require(enabled, 400)?;
+  let id = id.as_str().ok_or_else(|| anyhow!(Rejected(400)))?;
+  let spec = service["image_pipelines"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .find(|p| p["id"] == id)
+    .ok_or_else(|| anyhow!(Rejected(400)))?;
+  if let Some(params) = config.get("image_pipeline_params") {
+    let fields = array(&spec["fields"])?;
+    let prefix = format!("{id}.");
+    for (slot, value) in params.as_object().ok_or_else(|| anyhow!(Rejected(400)))? {
+      let field = fields
+        .iter()
+        .find(|f| {
+          f["key"].as_str().is_some_and(|key| {
+            if key.starts_with(&prefix) {
+              slot == key
+            } else {
+              slot.strip_prefix(&prefix) == Some(key)
+            }
+          })
+        })
+        .ok_or_else(|| anyhow!(Rejected(400)))?;
+      match field["type"].as_str() {
+        Some("bool") => {
+          boolean(value)?;
+        },
+        Some("enum") => require(
+          field["options"]
+            .as_array()
+            .is_some_and(|o| o.contains(value)),
+          400,
+        )?,
+        Some("string") => short_text(value, 4000)?,
+        _ => return Err(anyhow!(Rejected(400))),
+      }
+    }
+  }
+  Ok(())
+}
+
 fn only(value: &Value, fields: &[&str]) -> Result<()> {
   require(
     value
@@ -162,6 +290,9 @@ pub(crate) fn validate_for(
       "parser_engine_rules",
       "chunking_config",
       "enable_multimodel",
+      "image_pipeline",
+      "image_pipeline_params",
+      "image_vector_enabled",
       "vlm_config",
       "asr_config",
       "question_generation_config",
@@ -248,6 +379,7 @@ pub(crate) fn validate_for(
       "separators",
       "token_limit",
       "languages",
+      "table_metadata_instructions",
     ],
   )?;
   let size = number(&chunk["chunk_size"], 100, 4000)?;
@@ -265,6 +397,9 @@ pub(crate) fn validate_for(
     number(&chunk["child_chunk_size"], 100, 4000)? <= parent,
     400,
   )?;
+  if let Some(value) = chunk.get("table_metadata_instructions") {
+    short_text(value, 4000)?;
+  }
   if let Some(limit) = chunk.get("token_limit") {
     number(limit, 0, 100_000)?;
   }
@@ -309,6 +444,7 @@ pub(crate) fn validate_for(
     boolean(&config["enable_multimodel"])? == boolean(&config["vlm_config"]["enabled"])?,
     400,
   )?;
+  validate_image(config, base, service)?;
   let mut output = config.clone();
   // Preserve KB settings omitted by older clients or unedited in the import form.
   let mut chunking = base["chunking_config"]
@@ -437,11 +573,13 @@ pub(crate) async fn file_options(
       })
     })
     .collect::<Vec<_>>();
-  Ok(json!({
+  let mut options = json!({
     "process_config":config, "formats":formats, "tags":tags, "engines":catalog["parse_engines"],
     "max_file_bytes":catalog["max_file_bytes"],
     "models":catalog["parse_models"], "summary_available":config["summary_enabled"]
-  }))
+  });
+  image_options(client, state, &base, &mut options).await?;
+  Ok(options)
 }
 
 pub(crate) async fn validate_tags(
@@ -474,7 +612,7 @@ pub(crate) async fn execute(
   client: &Client,
   key: &str,
   kb: &str,
-  service: &Value,
+  state: &Value,
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
@@ -483,7 +621,7 @@ pub(crate) async fn execute(
     .await?;
   let base = &response["data"];
   // Bindings are server-validated. Keep the selected custom parser models in subsequent import forms.
-  let mut scoped_service = service.clone();
+  let mut scoped_service = state.get("service").unwrap_or(state).clone();
   let mut parse_models = scoped_service["parse_models"]
     .as_array()
     .cloned()
@@ -496,15 +634,14 @@ pub(crate) async fn execute(
     }
   }
   scoped_service["parse_models"] = json!(parse_models);
-  let service = &scoped_service;
-  let defaults = defaults(base, service);
+  let defaults = defaults(base, &scoped_service);
   if action == "web_import_options" {
-    return Ok(
-      json!({"version":2,"chunk_size":defaults["chunking_config"]["chunk_size"],"chunk_overlap":defaults["chunking_config"]["chunk_overlap"],"strategy":defaults["chunking_config"]["strategy"],
+    let mut options = json!({"version":2,"chunk_size":defaults["chunking_config"]["chunk_size"],"chunk_overlap":defaults["chunking_config"]["chunk_overlap"],"strategy":defaults["chunking_config"]["strategy"],
       "process_config":defaults,"tags":tags(client,key,kb).await?,
-      "models":metadata(service,"parse_models",&["id","name","type"]),"engines":metadata(service,"parse_engines",&["id","name"]),
-      "summary_available":base["summary_model_id"].as_str().is_some_and(|s|!s.is_empty())}),
-    );
+      "models":metadata(&scoped_service,"parse_models",&["id","name","type"]),"engines":metadata(&scoped_service,"parse_engines",&["id","name"]),
+      "summary_available":base["summary_model_id"].as_str().is_some_and(|s|!s.is_empty())});
+    image_options(client, state, base, &mut options).await?;
+    return Ok(options);
   }
   let url = payload["url"]
     .as_str()
@@ -525,7 +662,11 @@ pub(crate) async fn execute(
   )?;
   let mut request = json!({"url":url});
   if let Some(config) = payload.get("process_config") {
-    request["process_config"] = validate(config, base, service)?;
+    if config.get("image_pipeline").is_some() {
+      let login = crate::base_settings::tenant_login(client, state).await?;
+      scoped_service["image_pipelines"] = image_pipelines(client, &login).await?;
+    }
+    request["process_config"] = validate(config, base, &scoped_service)?;
     request["tag_ids"] = json!(validate_tags(client, key, kb, &payload["tag_ids"]).await?);
   } else {
     // Older clients still explicitly confirm their three splitting choices.

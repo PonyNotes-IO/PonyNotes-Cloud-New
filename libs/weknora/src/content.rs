@@ -58,7 +58,7 @@ pub async fn upload_file(
   file: tokio::fs::File,
   size: u64,
 ) -> Result<Value> {
-  use crate::web_import::{file_catalog, load_base, validate_for, validate_tags};
+  use crate::web_import::{file_catalog, image_pipelines, load_base, validate_for, validate_tags};
   session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
   let (target, state) = target_state(pool, session, payload).await?;
   require(size > 0, 400)?;
@@ -83,7 +83,7 @@ pub async fn upload_file(
   let mut form = multipart::Form::new().part("file", part);
   if let Some(options) = payload.get("options").filter(|o| !o.is_null()) {
     let ext = name.rsplit_once('.').unwrap().1.to_ascii_lowercase();
-    let (base, catalog) = tokio::try_join!(
+    let (base, mut catalog) = tokio::try_join!(
       load_base(client, &target.key, &target.base),
       file_catalog(client, &state, &target.workspace),
     )?;
@@ -93,6 +93,10 @@ pub async fn upload_file(
         .is_some_and(|limit| size <= limit),
       413,
     )?;
+    if options["process_config"].get("image_pipeline").is_some() {
+      let login = crate::base_settings::tenant_login(client, &state).await?;
+      catalog["image_pipelines"] = image_pipelines(client, &login).await?;
+    }
     let format = crate::array(&catalog["formats"])?
       .iter()
       .find(|f| f["extension"] == ext)
