@@ -34,7 +34,6 @@ pub async fn run(pool: PgPool) {
       ),
       Err(_) => tracing::error!("WeKnora sync failed; existing knowledge preserved"),
     }
-    // ponytail: keep the existing five-minute scan; use the existing Redis queue if scans outgrow it.
     tokio::time::sleep(Duration::from_secs(300)).await;
   }
 }
@@ -450,22 +449,12 @@ async fn sync_workspace(
 ) -> Result<Value> {
   let binding = &settings["model_bindings"];
   let wid = text(workspace, "workspace_id")?;
-  let members = array(&workspace["members"])?;
+  let members = workspace["members"].as_u64().unwrap_or_default();
   ensure!(
-    !members.is_empty(),
+    members > 0,
     "workspace has no active members; preserving knowledge"
   );
-  // ponytail: serial member scans retain the existing five-minute schedule; queue deltas if needed.
-  // A complete scan of EVERY active non-Guest must succeed before reconciliation can prune.
-  let mut desired = Notes::new();
-  for user in members {
-    let notes = client
-      .scan(&user_token(user)?, wid, text(user, "uuid")?)
-      .await?;
-    for (channel, note) in notes {
-      desired.entry(channel).or_insert(note);
-    }
-  }
+  // Provision only the library and its models. Users import notes explicitly.
   if mapping.is_null() {
     *mapping = json!({"id":Uuid::new_v5(&Uuid::NAMESPACE_URL,format!("ponynotes:workspace:{wid}").as_bytes()),"notes":{},"ready":false});
     persist(connection, "workspaces", Some(wid), mapping).await?;
@@ -498,10 +487,13 @@ async fn sync_workspace(
       None => format!("小马笔记 · {}", text(workspace, "workspace_name")?),
     };
     kb = client.weknora(key,"knowledge-bases",Method::POST,Some(&json!({"id":id,"name":name,
-      "type":"document","description":"工作空间知识库；小马云端笔记自动同步。","embedding_model_id":embedding,
+      "type":"document","description":"工作空间知识库","embedding_model_id":embedding,
       "summary_model_id":binding["summary_model_id"].as_str().or_else(||service["summary_model_id"].as_str()).unwrap_or("")}))).await?["data"].clone();
   } else {
     let mut updates = json!({});
+    if kb["description"] == "工作空间知识库；小马云端笔记自动同步。" {
+      updates["description"] = json!("工作空间知识库");
+    }
     if kb["embedding_model_id"] != embedding {
       ensure!(
         kb["embedding_model_id"].as_str().unwrap_or("").is_empty()
@@ -530,12 +522,9 @@ async fn sync_workspace(
     kb["id"] == id && kb["embedding_model_id"] == embedding,
     "KB mapping mismatch"
   );
-  let counts =
-    reconcile_documents(client, key, &kb, &desired, &settings["excluded_documents"]).await?;
-  mapping["notes"] = Value::Object(desired.keys().map(|k| (k.clone(), json!({}))).collect());
   mapping["ready"] = json!(true);
   persist(connection, "workspaces", Some(wid), mapping).await?;
-  Ok(json!({"workspace":wid,"members":members.len(),"parts":desired.len(),"sync":counts}))
+  Ok(json!({"workspace":wid,"members":members}))
 }
 
 async fn sync_library_metadata(
@@ -673,10 +662,10 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
   let workspaces: Vec<Value> = sqlx::query_scalar(
     "SELECT jsonb_build_object('workspace_id',w.workspace_id,'workspace_name',w.workspace_name, \
      'owner_name',NULLIF(left(btrim(owner.name), 1024), ''), \
-     'members',coalesce((SELECT jsonb_agg(jsonb_build_object('uuid',u.uuid,'email',u.email) ORDER BY (u.uid=w.owner_uid) DESC,u.uuid) \
-     FROM af_workspace_member m JOIN af_user u ON u.uid=m.uid JOIN auth.users a ON a.id=u.uuid \
+     'members',(SELECT count(*) \
+      FROM af_workspace_member m JOIN af_user u ON u.uid=m.uid JOIN auth.users a ON a.id=u.uuid \
      WHERE m.workspace_id=w.workspace_id AND m.role_id<>3 AND a.deleted_at IS NULL \
-     AND (a.banned_until IS NULL OR a.banned_until<now())),'[]'::jsonb)) \
+     AND (a.banned_until IS NULL OR a.banned_until<now()))) \
      FROM af_workspace w LEFT JOIN af_user owner ON owner.uid=w.owner_uid AND owner.deleted_at IS NULL \
      WHERE w.deleted_at IS NULL AND coalesce(w.is_initialized,true)")
     .fetch_all(&mut *connection).await?;
@@ -742,7 +731,7 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
         .push(json!({"workspace":wid,"error":"cleanup_failed"}));
     }
   }
-  // Reuse the deployed Rust Agent sync under this same advisory lock.
+  // Clean up inaccessible legacy indexes without copying notes into them.
   match agent_sync::run(connection, client).await {
     Ok(agent) => {
       if let Some(errors) = agent["errors"].as_array() {

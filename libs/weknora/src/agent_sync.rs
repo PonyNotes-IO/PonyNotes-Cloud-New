@@ -1,5 +1,5 @@
 //! Maintain pre-migration indexes for history and permission checks only.
-use super::{reconcile, user_token};
+use super::user_token;
 use crate::{array, not_found, text, Client};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Method;
@@ -58,30 +58,12 @@ async fn sync_user(
     remove_workspace(client, &key, record, &wid).await?;
     persist(connection, uid, record).await?;
   }
-  for workspace in workspaces {
-    let wid = text(workspace, "workspace_id")?;
-    Uuid::parse_str(wid)?;
-    let Some(id) = record["workspaces"][wid]["id"].as_str().map(str::to_owned) else {
-      continue;
-    };
-    let result: Result<Value> = async {
-      let desired = client.scan(&token, wid, uid).await?;
-      let kb = client
-        .weknora(&key, &format!("knowledge-bases/{id}"), Method::GET, None)
-        .await?["data"]
-        .clone();
-      let counts = reconcile(client, &key, &kb, &desired).await?;
-      record["workspaces"][wid]["notes"] =
-        Value::Object(desired.keys().map(|c| (c.clone(), json!({}))).collect());
-      persist(connection, uid, record).await?;
-      Ok(json!({"user":uid,"workspace":wid,"parts":desired.len(),"sync":counts}))
-    }.await;
-    match result {
-      Ok(result) => report["workspaces"].as_array_mut().unwrap().push(result),
-      Err(_) => report["errors"]
+  for wid in allowed {
+    if record["workspaces"].get(&wid).is_some() {
+      report["workspaces"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"user":uid,"workspace":wid,"error":"sync_failed"})),
+        .push(json!({"user":uid,"workspace":wid}));
     }
   }
   Ok(())
