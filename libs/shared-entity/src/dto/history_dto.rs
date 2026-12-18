@@ -22,6 +22,8 @@ pub struct DocumentBlockEdit {
   /// Empty for changes newer than the latest snapshot.
   pub snapshot_id: String,
   pub block_id: String,
+  #[serde(default)]
+  pub block_type: String,
   pub editor_name: String,
   pub avatar_url: String,
   pub edited_at: i64,

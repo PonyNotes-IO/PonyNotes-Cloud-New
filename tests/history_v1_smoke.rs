@@ -99,6 +99,7 @@ async fn desktop_websocket_edit_creates_automatic_history() -> anyhow::Result<()
       assert!(history.block_edits.iter().any(|edit| {
         edit.snapshot_id == version.snapshot_id
           && edit.block_id == block_id
+          && edit.block_type == "paragraph"
           && edit.edited_at <= version.created_at
       }));
       assert!(started.elapsed() >= Duration::from_secs(115));

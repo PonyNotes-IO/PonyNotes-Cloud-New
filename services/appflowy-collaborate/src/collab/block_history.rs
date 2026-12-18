@@ -22,6 +22,7 @@ pub(crate) struct BlockHistory {
   subscription: Option<Subscription>,
   changed: Arc<Mutex<Changed>>,
   text_owners: HashMap<String, String>,
+  block_types: HashMap<String, String>,
   pub edits: Vec<BlockEdit>,
 }
 
@@ -34,6 +35,9 @@ impl BlockHistory {
     if let Some(blocks) = body.root.get_with_txn::<_, MapRef>(&txn, "blocks") {
       for (id, value) in blocks.iter(&txn) {
         if let Ok(block) = value.cast::<MapRef>() {
+          if let Some(ty) = block.get_with_txn::<_, String>(&txn, "ty") {
+            self.block_types.insert(id.to_owned(), ty);
+          }
           if let Some(text) = block.get_with_txn::<_, String>(&txn, "external_id") {
             self.text_owners.insert(text, id.to_owned());
           }
@@ -102,6 +106,7 @@ impl BlockHistory {
         let txn = collab.transact();
         for id in &blocks {
           if let Some(block) = body.block_operation.get_block_with_txn(&txn, id) {
+            self.block_types.insert(id.clone(), block.ty);
             if let Some(text) = block.external_id {
               self.text_owners.insert(text, id.clone());
             }
@@ -115,17 +120,30 @@ impl BlockHistory {
         .iter()
         .filter_map(|key| self.text_owners.get(key).cloned()),
     );
-    for block_id in blocks
-      .into_iter()
-      .filter(|id| (1..=512).contains(&id.len()))
-    {
+    // Keep one action per kind and sender, with just the IDs needed to reveal
+    // the touched locations in the full document snapshot.
+    let mut actions = HashMap::<_, Vec<String>>::new();
+    for id in blocks {
+      let removed = deleted.contains(&id);
+      let kind = self
+        .block_types
+        .get(&id)
+        .map(String::as_str)
+        .filter(|s| s.len() <= 64)
+        .unwrap_or_default();
+      if kind != "page" && (1..=512).contains(&id.len()) {
+        actions.entry((kind, removed)).or_default().push(id);
+      }
+    }
+    for ((kind, deleted), block_ids) in actions {
       self.edits.push(BlockEdit {
         oid,
-        deleted: deleted.contains(&block_id),
-        block_id,
+        block_type: kind.to_owned(),
+        block_ids,
         editor_uid,
         edit_ms: rid.timestamp as i64,
         edit_seq: i32::from(rid.seq_no),
+        deleted,
       });
     }
   }
@@ -140,7 +158,7 @@ mod tests {
   use yrs::{updates::decoder::Decode, ReadTxn, Update};
 
   #[test]
-  fn replay_attributes_each_changed_block_once_per_sender() {
+  fn replay_attributes_each_kind_once_per_sender_and_update() {
     let oid = Uuid::new_v4();
     let id = oid.to_string();
     let data = default_document_data(&id);
@@ -172,6 +190,7 @@ mod tests {
     sync(&source, Some(41), 100);
     source.insert_block(other, Some(first.clone())).unwrap();
     source.apply_text_delta("other-text", r#"[{"insert":"second edit"}]"#.into());
+    source.apply_text_delta(&text_id, r#"[{"insert":"same update"}]"#.into());
     sync(&source, Some(42), 101);
     source
       .update_block(&first, [("level".into(), json!(2))].into())
@@ -183,16 +202,25 @@ mod tests {
     source.apply_text_delta(&text_id, r#"[{"insert":"server"}]"#.into());
     sync(&source, None, 105);
     assert_eq!(
+      history.edits[1]
+        .block_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>(),
+      HashSet::from([first.as_str(), "second"])
+    );
+    assert_eq!(history.edits[3].block_ids, ["second"]);
+    assert_eq!(
       history
         .edits
         .iter()
-        .map(|e| (e.block_id.as_str(), e.editor_uid, e.edit_ms, e.deleted))
+        .map(|e| (e.block_type.as_str(), e.editor_uid, e.edit_ms, e.deleted))
         .collect::<Vec<_>>(),
       vec![
-        (first.as_str(), 41, 100, false),
-        ("second", 42, 101, false),
-        (first.as_str(), 42, 102, false),
-        ("second", 41, 104, true)
+        ("paragraph", 41, 100, false),
+        ("paragraph", 42, 101, false),
+        ("paragraph", 42, 102, false),
+        ("paragraph", 41, 104, true)
       ]
     );
   }

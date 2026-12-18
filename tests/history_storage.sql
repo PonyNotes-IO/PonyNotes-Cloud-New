@@ -10,6 +10,8 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \ir ../migrations/20261105000000_manual_document_versions.sql
 \ir ../migrations/20261123000000_automatic_document_versions.sql
 \ir ../migrations/20261216000000_document_block_history.sql
+\ir ../migrations/20261218000000_document_snapshot_activity.sql
+\ir ../migrations/20261218000001_snapshot_activity_anchors.sql
 
 DO $$
 DECLARE
@@ -51,8 +53,26 @@ BEGIN
   INSERT INTO af_document_block_edit VALUES
     ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010',
      10,0,'paragraph',1,NOW()+INTERVAL '1 day',true);
+  INSERT INTO af_document_snapshot_activity
+    SELECT '00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000011',
+           1000,seq,1,kind,deleted,NOW()+INTERVAL '1 day',ids
+    FROM (VALUES (0,'paragraph',false,ARRAY['p0','p1']),(1,'paragraph',false,ARRAY['p1','p2']),
+                 (1,'image',true,ARRAY['img']),(2,'paragraph',false,ARRAY['p3']))
+                 AS changes(seq,kind,deleted,ids);
+  INSERT INTO af_document_version(workspace_id,oid,created_by,document,expires_at,edit_ms,edit_seq)
+    VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000011',
+            1,convert_to('{}','UTF8'),NOW()+INTERVAL '7 days',1000,1);
+  IF (SELECT COUNT(*) FROM af_document_snapshot_activity) <> 3
+      OR EXISTS (SELECT 1 FROM af_document_snapshot_activity WHERE edit_seq=0)
+      OR NOT EXISTS (SELECT 1 FROM af_document_snapshot_activity
+                     WHERE edit_seq=1 AND block_type='paragraph' AND block_ids=ARRAY['p0','p1','p2'])
+      OR NOT EXISTS (SELECT 1 FROM af_document_snapshot_activity
+                     WHERE edit_seq=2 AND block_ids=ARRAY['p3']) THEN
+    RAISE EXCEPTION 'expected two saved actions and one later unsaved action';
+  END IF;
   DELETE FROM af_user WHERE uid=1;
-  IF EXISTS(SELECT 1 FROM af_document_block_edit WHERE editor_uid IS NOT NULL) THEN
+  IF EXISTS(SELECT 1 FROM af_document_snapshot_activity WHERE editor_uid IS NOT NULL)
+     OR EXISTS(SELECT 1 FROM af_document_block_edit WHERE editor_uid IS NOT NULL) THEN
     RAISE EXCEPTION 'deleted user is still attributed';
   END IF;
   IF EXISTS(SELECT 1 FROM af_document_version WHERE created_by IS NOT NULL) THEN
@@ -60,6 +80,7 @@ BEGIN
   END IF;
   DELETE FROM af_workspace;
   IF EXISTS(SELECT 1 FROM af_document_block_edit) THEN RAISE EXCEPTION 'block history survived workspace deletion'; END IF;
+  IF EXISTS(SELECT 1 FROM af_document_snapshot_activity) THEN RAISE EXCEPTION 'snapshot activity survived workspace deletion'; END IF;
   IF EXISTS(SELECT 1 FROM af_document_version) THEN RAISE EXCEPTION 'workspace cascade failed'; END IF;
 END $$;
 ROLLBACK;

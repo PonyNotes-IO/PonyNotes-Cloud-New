@@ -588,6 +588,9 @@ mod tests {
         last_edit_seq int, covered_edit_ms bigint DEFAULT 0, covered_edit_seq int DEFAULT 0, PRIMARY KEY(workspace_id,oid));
       CREATE TEMP TABLE af_document_block_edit(workspace_id uuid, oid uuid, edit_ms bigint, edit_seq int, block_id text,
         editor_uid bigint, expires_at timestamptz, deleted boolean NOT NULL, PRIMARY KEY(workspace_id,oid,edit_ms,edit_seq,block_id));
+      CREATE TEMP TABLE af_document_snapshot_activity(workspace_id uuid, oid uuid, edit_ms bigint, edit_seq int,
+        editor_uid bigint, block_type text, deleted boolean, expires_at timestamptz, block_ids text[] NOT NULL,
+        PRIMARY KEY(workspace_id,oid,edit_ms,edit_seq,block_type,deleted));
       INSERT INTO af_user VALUES(1,'Alpha','{}'), (2,'Beta','{"icon_url":"https://example.org/b.png"}');
       INSERT INTO af_subscription_plans VALUES(1,7,'standard');
       INSERT INTO af_user_subscriptions VALUES(1,1,1,'active',NOW()-INTERVAL '1 day',NOW()+INTERVAL '1 day');
@@ -603,16 +606,17 @@ mod tests {
     sqlx::query("INSERT INTO af_document_version SELECT id,$1,$2,to_timestamp(ms/1000.0),NOW()+INTERVAL '7 days'
                  FROM unnest($3::uuid[], $4::bigint[]) AS s(id,ms)")
       .bind(workspace).bind(oid).bind([first,second]).bind([now-3000,now-1000]).execute(&pool).await?;
-    let edit = |id: &str, editor_uid, offset| BlockEdit {
+    let edit = |kind: &str, editor_uid, offset| BlockEdit {
       oid,
-      block_id: id.into(),
+      block_ids: vec![format!("anchor-{editor_uid}")],
+      block_type: kind.into(),
       editor_uid,
       edit_ms: now - offset,
       deleted: false,
       edit_seq: 0,
     };
     let events = [
-      edit("title", 1, 4000),
+      edit("paragraph", 1, 4000),
       edit("body", 2, 2500),
       edit("body", 2, 2300),
       edit("body", 1, 2000),
@@ -626,15 +630,27 @@ mod tests {
     for ws in [workspace, workspace, other] {
       record_edits(&pool, ws, &windows, &events).await?;
     }
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM af_document_block_edit")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM af_document_snapshot_activity")
       .fetch_one(&pool)
       .await?;
+    // Late activity can arrive after the save. Listing still groups it by snapshot.
     assert_eq!(count, 4);
     let pending = [edit("body", 2, 2300), edit("unsaved", 1, 500)];
     let page = list_edits(&pool, workspace, oid, 7, &[second], true, &pending).await?;
     assert_eq!(page.len(), 3);
     assert!(page[0].snapshot_id.is_empty());
-    assert_eq!(page[0].block_id, "unsaved");
+    assert_eq!(page[0].block_type, "unsaved");
+    assert_eq!(page[0].block_id, "anchor-1");
+    assert_eq!(page[2].block_id, "anchor-2");
+    let mut paste = edit("body", 2, 2200);
+    paste.block_ids.push("second-paragraph".into());
+    let changes = list_edits(&pool, workspace, oid, 7, &[second], false, &[paste]).await?;
+    let beta: Vec<_> = changes
+      .iter()
+      .filter(|e| e.editor_name == "Beta")
+      .map(|e| e.block_id.as_str())
+      .collect();
+    assert_eq!(beta, ["anchor-2", "second-paragraph"]);
     assert_eq!(page[1].editor_name, "Alpha");
     assert_eq!(page[2].editor_name, "Beta");
     assert_eq!(page[2].edited_at, now - 2300);
@@ -653,7 +669,8 @@ mod tests {
     );
     let earlier = list_edits(&pool, workspace, oid, 7, &[first], false, &[]).await?;
     assert_eq!(earlier.len(), 1);
-    assert_eq!(earlier[0].block_id, "title");
+    assert_eq!(earlier[0].block_type, "paragraph");
+    assert_eq!(earlier[0].edited_at, now - 4000);
     // Two edits arrived in the same millisecond; the second wasn't in the saved document.
     sqlx::query("UPDATE af_document_version SET edit_ms=$1, edit_seq=0 WHERE snapshot_id=$2")
       .bind(now - 2000)
@@ -666,7 +683,7 @@ mod tests {
     assert_eq!(tail.len(), 3);
     assert!(tail
       .iter()
-      .any(|e| e.block_id == "arrived during save" && e.snapshot_id.is_empty()));
+      .any(|e| e.block_type == "arrived during save" && e.snapshot_id.is_empty()));
     assert!(tail
       .iter()
       .any(|e| e.editor_name == "Alpha" && e.snapshot_id == second.to_string()));

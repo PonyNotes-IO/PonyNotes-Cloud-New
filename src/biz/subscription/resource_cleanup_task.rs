@@ -29,6 +29,8 @@ pub async fn start_resource_cleanup_task(pg_pool: PgPool) {
 pub async fn run_resource_cleanup_task(pg_pool: &PgPool) -> Result<(), AppError> {
     sqlx::query("DELETE FROM af_document_version WHERE expires_at <= NOW()")
         .execute(pg_pool).await?;
+    sqlx::query("DELETE FROM af_document_snapshot_activity WHERE expires_at <= NOW()")
+        .execute(pg_pool).await?;
     sqlx::query("DELETE FROM af_document_block_edit WHERE expires_at <= NOW()")
         .execute(pg_pool).await?;
     sqlx::query(
