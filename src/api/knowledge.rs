@@ -257,6 +257,7 @@ async fn knowledge(
         | "manual_edit"
         | "save_manual"
         | "regenerate_summary"
+        | "edit_document_summary"
         | "edit_document_tags"
         | "manage_documents"
         | "rename_document"

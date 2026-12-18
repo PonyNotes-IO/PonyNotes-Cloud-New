@@ -40,6 +40,7 @@ pub const ACTIONS: &[&str] = &[
   "graph_search",
   "document_move_targets",
   "regenerate_summary",
+  "edit_document_summary",
   "sources",
   "wiki",
   "wiki_graph",
@@ -310,25 +311,29 @@ pub async fn execute(
   }
   if matches!(
     action,
-    "regenerate_summary" | "add_document_tag" | "edit_document_tags" | "rename_document"
+    "regenerate_summary"
+      | "edit_document_summary"
+      | "add_document_tag"
+      | "edit_document_tags"
+      | "rename_document"
   ) {
     session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
     let id = uuid(payload, "document_id")?;
     let mut tx = pool.begin().await?;
     // Serialize native read/modify/write operations across Cloud replicas.
+    let lock_key = match action {
+      "regenerate_summary" | "edit_document_summary" | "rename_document" => {
+        // Coordinate with save_manual, which also updates the document.
+        format!("weknora:manual:{id}")
+      }
+      _ => format!(
+        "document-tags:{}",
+        base_id(payload, &uuid(payload, "workspace_id")?.to_string())?
+      ),
+    };
     let locked: bool =
       sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(if action == "regenerate_summary" {
-          format!("summary:{id}")
-        } else if action == "rename_document" {
-          // Coordinate with save_manual, which also edits the title.
-          format!("weknora:manual:{id}")
-        } else {
-          format!(
-            "document-tags:{}",
-            base_id(payload, &uuid(payload, "workspace_id")?.to_string())?
-          )
-        })
+        .bind(lock_key)
         .fetch_one(&mut *tx)
         .await?;
     require(locked, 409)?;
@@ -992,6 +997,7 @@ pub(crate) async fn read(
       | "wiki_revert"
       | "rename_document"
       | "regenerate_summary"
+      | "edit_document_summary"
       | "add_document_tag"
       | "edit_document_tags"
   );
@@ -1173,7 +1179,12 @@ pub(crate) async fn read(
   }
   if matches!(
     action,
-    "document" | "regenerate_summary" | "add_document_tag" | "edit_document_tags" | "rename_document"
+    "document"
+      | "regenerate_summary"
+      | "edit_document_summary"
+      | "add_document_tag"
+      | "edit_document_tags"
+      | "rename_document"
   ) {
     let id = uuid(payload, "document_id")?;
     let response = client
@@ -1276,12 +1287,45 @@ pub(crate) async fn read(
       }
       return Ok(json!({"document_id":id}));
     }
+    let summary_busy = matches!(
+      entry["summary_status"].as_str(),
+      Some("pending" | "processing")
+    );
+    if action == "edit_document_summary" {
+      let (Some(expected), Some(summary)) = (
+        payload["expected_summary"].as_str(),
+        payload["summary"].as_str(),
+      ) else {
+        return Err(anyhow!(Rejected(400)));
+      };
+      let summary = summary.trim();
+      let current = entry["description"].as_str().unwrap_or_default();
+      require(entry["parse_status"] == "completed" && !summary_busy, 409)?;
+      let status = if summary.is_empty() { "none" } else { "completed" };
+      if current != summary || entry["summary_status"] != status {
+        require(current == expected, 409)?;
+        let response = client
+          .weknora(
+            key,
+            &format!("knowledge/{id}"),
+            Method::PUT,
+            Some(&json!({"description":summary})),
+          )
+          .await?;
+        let updated = &response["data"];
+        require(
+          updated["id"] == entry["id"]
+            && updated["knowledge_base_id"] == kb
+            && updated["description"] == summary
+            && updated["summary_status"] == status,
+          409,
+        )?;
+      }
+      return Ok(json!({"document_id":id,"summary":summary,"summary_status":status}));
+    }
     if action == "regenerate_summary" {
       require(entry["parse_status"] == "completed", 409)?;
-      if !matches!(
-        entry["summary_status"].as_str(),
-        Some("pending" | "processing")
-      ) {
+      if !summary_busy {
         let base = client
           .weknora(key, &format!("knowledge-bases/{kb}"), Method::GET, None)
           .await?;
@@ -1371,6 +1415,7 @@ pub(crate) async fn read(
     }
     source["can_generate_summary"] =
       json!(info["can_write"] == true && entry["parse_status"] == "completed");
+    source["can_edit_summary"] = source["can_generate_summary"].clone();
     source["can_edit"] = json!(
       workspace_can_write(session.workspace(&wid)?) && crate::content::editable_manual(entry)
     );
