@@ -21,6 +21,9 @@ pub const ACTIONS: &[&str] = &[
   "save_base_settings",
   "settings_catalog",
   "base_activity",
+  "faq_read",
+  "faq_write",
+  "faq_export",
   "visibility",
   "favorite",
   "rename",
@@ -189,6 +192,7 @@ impl Session {
     Some(json!({"id":bid,"workspace_id":wid,
       "name":record.get("name").unwrap_or(&workspace["workspace_name"]),
       "icon":record["icon"],
+      "type":record["type"].as_str().unwrap_or("document"),
       "visibility":visibility,"can_manage":can_manage,"can_write":workspace_can_write(workspace),
       "is_favorite":config["favorites"][self.uid.to_string()].as_array().is_some_and(|a| a.iter().any(|id| id == bid)),
       "ready":if custom {record["ready"] == true} else {state["workspaces"][wid]["ready"] == true}}))
@@ -247,6 +251,9 @@ pub async fn execute(
 ) -> Result<Value> {
   require(ACTIONS.contains(&action), 404)?;
   require(payload.is_object(), 400)?;
+  if matches!(action, "faq_read" | "faq_write") {
+    return crate::faq::execute(pool, client, session, action, payload).await;
+  }
   if matches!(
     action,
     "folder_import_options" | "folder_imports" | "retry_folder_import"
@@ -573,7 +580,7 @@ async fn create(
   if let Some(record) = config["bases"].get(&bid) {
     require(
       record.get("copied_from") == expected.get("copied_from")
-        && record.get("type") == expected.get("type")
+        && (duplicate || record.get("type") == expected.get("type"))
         && record.get("create_settings") == expected.get("create_settings")
         && expected
           .as_object()
@@ -708,6 +715,9 @@ async fn create(
         settings.iter().all(|(field, value)| kb[field] == *value),
         "engine did not apply requested knowledge base settings"
       );
+    }
+    if duplicate && kb["type"] == "faq" {
+      config["bases"][&bid]["type"] = json!("faq");
     }
     config["bases"][&bid]["ready"] = json!(true);
     save(&mut transaction, &config).await?;

@@ -15,6 +15,7 @@ mod identity;
 pub use identity::SessionAuth;
 pub mod knowledge_chat;
 pub mod library;
+pub mod faq;
 mod models;
 pub use models::configure_builtin_media;
 pub mod note_source;

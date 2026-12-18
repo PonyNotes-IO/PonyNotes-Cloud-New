@@ -16,7 +16,7 @@ pub fn knowledge_scope() -> Scope {
   web::scope("/api/knowledge")
     .app_data(web::JsonConfig::default().limit(16384))
     .service(
-      web::resource("/{action:save_answer|save_manual|wiki_create_page|wiki_update_page}")
+      web::resource("/{action:save_answer|save_manual|wiki_create_page|wiki_update_page|faq_write}")
         .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
         .route(web::post().to(knowledge)),
     )
@@ -246,6 +246,7 @@ async fn knowledge(
       "create"
         | "create_configured"
         | "save_base_settings"
+        | "faq_write"
         | "rename"
         | "icon"
         | "duplicate"
@@ -295,10 +296,12 @@ async fn knowledge(
   }
   let result: anyhow::Result<HttpResponse> = async {
     let session = library::Session::authenticate(&client, uuid, uid, &auth.token).await?;
-    if action.as_str() == "download_document" {
-      let file =
-        library::download_document(&state.pg_pool, &client, &session, &auth.token, &payload)
-          .await?;
+    if matches!(action.as_str(), "download_document" | "faq_export") {
+      let file = if action.as_str() == "faq_export" {
+        ponynotes_weknora::faq::export(&state.pg_pool, &client, &session, &payload).await?
+      } else {
+        library::download_document(&state.pg_pool, &client, &session, &auth.token, &payload).await?
+      };
       let length = file.content_length();
       let mut response = HttpResponse::Ok();
       response
