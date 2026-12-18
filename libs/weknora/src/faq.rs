@@ -234,16 +234,21 @@ pub(crate) async fn execute(
       let ids = ids.iter().map(positive_id).collect::<Result<Vec<_>>>()?;
       if operation == "delete" {
         (entries, Method::DELETE, Some(json!({"ids": ids})))
+      } else if operation == "tag" {
+        let tag = input["tag_id"]
+          .as_i64()
+          .filter(|id| *id >= 0)
+          .ok_or_else(|| anyhow!(Rejected(400)))?;
+        let tag = (tag != 0).then_some(tag);
+        let updates: serde_json::Map<String, Value> =
+          ids.iter().map(|id| (id.to_string(), json!(tag))).collect();
+        (
+          format!("{entries}/tags"),
+          Method::PUT,
+          Some(json!({"updates": updates})),
+        )
       } else {
-        let fields = if operation == "tag" {
-          let tag = input["tag_id"]
-            .as_i64()
-            .filter(|id| *id >= 0)
-            .ok_or_else(|| anyhow!(Rejected(400)))?;
-          json!({"tag_id": tag})
-        } else {
-          json!({"is_enabled": operation == "enable"})
-        };
+        let fields = json!({"is_enabled": operation == "enable"});
         let by_id: serde_json::Map<String, Value> = ids
           .iter()
           .map(|id| (id.to_string(), fields.clone()))
