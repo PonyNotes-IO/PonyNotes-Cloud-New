@@ -171,6 +171,39 @@ async fn validate_tag(client: &Client, key: &str, kb: &str, tag: Option<i64>) ->
   }
 }
 
+pub(crate) async fn enabled_page(
+  client: &Client,
+  key: &str,
+  kb: &str,
+  page: u64,
+  size: u64,
+) -> Result<Value> {
+  let path =
+    format!("knowledge-bases/{kb}/faq/entries?page={page}&page_size={size}&is_enabled=true");
+  let mut response = client.weknora(key, &path, Method::GET, None).await?;
+  Ok(response["data"].take())
+}
+
+pub(crate) async fn search(client: &Client, key: &str, kb: &str, input: &Value) -> Result<Value> {
+  let query = input["query_text"].as_str().unwrap_or("").trim();
+  let threshold = input["vector_threshold"].as_f64().unwrap_or(0.7);
+  let count = input["match_count"].as_u64().unwrap_or(10);
+  require(
+    !query.is_empty() && (0.0..=1.0).contains(&threshold) && (1..=50).contains(&count),
+    400,
+  )?;
+  let body = json!({"query_text":query,"vector_threshold":threshold,"match_count":count});
+  let mut response = client
+    .weknora(
+      key,
+      &format!("knowledge-bases/{kb}/faq/search"),
+      Method::POST,
+      Some(&body),
+    )
+    .await?;
+  Ok(response["data"].take())
+}
+
 pub(crate) async fn execute(
   pool: &PgPool,
   client: &Client,
@@ -201,20 +234,8 @@ pub(crate) async fn execute(
       None,
     ),
     ("faq_read", "search") => {
-      let query = input["query_text"].as_str().unwrap_or("").trim();
-      let threshold = input["vector_threshold"].as_f64().unwrap_or(0.7);
-      let count = input["match_count"].as_u64().unwrap_or(10);
-      require(
-        !query.is_empty() && (0.0..=1.0).contains(&threshold) && (1..=50).contains(&count),
-        400,
-      )?;
-      (
-        format!("{faq}/search"),
-        Method::POST,
-        Some(json!({
-          "query_text": query, "vector_threshold": threshold, "match_count": count,
-        })),
-      )
+      let results = search(client, &key, &kb, input).await?;
+      return Ok(json!({"results": results}));
     },
     ("faq_write", "create") => (
       format!("{faq}/entry"),
@@ -290,9 +311,6 @@ pub(crate) async fn execute(
   let data = client.weknora(&key, &path, method, body.as_ref()).await?["data"].clone();
   if operation == "import_progress" {
     require(data["kb_id"] == kb, 404)?;
-  }
-  if operation == "search" {
-    return Ok(json!({"results": data}));
   }
   Ok(if data.is_null() { json!({}) } else { data })
 }

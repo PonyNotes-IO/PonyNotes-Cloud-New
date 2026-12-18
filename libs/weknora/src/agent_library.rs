@@ -1,5 +1,5 @@
 //! Ask AI reads business libraries through Cloud, never through the user's engine tenant.
-use crate::{library, managed, optional_array, references::Catalog, text, Client};
+use crate::{faq, library, managed, optional_array, references::Catalog, text, Client};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -138,17 +138,33 @@ pub(crate) async fn catalog_with_state(
   for info in &bases {
     let bid = text(info, "id")?;
     let wid = text(info, "workspace_id")?;
-    let response = library::read(
-      client,
-      session,
-      token,
-      "documents",
-      &json!({"workspace_id":wid,"base_id":bid}),
-      state,
-      config,
-    )
-    .await?;
     let (_, mapping) = library::read_base(session, wid, bid, state, config)?;
+    let is_faq = info["type"] == "faq";
+    let response = if is_faq {
+      // FAQ entries share one native knowledge ID. Grant the container only when
+      // it has an enabled entry, without copying questions into the catalog.
+      let mut docs = Vec::new();
+      if info["ready"] == true {
+        let key = text(&state["service"], "api_key")?;
+        let page = faq::enabled_page(client, key, bid, 1, 1).await?;
+        let entry = &page["data"][0];
+        if entry["is_enabled"] == true && entry["knowledge_base_id"] == bid {
+          docs.push(faq_source(info, text(entry, "knowledge_id")?));
+        }
+      }
+      json!({"documents":docs})
+    } else {
+      library::read(
+        client,
+        session,
+        token,
+        "documents",
+        &json!({"workspace_id":wid,"base_id":bid}),
+        state,
+        config,
+      )
+      .await?
+    };
     let mut ids = vec![];
     for doc in optional_array(&response["documents"])? {
       let id = text(doc, "id")?;
@@ -169,18 +185,49 @@ pub(crate) async fn catalog_with_state(
         "duplicate library source"
       );
       ids.push(id.to_owned());
+      if is_faq {
+        continue;
+      }
       catalog.items.push(
         json!({"kind":"file","id":id,"name":source["title"],"subtitle":info["name"],
         "visibility":info["visibility"],"workspace_id":wid,"library_id":bid,"file_type":source["file_type"],"knowledge_ids":[id]}),
       );
     }
+    let subtitle = if is_faq {
+      "问答知识库"
+    } else {
+      "知识库导入资料"
+    };
     catalog.items.push(
-      json!({"kind":"base","id":bid,"name":info["name"],"subtitle":"知识库导入资料",
+      json!({"kind":"base","id":bid,"name":info["name"],"subtitle":subtitle,
         "visibility":info["visibility"],"workspace_id":wid,"library_id":bid,"knowledge_ids":ids,
         "can_manage":info["can_manage"],"can_write":info["can_write"],"ready":info["ready"]}),
     );
   }
   Ok(catalog)
+}
+
+fn faq_source(info: &Value, id: &str) -> Value {
+  json!({"id":id,"title":info["name"],"is_note":false,"status":"completed","type":"faq"})
+}
+
+fn faq_content(entry: &Value, kb: &str, id: &str) -> Option<String> {
+  if entry["is_enabled"] != true || entry["knowledge_base_id"] != kb || entry["knowledge_id"] != id
+  {
+    return None;
+  }
+  let question = entry["standard_question"].as_str()?.trim();
+  let answers = entry["answers"]
+    .as_array()?
+    .iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .filter(|answer| !answer.is_empty())
+    .collect::<Vec<_>>();
+  if question.is_empty() || answers.is_empty() {
+    return None;
+  }
+  Some(format!("问：{question}\n答：{}", answers.join("\n")))
 }
 
 fn library_source(mut source: Value, id: &str, wid: &str, bid: &str) -> Value {
@@ -235,7 +282,7 @@ pub(crate) async fn history_sources_with_state(
     };
     let kb = text(mapping, "id")?;
     ensure!(
-      eligible.insert(kb, (workspace, bid)).is_none(),
+      eligible.insert(kb, (workspace, bid, base)).is_none(),
       "duplicate library binding"
     );
   }
@@ -258,13 +305,18 @@ pub(crate) async fn history_sources_with_state(
   for entry in entries {
     let id = text(&entry, "id")?;
     let kb = text(&entry, "knowledge_base_id")?;
-    let Some(&(workspace, bid)) = eligible.get(kb) else {
+    let Some(&(workspace, bid, base)) = eligible.get(kb) else {
       continue;
     };
     if entry["parse_status"] != "completed" || managed(entry["channel"].as_str().unwrap_or("")) {
       continue;
     }
-    if let Some(mut source) = library::entry_source(&entry, kb, workspace, "", &no_notes) {
+    let source = if base["type"] == "faq" && entry["type"] == "faq" {
+      Some(faq_source(base, id))
+    } else {
+      library::entry_source(&entry, kb, workspace, "", &no_notes)
+    };
+    if let Some(mut source) = source {
       source["id"] = json!(id);
       source["is_note"] = json!(false);
       source["status"] = entry["parse_status"].clone();
@@ -423,14 +475,27 @@ pub(crate) async fn execute_with_rerank(
     let source = sources
       .get(&id)
       .ok_or_else(|| anyhow!(library::Rejected(403)))?;
-    let response = client
-      .weknora(
-        key,
-        &format!("chunks/{id}?page={page}&page_size=25"),
-        Method::GET,
-        None,
-      )
-      .await?;
+    let response = if source["type"] == "faq" {
+      let kb = text(source, "library_id")?;
+      let entries = faq::enabled_page(client, key, kb, page, 25).await?;
+      let mut chunks = Vec::new();
+      for (index, entry) in optional_array(&entries["data"])?.into_iter().enumerate() {
+        if let Some(content) = faq_content(entry, kb, &id) {
+          chunks.push(json!({"id":entry["chunk_id"],"content":content,
+            "chunk_index":(page - 1) * 25 + index as u64}));
+        }
+      }
+      json!({"data":chunks,"total":entries["total"]})
+    } else {
+      client
+        .weknora(
+          key,
+          &format!("chunks/{id}?page={page}&page_size=25"),
+          Method::GET,
+          None,
+        )
+        .await?
+    };
     let chunks = optional_array(&response["data"])?;
     let total = response["total"]
       .as_u64()
@@ -461,12 +526,22 @@ pub(crate) async fn execute_with_rerank(
   let mut hits = vec![];
   let workspace = workspace.to_string();
   for (bid, ids) in bases {
-    let wid = text(sources[&ids[0].to_owned()], "workspace_id")?;
+    let source = sources[&ids[0].to_owned()];
+    let wid = text(source, "workspace_id")?;
     let kb = if bid == wid {
       text(&state["workspaces"][bid], "id")?
     } else {
       bid
     };
+    if source["type"] == "faq" {
+      let results = faq::search(client, key, kb, &json!({"query_text":query})).await?;
+      for entry in optional_array(&results)? {
+        if let Some(content) = faq_content(entry, kb, ids[0]) {
+          hits.push(json!({"knowledge_id":ids[0],"content":content,"score":entry["score"]}));
+        }
+      }
+      continue;
+    }
     let binding = &config[if bid == wid { "workspaces" } else { "bases" }][bid]["model_bindings"];
     // Explicit references may include another workspace's libraries.
     let override_binding = rerank_model_id
