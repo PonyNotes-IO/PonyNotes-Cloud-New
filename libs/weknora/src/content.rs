@@ -292,6 +292,29 @@ pub(crate) fn editable_manual(entry: &Value) -> bool {
     && !managed(entry["channel"].as_str().unwrap_or(""))
 }
 
+fn uploaded_markdown(entry: &Value) -> bool {
+  entry["type"] == "file"
+    && entry["parse_status"] != "deleting"
+    && matches!(entry["channel"].as_str(), None | Some("" | "web" | "api"))
+    && entry["source"].as_str().unwrap_or_default().is_empty()
+    && entry["metadata"]["datasource_id"]
+      .as_str()
+      .unwrap_or_default()
+      .is_empty()
+    && entry["file_path"].as_str().is_some_and(|p| !p.is_empty())
+    && entry["file_hash"].as_str().is_some_and(|s| !s.is_empty())
+    && entry["file_type"]
+      .as_str()
+      .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    && entry["file_name"]
+      .as_str()
+      .is_some_and(|name| name.to_ascii_lowercase().ends_with(".md"))
+}
+
+pub(crate) fn editable_document(entry: &Value) -> bool {
+  editable_manual(entry) || uploaded_markdown(entry)
+}
+
 pub(crate) async fn create_manual(
   client: &Client,
   key: &str,
@@ -375,7 +398,14 @@ pub(crate) async fn execute(
     },
     "manual_edit" => {
       let id = uuid(payload, "document_id")?;
-      let entry = manual_entry(client, &target, id).await?;
+      let entry = editable_entry(client, &target, id).await?;
+      if entry["type"] == "file" {
+        let content = markdown_source(client, &target, id, &entry).await?;
+        return Ok(json!({
+          "title":entry["file_name"], "content":content, "revision":revision(&entry),
+          "uploaded_markdown":true,
+        }));
+      }
       Ok(json!({
         "title":entry["title"],"content":entry["metadata"]["content"],"revision":revision(&entry),
       }))
@@ -394,7 +424,7 @@ async fn edit_lock(pool: &PgPool, key: &str) -> Result<Transaction<'static, Post
   Ok(transaction)
 }
 
-async fn manual_entry(client: &Client, target: &Target, id: Uuid) -> Result<Value> {
+async fn editable_entry(client: &Client, target: &Target, id: Uuid) -> Result<Value> {
   let response = client
     .weknora(&target.key, &format!("knowledge/{id}"), Method::GET, None)
     .await?;
@@ -403,11 +433,54 @@ async fn manual_entry(client: &Client, target: &Target, id: Uuid) -> Result<Valu
     entry["id"] == id.to_string() && entry["knowledge_base_id"] == target.base,
     403,
   )?;
-  require(editable_manual(entry), 403)?;
+  require(editable_document(entry), 403)?;
   Ok(entry.clone())
 }
 
-fn revision(entry: &Value) -> String {
+async fn markdown_source(
+  client: &Client,
+  target: &Target,
+  id: Uuid,
+  entry: &Value,
+) -> Result<String> {
+  const BYTE_LIMIT: usize = MAX_MARKDOWN * 4;
+  let size = entry["file_size"].as_u64();
+  require(size.is_none_or(|n| n <= BYTE_LIMIT as u64), 413)?;
+  let mut response = client
+    .http
+    .get(format!("{}knowledge/{id}/download", client.base))
+    .headers(client.api_headers(&target.key)?)
+    .send()
+    .await?;
+  ensure!(
+    response.status() == reqwest::StatusCode::OK,
+    "Markdown source unavailable"
+  );
+  let mut bytes = Vec::new();
+  while let Some(chunk) = response.chunk().await? {
+    require(bytes.len() + chunk.len() <= BYTE_LIMIT, 413)?;
+    bytes.extend_from_slice(&chunk);
+  }
+  ensure!(
+    size.is_none_or(|n| n == bytes.len() as u64),
+    "incomplete Markdown source"
+  );
+  let content = String::from_utf8(bytes).map_err(|_| anyhow!(Rejected(415)))?;
+  require(!content.contains('\0'), 415)?;
+  require(content.chars().count() <= MAX_MARKDOWN, 413)?;
+  Ok(content)
+}
+
+pub(crate) fn revision(entry: &Value) -> String {
+  if entry["type"] == "file" {
+    let source = json!([
+      entry["id"],
+      entry["file_name"],
+      entry["file_hash"],
+      entry["file_path"]
+    ]);
+    return format!("{:x}", Sha256::digest(source.to_string()));
+  }
   let data = json!([
     entry["title"],
     entry["metadata"]["content"],
@@ -428,13 +501,25 @@ async fn save_manual(
   let content = payload["content"].as_str().unwrap_or_default();
   let state = payload["status"].as_str();
   require(
-    (1..=100).contains(&title.chars().count())
-      && !title.chars().any(char::is_control)
-      && matches!(state, Some("draft" | "publish"))
-      && !content.trim().is_empty(),
+    matches!(state, Some("draft" | "publish")) && !content.trim().is_empty(),
     400,
   )?;
   require(content.chars().count() <= MAX_MARKDOWN, 413)?;
+  if payload["uploaded_markdown"] == true {
+    require(state == Some("publish") && !content.contains('\0'), 400)?;
+    let id = uuid(payload, "document_id")?;
+    let transaction = edit_lock(pool, &format!("weknora:manual:{id}")).await?;
+    let entry = editable_entry(client, target, id).await?;
+    require(uploaded_markdown(&entry), 403)?;
+    require(payload["revision"] == revision(&entry), 409)?;
+    replace_markdown(client, target, id, &entry, content).await?;
+    transaction.commit().await?;
+    return Ok(json!({"document_id":id}));
+  }
+  require(
+    (1..=100).contains(&title.chars().count()) && !title.chars().any(char::is_control),
+    400,
+  )?;
   let mut body = json!({"title":title,"content":content,"status":state});
   if payload["document_id"].is_null() {
     let request_id = uuid(payload, "request_id")?;
@@ -470,11 +555,39 @@ async fn save_manual(
   }
   let id = uuid(payload, "document_id")?;
   let transaction = edit_lock(pool, &format!("weknora:manual:{id}")).await?;
-  let entry = manual_entry(client, target, id).await?;
+  let entry = editable_entry(client, target, id).await?;
+  require(editable_manual(&entry), 403)?;
   require(payload["revision"] == revision(&entry), 409)?;
   update_manual(client, target, &id.to_string(), &body).await?;
   transaction.commit().await?;
   Ok(json!({"document_id":id}))
+}
+
+async fn replace_markdown(
+  client: &Client,
+  target: &Target,
+  id: Uuid,
+  entry: &Value,
+  content: &str,
+) -> Result<()> {
+  let file = multipart::Part::bytes(content.as_bytes().to_vec()).file_name("document.md");
+  let form = multipart::Form::new()
+    .text("kb_id", target.base.clone())
+    .text("expected_hash", text(entry, "file_hash")?.to_owned())
+    .part("file", file);
+  let response = client
+    .http
+    .put(format!("{}knowledge/{id}/markdown", client.base))
+    .headers(client.api_headers(&target.key)?)
+    .multipart(form)
+    .send()
+    .await?;
+  let result = Client::decode_response(response).await?;
+  ensure!(
+    result["data"]["id"] == id.to_string() && result["data"]["knowledge_base_id"] == target.base,
+    "Markdown replacement mismatch"
+  );
+  Ok(())
 }
 
 async fn update_manual(client: &Client, target: &Target, id: &str, payload: &Value) -> Result<()> {

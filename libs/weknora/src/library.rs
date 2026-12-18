@@ -1417,8 +1417,11 @@ pub(crate) async fn read(
       json!(info["can_write"] == true && entry["parse_status"] == "completed");
     source["can_edit_summary"] = source["can_generate_summary"].clone();
     source["can_edit"] = json!(
-      workspace_can_write(session.workspace(&wid)?) && crate::content::editable_manual(entry)
+      info["can_write"] == true && crate::content::editable_document(entry)
     );
+    if entry["type"] == "file" && source["can_edit"] == true {
+      source["file_revision"] = json!(crate::content::revision(entry));
+    }
     add_card_metadata(&mut source, entry);
     source["custom_metadata"] = entry["custom_metadata"].clone();
     source["has_chunks"] = json!(matches!(
@@ -1509,6 +1512,7 @@ pub(crate) async fn read(
       source["file_type"] = entry["file_type"].clone();
       source["file_name"] = entry["file_name"].clone();
       source["can_download"] = json!(downloadable(&entry) && info["can_write"] == true);
+      source["can_edit"] = json!(info["can_write"] == true && crate::content::editable_document(&entry));
       add_card_metadata(&mut source, &entry);
       source["summary"] = json!(entry["description"]
         .as_str()
