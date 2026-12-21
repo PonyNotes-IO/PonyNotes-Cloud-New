@@ -213,6 +213,10 @@ pub fn agent_scope() -> Scope {
       "/conversations/{workspace_id}/references/{knowledge_id}",
       web::get().to(conversations::reference_file),
     )
+    .route(
+      "/conversations/{workspace_id}/history",
+      web::get().to(conversations::list_transcripts),
+    )
     .service(workspace_agents::scope())
     .service(conversations::scope())
     .service(conversations::collection_scope())
