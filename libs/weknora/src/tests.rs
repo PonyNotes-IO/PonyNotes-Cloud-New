@@ -18,8 +18,8 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"My Workspace","owner_uid":1}),
-      json!({"workspace_id":other,"workspace_name":"胡迪","owner_uid":1}),
+      json!({"workspace_id":wid,"workspace_name":"My Workspace","owner_uid":1,"knowledge_role":"member"}),
+      json!({"workspace_id":other,"workspace_name":"胡迪","owner_uid":1,"knowledge_role":"member"}),
     ],
   };
   let state = json!({"service":{"api_key":"service-secret"},"workspaces":{
@@ -70,6 +70,10 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
   assert_eq!(bases[0]["knowledge_ids"], json!([]));
   assert_eq!(bases[1]["knowledge_ids"], json!([]));
   assert_eq!(bases[2]["knowledge_ids"], json!([doc]));
+  let (_, implicit) = agent_library::grant_libraries(
+    &catalog, wid, &json!({"kb_selection_mode":"all"}), None, &Default::default(),
+  );
+  assert!(!implicit.contains_key(&doc.to_string()));
   assert!(catalog
     .items
     .iter()
@@ -87,6 +91,10 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
       true,
     )
     .unwrap();
+  let (_, selected) = agent_library::grant_libraries(
+    &catalog, wid, &json!({"kb_selection_mode":"none"}), Some(selected), &Default::default(),
+  );
+  assert!(selected.contains_key(&doc.to_string()));
   let result = agent_library::execute_with_state(
     &client,
     &catalog,
@@ -95,6 +103,7 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
     &config,
     "search_library",
     &json!({"query":"question","base_id":other}),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -107,6 +116,7 @@ async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
     &config,
     "read_library_document",
     &json!({"document_id":doc}),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -385,7 +395,7 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"Workspace","owner_uid":1,"role":"Member"}),
+      json!({"workspace_id":wid,"workspace_name":"Workspace","owner_uid":1,"role":"Member","knowledge_role":"member"}),
     ],
   };
   let state =
@@ -450,6 +460,9 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
       true,
     )
     .unwrap();
+  let (_, selected) = agent_library::grant_libraries(
+    &catalog, wid, &json!({"kb_selection_mode":"all"}), Some(selected), &Default::default(),
+  );
   agent_library::retain_grant(&mut catalog, &selected);
   let found = agent_library::execute_with_state(
     &client,
@@ -459,6 +472,7 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
     &config,
     "search_library",
     &json!({"query":"imported"}),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -476,6 +490,7 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
     &config,
     "read_library_document",
     &json!({"document_id":doc}),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -522,7 +537,8 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
         &state,
         &config,
         "read_library_document",
-        &json!({"document_id":doc})
+        &json!({"document_id":doc}),
+        Default::default(),
       )
       .await
       .unwrap_err()
@@ -539,6 +555,147 @@ async fn ask_ai_library_catalog_search_read_and_revocation_use_cloud_permissions
   )
   .await
   .is_err());
+  task.join().unwrap();
+}
+
+#[tokio::test]
+async fn ask_ai_searches_documents_and_enabled_faq_by_default_and_respects_mentions() {
+  use agent_library::{execute_with_state, grant_libraries, SearchOptions};
+  let wid = Uuid::from_u128(1);
+  let native = Uuid::from_u128(2);
+  let faq = Uuid::from_u128(3);
+  let doc = Uuid::from_u128(4);
+  let container = Uuid::from_u128(5);
+  let session = library::Session {
+    uid: Uuid::new_v4(),
+    user_id: 1,
+    workspaces: vec![json!({"workspace_id":wid,"knowledge_role":"member","workspace_name":"项目"})],
+  };
+  let state = json!({"service":{"api_key":"test"},"workspaces":{wid.to_string():{"ready":true,"id":native}}});
+  let config = json!({"bases":{faq.to_string():{"workspace_id":wid,"id":faq,"name":"财务问答","type":"faq","ready":true}}});
+  let entry = json!({"knowledge_base_id":faq,"knowledge_id":container,"is_enabled":true,
+    "standard_question":"怎样开票？","answers":["申请电子发票。"],"score":0.65});
+  let mut disabled = entry.clone();
+  disabled["is_enabled"] = json!(false);
+  disabled["answers"] = json!(["停用答案"]);
+  let mut foreign = entry.clone();
+  foreign["knowledge_base_id"] = json!(native);
+  let mut moved = entry.clone();
+  moved["knowledge_id"] = json!(doc);
+  let search_faq = (
+    format!("POST /api/v1/knowledge-bases/{faq}/faq/search "),
+    200,
+    json!({"data":[disabled,foreign,moved,entry]}),
+  );
+  let search_doc = (
+    format!("POST /api/v1/knowledge-bases/{native}/hybrid-search "),
+    200,
+    json!({"data":[{"knowledge_id":doc,"content":"财务流程","score":0.75}]}),
+  );
+  let (client, task, requests) = mock_recorded(vec![
+    (
+      format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid} "),
+      200,
+      json!({"data":{"view_id":wid,"name":"项目","children":[]}}),
+    ),
+    (
+      format!("GET /api/v1/knowledge-bases/{native}/knowledge?page=1&page_size=100 "),
+      200,
+      json!({"total":1,"data":[{"id":doc,"knowledge_base_id":native,"type":"file","parse_status":"completed","title":"报销制度"}]}),
+    ),
+    (
+      format!("GET /api/v1/knowledge-bases/{faq}/faq/entries?page=1&page_size=1&is_enabled=true "),
+      200,
+      json!({"data":{"total":1,"data":[entry]}}),
+    ),
+    search_doc.clone(), search_faq.clone(), search_doc, search_faq.clone(), search_faq,
+    (
+      format!("GET /api/v1/knowledge-bases/{faq}/faq/entries?page=1&page_size=25&is_enabled=true "),
+      200,
+      json!({"data":{"total":1,"data":[disabled,foreign,moved,entry]}}),
+    ),
+  ]);
+  let mut catalog = agent_library::catalog_with_state(&client, &session, "token", wid, &state, &config)
+    .await.unwrap();
+  let all = json!({"kb_selection_mode":"all","agent_mode":"smart-reasoning","faq_priority_enabled":true,"faq_score_boost":1.2});
+  let only_at = json!({"kb_selection_mode":"all","retrieve_kb_only_when_mentioned":true});
+  let native_ids = std::collections::BTreeMap::from([(wid.to_string(), native.to_string())]);
+  for preset in [&only_at, &json!({"kb_selection_mode":"none"})] {
+    let (bases, sources) = grant_libraries(&catalog, wid, preset, None, &native_ids);
+    assert!(bases.is_empty() && sources.is_empty());
+  }
+  let (_, selected) = grant_libraries(&catalog, wid,
+    &json!({"kb_selection_mode":"selected","knowledge_bases":[native]}), None, &native_ids);
+  assert_eq!(selected.keys().collect::<Vec<_>>(), [&doc.to_string()]);
+  let (bases, sources) = grant_libraries(&catalog, wid, &all, None, &native_ids);
+  let listing = agent_library::granted_listing(&catalog.items, wid, &bases, &json!({})).unwrap();
+  assert_eq!(listing["bases"][1]["type"], "faq");
+  agent_library::retain_grant(&mut catalog, &sources);
+  let answer = execute_with_state(&client, &catalog, wid, &state, &config, "search_library",
+    &json!({"query":"怎样开票？"}), SearchOptions::from_config(&all, false)).await.unwrap();
+  assert_eq!(answer["sources"].as_array().unwrap().len(), 2);
+  assert_eq!(answer["sources"][0]["content"], "问：怎样开票？\n答：申请电子发票。");
+  assert_eq!(answer["sources"][0]["url"], format!("ponynotes://knowledge-file?id={container}"));
+  assert_eq!(answer["sources"][1]["content"], "财务流程");
+  let mut quick = all.clone();
+  quick["agent_mode"] = json!("quick-answer");
+  quick["faq_priority_enabled"] = json!(false);
+  quick["vector_threshold"] = json!(0.55);
+  let answer = execute_with_state(&client, &catalog, wid, &state, &config, "search_library",
+    &json!({"query":"查知识库，怎样开票？"}), SearchOptions::from_config(&quick, false)).await.unwrap();
+  assert_eq!(answer["sources"][0]["content"], "财务流程");
+  assert_eq!(answer["sources"][1]["type"], "faq");
+  let explicit = catalog.resolve(&[references::Reference { kind:"base".into(), id:faq.to_string() }], true).unwrap();
+  let (_, sources) = grant_libraries(&catalog, wid, &only_at, Some(explicit), &native_ids);
+  agent_library::retain_grant(&mut catalog, &sources);
+  let answer = execute_with_state(&client, &catalog, wid, &state, &config, "search_library",
+    &json!({"query":"怎样开票？"}), Default::default()).await.unwrap();
+  assert_eq!(answer["sources"].as_array().unwrap().len(), 1);
+  assert_eq!(answer["sources"][0]["document_id"], container.to_string());
+  let read = execute_with_state(&client, &catalog, wid, &state, &config, "read_library_document",
+    &json!({"document_id":container}), Default::default()).await.unwrap();
+  assert_eq!(read["chunks"].as_array().unwrap().len(), 1);
+  assert_eq!(read["chunks"][0]["content"], answer["sources"][0]["content"]);
+  task.join().unwrap();
+  let requests = requests.lock().unwrap();
+  assert_eq!(requests[3].1["knowledge_ids"], json!([doc]));
+  assert_eq!(requests[4].1["query_text"], "怎样开票？");
+  assert_eq!(requests[4].1["vector_threshold"], 0.5);
+  assert_eq!(requests[6].1["query_text"], "查知识库，怎样开票？");
+  assert_eq!(requests[6].1["vector_threshold"], 0.55);
+}
+
+#[tokio::test]
+async fn knowledge_search_reads_faq_answers_without_ever_listing_notes() {
+  let wid = Uuid::new_v4();
+  let kb = Uuid::new_v4();
+  let id = Uuid::new_v4();
+  let session = library::Session {
+    uid: Uuid::new_v4(),
+    user_id: 2,
+    workspaces: vec![json!({"workspace_id":wid,"knowledge_role":"member","note_guest":true})],
+  };
+  let state = json!({"service":{"api_key":"test"}});
+  let mut config = json!({"bases":{kb.to_string():{"workspace_id":wid,"id":kb,"name":"售后","type":"faq","ready":true}}});
+  let args = json!({"workspace_id":wid,"base_id":kb,"query":"保修多久"});
+  let entry = json!({"is_enabled":true,"knowledge_base_id":kb,"knowledge_id":id,"standard_question":"保修多久","answers":["三年"]});
+  let mut disabled = entry.clone();
+  disabled["is_enabled"] = json!(false);
+  let mut foreign = entry.clone();
+  foreign["knowledge_base_id"] = json!(Uuid::new_v4());
+  let path = format!("POST /api/v1/knowledge-bases/{kb}/faq/search ");
+  let (client, task) = mock(vec![
+    (path.clone(), 200, json!({"data":[disabled,foreign,entry]})),
+    (path, 200, json!({"data":[disabled,foreign]})),
+  ]);
+  let answer = library::read(&client, &session, "token", "search", &args, &state, &config).await.unwrap();
+  assert_eq!(answer["sources"].as_array().unwrap().len(), 1);
+  assert_eq!(answer["sources"][0]["content"], "问：保修多久\n答：三年");
+  let empty = library::read(&client, &session, "token", "search", &args, &state, &config).await.unwrap();
+  assert_eq!(empty, json!({"status":"no_match","sources":[]}));
+  config["bases"][kb.to_string()]["visibility"] = json!("private");
+  let denied = library::read(&client, &session, "token", "search", &args, &state, &config).await.unwrap_err();
+  assert_eq!(library::status(&denied), 403);
   task.join().unwrap();
 }
 
@@ -587,6 +744,7 @@ async fn ask_ai_library_search_batches_document_filters_without_widening_the_tur
     &json!({}),
     "search_library",
     &json!({"query":"question"}),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1920,9 +2078,9 @@ async fn current_visibility_filters_stale_private_pages_and_deduplicates() {
   let responses = vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace?include_role=true ".into(),
+      "GET /api/feature-roles ".into(),
       200,
-      json!({"data":[{"workspace_id":wid}]}),
+      json!({"data":[{"workspace_id":wid,"knowledge_role":"member"}]}),
     ),
     (
       format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
@@ -2148,9 +2306,9 @@ async fn forged_identity_and_foreign_workspace_cannot_reach_weknora() {
   let (client, task) = mock(vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace?include_role=true ".into(),
+      "GET /api/feature-roles ".into(),
       200,
-      json!({"data":[{"workspace_id":Uuid::new_v4()}]}),
+      json!({"data":[{"workspace_id":Uuid::new_v4(),"knowledge_role":"member"}]}),
     ),
   ]);
   let session = library::Session::authenticate(&client, uid, 1, "token")

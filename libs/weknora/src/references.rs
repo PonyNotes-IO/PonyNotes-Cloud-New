@@ -56,11 +56,18 @@ pub fn restore_reference_input(message: &mut Value, record: &Value) {
       let (Some(query), Some(id)) = (input["query"].as_str(), input["id"].as_str()) else {
         return false;
       };
-      content.starts_with(&format!("{query}\n\n<reference_context id=\"{id}\">"))
+      content
+        .strip_prefix(query)
+        .and_then(|s| s.strip_prefix("\n\n<reference_context id=\""))
+        .and_then(|s| s.strip_prefix(id))
+        .is_some_and(|s| s.starts_with("\">"))
     });
   if let Some(input) = original {
     message["content"] = input["query"].clone();
     message["mentioned_items"] = input["mentioned_items"].clone();
+    if let Some(search) = input.get("library_search").filter(|s| s.is_object()) {
+      message["library_search"] = search.clone();
+    }
   }
 }
 
@@ -155,11 +162,12 @@ mod tests {
 
   #[test]
   fn history_restores_only_cloud_generated_context_and_keeps_reference_labels() {
-    let record = json!({"input_contexts":[{"id":"server-nonce","query":"总结笔记","mentioned_items":[{"name":"会议记录"}]}]});
+    let record = json!({"input_contexts":[{"id":"server-nonce","query":"总结笔记","mentioned_items":[{"name":"会议记录"}],"library_search":{"documents":0,"faq":1}}]});
     let mut message = json!({"role":"user","content":"总结笔记\n\n<reference_context id=\"server-nonce\">\nprivate material\n</reference_context>"});
     restore_reference_input(&mut message, &record);
     assert_eq!(message["content"], "总结笔记");
     assert_eq!(message["mentioned_items"][0]["name"], "会议记录");
+    assert_eq!(message["library_search"]["faq"], 1);
     let mut ordinary = json!({"role":"user","content":"总结笔记\n\n<reference_context id=\"other\">literal user content"});
     let original = ordinary.clone();
     restore_reference_input(&mut ordinary, &record);

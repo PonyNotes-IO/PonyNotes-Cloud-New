@@ -70,7 +70,7 @@ pub(super) async fn bind_library(
   auth: &Authorization,
   sources: &BTreeMap<String, Value>,
   bases: &agent_library::BaseGrant,
-  rerank_model_id: Option<Uuid>,
+  search: agent_library::SearchOptions,
 ) -> actix_web::Result<NoteTools> {
   let mut value = record(state, token).await?;
   value["library_access"] = json!({
@@ -78,7 +78,7 @@ pub(super) async fn bind_library(
     "token": auth.token,
     "sources": sources,
     "bases": bases,
-    "rerank_model_id": rerank_model_id,
+    "search": search,
   });
   let _: () = state
     .redis_connection_manager
@@ -364,7 +364,6 @@ pub(super) async fn rpc(
         let uid=value["uid"].as_i64().ok_or_else(||unavailable("invalid library identity"))?;
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
         let cloud_token=access["token"].as_str().ok_or_else(||unavailable("missing library authorization"))?;
-        let rerank_model_id=access["rerank_model_id"].as_str().and_then(|id|Uuid::parse_str(id).ok());
         crate::api::feature_roles::agent_access(&state,uid,wid).await?;
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("知识库权限已失效"))?;
         let output=async {
@@ -374,7 +373,8 @@ pub(super) async fn rpc(
             return agent_library::list_bases(&state.pg_pool,&session,wid,&grant,&args).await;
           }
           let sources:BTreeMap<String,Value>=serde_json::from_value(access["sources"].clone())?;
-          agent_library::execute(&state.pg_pool,&client,&session,cloud_token,wid,&sources,name,&args,rerank_model_id).await
+          let search=serde_json::from_value(access["search"].clone())?;
+          agent_library::execute(&state.pg_pool,&client,&session,cloud_token,wid,&sources,name,&args,search).await
         }.await;
         match output {
           Ok(data)=>json!({"content":[{"type":"text","text":data.to_string()}]}),

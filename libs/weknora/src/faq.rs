@@ -184,6 +184,28 @@ pub(crate) async fn enabled_page(
   Ok(response["data"].take())
 }
 
+// Agent retrieval uses the built-in RAG threshold, not the FAQ management preview's 0.7.
+pub(crate) const SEARCH_THRESHOLD: f64 = 0.5;
+
+pub(crate) fn content(entry: &Value, kb: &str, id: &str) -> Option<String> {
+  if entry["is_enabled"] != true || entry["knowledge_base_id"] != kb || entry["knowledge_id"] != id
+  {
+    return None;
+  }
+  let question = entry["standard_question"].as_str()?.trim();
+  let answers = entry["answers"]
+    .as_array()?
+    .iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .filter(|answer| !answer.is_empty())
+    .collect::<Vec<_>>();
+  if question.is_empty() || answers.is_empty() {
+    return None;
+  }
+  Some(format!("问：{question}\n答：{}", answers.join("\n")))
+}
+
 pub(crate) async fn search(client: &Client, key: &str, kb: &str, input: &Value) -> Result<Value> {
   let query = input["query_text"].as_str().unwrap_or("").trim();
   let threshold = input["vector_threshold"].as_f64().unwrap_or(0.7);

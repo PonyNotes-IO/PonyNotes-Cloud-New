@@ -1080,6 +1080,30 @@ pub(crate) async fn read(
   }
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
+  if action == "search" && info["type"] == "faq" {
+    let results = crate::faq::search(
+      client,
+      key,
+      kb,
+      &json!({"query_text":payload["query"],"vector_threshold":crate::faq::SEARCH_THRESHOLD}),
+    )
+    .await?;
+    let mut sources = Vec::new();
+    let mut budget = 16000;
+    for entry in optional_array(&results)? {
+      let Ok(id) = uuid(entry, "knowledge_id") else { continue };
+      if let Some(content) = crate::faq::content(entry, kb, &id.to_string()) {
+        let content = content.chars().take(3500.min(budget)).collect::<String>();
+        budget -= content.chars().count();
+        sources.push(json!({"type":"faq","title":info["name"],"content":content,
+          "url":format!("ponynotes://knowledge-file?id={id}")}));
+        if sources.len() == 5 || budget == 0 {
+          break;
+        }
+      }
+    }
+    return Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}));
+  }
   if matches!(action, "wiki_create_folder" | "wiki_create_page") {
     return create_wiki_item(
       crate::wiki_store::scope(client, state, kb)?.as_ref(),
