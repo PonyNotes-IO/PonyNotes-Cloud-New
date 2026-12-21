@@ -2450,8 +2450,8 @@ mod tests {
       uid: Uuid::new_v4(),
       user_id: 1,
       workspaces: vec![
-        json!({"workspace_id":a,"workspace_name":"A","role":"Member"}),
-        json!({"workspace_id":b,"workspace_name":"B","role":"Member"}),
+        json!({"knowledge_role":"member","workspace_id":a,"workspace_name":"A","role":"Member"}),
+        json!({"knowledge_role":"member","workspace_id":b,"workspace_name":"B","role":"Member"}),
       ],
     };
     let config = json!({"bases":{

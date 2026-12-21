@@ -153,7 +153,7 @@ async fn mcp_knowledge_checks_titles_and_filters_graph_in_the_mapped_base() {
   let session = library::Session {
     uid: Uuid::new_v4(),
     user_id: 1,
-    workspaces: vec![json!({"workspace_id":wid,"owner_uid":1,"role":"Owner"})],
+    workspaces: vec![json!({"knowledge_role":"admin","workspace_id":wid,"owner_uid":1,"role":"Owner"})],
   };
   let state = json!({"service":{"api_key":"test"},"workspaces":{wid.to_string():{"ready":true,"id":kb}}});
   let folder = (
@@ -211,7 +211,7 @@ async fn document_status_batch_only_returns_requested_visible_entries_in_the_map
   let session = library::Session {
     uid: Uuid::new_v4(),
     user_id: 1,
-    workspaces: vec![json!({"workspace_id":wid,"owner_uid":1})],
+    workspaces: vec![json!({"knowledge_role":"member","workspace_id":wid,"owner_uid":1})],
   };
   let (client, task) = mock(vec![
     (
@@ -270,7 +270,7 @@ async fn history_batches_only_requested_documents_and_rechecks_library_access() 
   let session = library::Session {
     uid,
     user_id: 2,
-    workspaces: vec![json!({"workspace_id":wid}), json!({"workspace_id":other})],
+    workspaces: vec![json!({"knowledge_role":"member","workspace_id":wid}), json!({"knowledge_role":"member","workspace_id":other})],
   };
   let state = json!({"service":{"api_key":"service-key"},"workspaces":{
     wid.to_string():{"ready":true,"id":local_kb},
@@ -858,7 +858,7 @@ async fn data_source_management_uses_library_ownership_and_workspace_write_acces
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"Library","owner_uid":1,"role":"Member"}),
+      json!({"knowledge_role":"member","workspace_id":wid,"workspace_name":"Library","owner_uid":1,"role":"Member"}),
     ],
   };
   let config = json!({"bases":{&bid:{"id":bid,"workspace_id":wid,"name":"Owned library","owner_uuid":uid,"visibility":"shared","ready":true}}});
@@ -872,6 +872,7 @@ async fn data_source_management_uses_library_ownership_and_workspace_write_acces
   ] {
     session.workspaces[0]["owner_uid"] = json!(owner);
     session.workspaces[0]["role"] = json!(role);
+    session.workspaces[0]["knowledge_role"] = json!(if role == "Owner" { "admin" } else { "member" });
     for action in ["data_source", "base_sync", "wiki_enable"] {
       let result = library::read(
         &client,
@@ -889,6 +890,7 @@ async fn data_source_management_uses_library_ownership_and_workspace_write_acces
   task.join().unwrap();
   session.workspaces[0]["owner_uid"] = json!(1);
   session.workspaces[0]["role"] = json!("Member");
+  session.workspaces[0]["knowledge_role"] = json!("admin");
   let (client, task, requests) = mock_recorded(vec![(
     format!("GET /api/v1/datasource?kb_id={bid} "),
     200,
@@ -1429,9 +1431,9 @@ async fn note_reference_catalog_preserves_space_visibility_across_folder_batches
     let (client, task) = mock(vec![
       ("GET /gotrue/user".into(), 200, json!({"id":uid})),
       (
-        "GET /api/workspace?include_role=true ".into(),
+        "GET /api/feature-roles ".into(),
         200,
-        json!({"data":[{"workspace_id":wid}]}),
+        json!({"data":[{"workspace_id":wid,"knowledge_role":"member"}]}),
       ),
       (
         format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
@@ -1544,9 +1546,9 @@ async fn independent_conversation_needs_workspace_access_but_no_note_document() 
   let (client, task) = mock(vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace?include_role=true ".into(),
+      "GET /api/feature-roles ".into(),
       200,
-      json!({"data":[{"workspace_id":wid}]}),
+      json!({"data":[{"workspace_id":wid,"knowledge_role":"member"}]}),
     ),
     (
       format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
@@ -1650,9 +1652,9 @@ async fn agent_login_binds_identity_and_limits_knowledge_to_visible_pages() {
   let (client, task) = mock(vec![
     ("GET /gotrue/user".into(), 200, json!({"id":uid})),
     (
-      "GET /api/workspace?include_role=true ".into(),
+      "GET /api/feature-roles ".into(),
       200,
-      json!({"data":[{"workspace_id":wid}]}),
+      json!({"data":[{"workspace_id":wid,"knowledge_role":"member"}]}),
     ),
     (
       format!("GET /api/workspace/{wid}/folder?depth=10&root_view_id={wid}"),
@@ -2345,7 +2347,7 @@ async fn document_details_and_chunks_use_the_same_library_access() {
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Member"}),
+      json!({"knowledge_role":"admin","workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Member"}),
     ],
   };
   let config = json!({"bases":{bid.to_string():{"id":bid,"workspace_id":wid,"visibility":"private","owner_uuid":uid,"ready":true}}});
@@ -2432,7 +2434,7 @@ async fn notion_document_preview_preserves_a_fold_split_across_search_chunks() {
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Guest"}),
+      json!({"knowledge_role":"member","workspace_id":wid,"workspace_name":"Space","owner_uid":1,"role":"Guest"}),
     ],
   };
   let state = json!({"service":{"api_key":"secret"}});
@@ -2891,10 +2893,14 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
     .unwrap();
   sqlx::raw_sql("CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE IF NOT EXISTS auth.users(id uuid PRIMARY KEY,deleted_at timestamptz,banned_until timestamptz);
+    CREATE TABLE IF NOT EXISTS af_weknora_agent_sessions(id uuid);
     CREATE TABLE IF NOT EXISTS af_user(uid bigint PRIMARY KEY,uuid uuid,email text);
     CREATE TABLE IF NOT EXISTS af_workspace(workspace_id uuid PRIMARY KEY,workspace_name text,owner_uid bigint,deleted_at timestamptz,is_initialized bool);
     CREATE TABLE IF NOT EXISTS af_workspace_member(workspace_id uuid,uid bigint,role_id int);
-    TRUNCATE auth.users,af_user,af_workspace,af_workspace_member;")
+    ALTER TABLE af_user ADD COLUMN IF NOT EXISTS name text;
+    ALTER TABLE af_user ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+    CREATE TABLE IF NOT EXISTS af_workspace_agent(id uuid,service_agent_id uuid,uid bigint,visibility text,workspace_id uuid,deleted_at timestamptz);
+    TRUNCATE auth.users,af_user,af_workspace,af_workspace_member,af_workspace_agent;")
     .execute(&pool).await.unwrap();
   sqlx::raw_sql(include_str!(
     "../../../migrations/20261106020000_weknora_sync_state.sql"
@@ -2925,8 +2931,8 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
   );
   let proxy = json!({"token":"workspace-secret","name":"local-model","source_id":"original-embedding","id":"workspace-embedding","ready":true,
     "parameters":{"dimension":2,"truncate_prompt_tokens":2048}});
-  let state = json!({"native_library_version":0,"users":{"old-account":{"workspaces":{"old":"untouched"}}},"service":{"api_key":"service-key","tenant_id":1},
-    "workspaces":{wid.to_string():{"id":"workspace-kb","ready":true,"notes":{},"embedding_proxy":proxy}}});
+  let state = json!({"native_library_version":0,"users":{uid.to_string():{"user_id":"old-account","api_key":"test-key","workspaces":{wid.to_string():{"id":"legacy-kb","notes":{"existing":{}}}}}},"service":{"api_key":"service-key","tenant_id":1},
+    "workspaces":{wid.to_string():{"id":"workspace-kb","ready":true,"notes":{"existing":{}},"embedding_proxy":proxy}}});
   sqlx::query("UPDATE af_weknora_sync_state SET state=$1,settings='{}'::jsonb WHERE singleton")
     .bind(&state)
     .execute(&pool)
@@ -3178,7 +3184,7 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
   assert_eq!(created["chunking_config"]["chunk_size"], 512);
   assert_eq!(created["id"], copy_id.to_string());
 
-  sqlx::query("INSERT INTO af_user VALUES(1,$1,'owner@test'),(2,$2,'member@test')")
+  sqlx::query("INSERT INTO af_user(uid,uuid,email,name) VALUES(1,$1,'owner@test','Owner'),(2,$2,'member@test','Member')")
     .bind(uid)
     .bind(member)
     .execute(&pool)
@@ -3273,30 +3279,14 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
         200,
         json!({"data":[]}),
       ),
-    ]
-  };
-  let scan = |number| {
-    vec![
       (
-        format!("GET /api/workspace/{wid}/folder?"),
+        "PUT /api/v1/knowledge-bases/ponynotes/metadata ".into(),
         200,
-        json!({"data":{"view_id":wid,"name":"root","children":[],"is_space":true}}),
-      ),
-      (
-        format!("GET /api/workspace/{wid}/database "),
-        200,
-        json!({"data":[]}),
-      ),
-      (
-        format!("GET /api/workspace/{wid}/quick-note?"),
-        200,
-        json!({"data":{"quick_notes":[{"id":format!("quick-{number}"),"created_at":"2026-11-12","data":[{"insert":"note"}]}],"has_more":false}}),
+        json!({}),
       ),
     ]
   };
   let mut responses = provision();
-  responses.extend(scan(1));
-  responses.extend(scan(2));
   responses.extend(vec![
     (
       "GET /api/v1/knowledge-bases/workspace-kb ".into(),
@@ -3313,39 +3303,28 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
       200,
       json!({"data":remote(&native_url)}),
     ),
-    (
-      "GET /api/v1/knowledge-bases/workspace-kb/knowledge?".into(),
-      200,
-      json!({"data":[],"total":0}),
-    ),
-    (
-      "POST /api/v1/knowledge-bases/workspace-kb/knowledge/manual ".into(),
-      200,
-      json!({}),
-    ),
-    (
-      "POST /api/v1/knowledge-bases/workspace-kb/knowledge/manual ".into(),
-      200,
-      json!({}),
-    ),
   ]);
+  let membership = (
+    "GET /api/workspace ".to_owned(),
+    200,
+    json!({"data":[{"workspace_id":wid}]}),
+  );
+  responses.push(membership.clone());
   let (client, task, requests) = mock_recorded(responses);
   let report = sync::run_once(&pool, &client).await.unwrap();
   assert_eq!(report["errors"], json!([]));
-  assert_eq!(report["workspaces"][0]["parts"], 2);
+  assert_eq!(report["workspaces"][0]["members"], 2);
+  assert_eq!(
+    report["agent"]["workspaces"][0]["workspace"],
+    wid.to_string()
+  );
   task.join().unwrap();
   let requests = requests.lock().unwrap();
-  let exports = requests
+  assert!(requests
     .iter()
-    .filter(|(h, _)| h.starts_with("POST /api/v1/knowledge-bases/workspace-kb/knowledge/manual"))
-    .map(|(_, b)| b["content"].as_str().unwrap().to_owned())
-    .collect::<Vec<_>>();
-  assert!(exports
-    .iter()
-    .any(|s| s.contains(&format!("所属用户：{uid}"))));
-  assert!(exports
-    .iter()
-    .any(|s| s.contains(&format!("所属用户：{member}"))));
+    .all(|(header, _)| !header.contains("/knowledge/")
+      && !header.contains("/folder?")
+      && !header.contains("/quick-note?")));
   let update = requests
     .iter()
     .find(|(h, _)| h.starts_with("PUT /api/v1/models/"))
@@ -3357,9 +3336,17 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
     .await
     .unwrap();
   assert_eq!(saved["users"], state["users"]);
+  assert_eq!(
+    saved["workspaces"][wid.to_string()]["notes"],
+    json!({"existing":{}})
+  );
   let mut responses = provision();
-  responses.extend(scan(1));
-  responses.push((format!("GET /api/workspace/{wid}/folder?"), 503, json!({})));
+  responses.push((
+    "GET /api/v1/knowledge-bases/workspace-kb ".into(),
+    503,
+    json!({}),
+  ));
+  responses.push(membership);
   let (client, task) = mock(responses);
   let report = sync::run_once(&pool, &client).await.unwrap();
   assert_eq!(report["errors"].as_array().unwrap().len(), 1);
@@ -3369,7 +3356,7 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
       .fetch_one(&pool)
       .await
       .unwrap();
-  assert_eq!(after, saved["workspaces"]); // Failed member scan never prunes or changes prior knowledge.
+  assert_eq!(after, saved["workspaces"]); // A provisioning failure must preserve existing knowledge.
   let mut connection = pool.acquire().await.unwrap();
   sqlx::query("SELECT pg_advisory_lock(781142063)")
     .execute(&mut *connection)
