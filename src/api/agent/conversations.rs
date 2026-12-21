@@ -67,7 +67,7 @@ pub(super) async fn reference_catalog(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let uid = workspace_member(&auth, *workspace, &state).await?;
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
@@ -254,7 +254,7 @@ pub(super) async fn reference_file(
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
+  let uid = workspace_member(&auth, workspace, &state).await?;
   if page.page == 0 || page.page > 100_000 {
     return Err(error::ErrorBadRequest("页码无效"));
   }
@@ -277,6 +277,120 @@ pub(super) async fn reference_file(
   )
   .await?;
   library_file(&auth, workspace, id, page.page, &catalog, &state, &client).await
+}
+
+const AGENT_DENIED: &str = "没有智能体权限，请取消选中智能体后再发送";
+const KNOWLEDGE_DENIED: &str = "没有知识库权限，请取消选中知识库后再发送";
+
+#[derive(Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub(super) struct ResourceAccess {
+  agent: bool,
+  pub(super) knowledge: bool,
+}
+
+impl ResourceAccess {
+  fn check_request(self, payload: &Send, scoped: bool) -> actix_web::Result<bool> {
+    let explicit = payload.agent.is_some() || scoped || payload.mode != "smart-reasoning";
+    if !self.agent && explicit {
+      return Err(error::ErrorForbidden(AGENT_DENIED));
+    }
+    // A shared native preset runs with the owner's retrieval settings.
+    if !self.knowledge
+      && (payload.references.iter().any(|r| r.kind != "note")
+        || payload
+          .agent
+          .as_ref()
+          .is_some_and(|a| a.source_tenant_id.is_some()))
+    {
+      return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
+    }
+    Ok(explicit)
+  }
+
+  fn filter_history(self, message: &mut Value, record: &Value) {
+    let Some(fields) = message.as_object_mut() else {
+      return;
+    };
+    if !self.agent {
+      for key in [
+        "agent_id",
+        "agent_name",
+        "agent",
+        "selected_agent",
+        "agent_source_tenant_id",
+      ] {
+        fields.remove(key);
+      }
+    }
+    // Both files and notes were historically serialized as type=knowledge.
+    // Resolve the kind against the saved references, not the displayed name.
+    if let Some(items) = fields
+      .get_mut("mentioned_items")
+      .and_then(Value::as_array_mut)
+    {
+      let references = record["reference_items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+      for item in items.iter_mut().filter(|item| item.is_object()) {
+        if let Some(reference) = references.iter().find(|r| r["id"] == item["id"]) {
+          item["kind"] = reference["kind"].clone();
+        }
+      }
+      if !self.knowledge {
+        items.retain(|item| item["kind"] == "note");
+      }
+    }
+    if self.knowledge {
+      return;
+    }
+    fields.remove("library_search");
+    if let Some(refs) = fields
+      .get_mut("knowledge_references")
+      .and_then(Value::as_array_mut)
+    {
+      refs.retain(|item| {
+        item["knowledge_id"]
+          .as_str()
+          .is_some_and(|id| id.starts_with("note:"))
+      });
+    }
+    if let Some(steps) = fields.get_mut("agent_steps").and_then(Value::as_array_mut) {
+      for step in steps {
+        if let Some(calls) = step.get_mut("tool_calls").and_then(Value::as_array_mut) {
+          calls.retain(|call| !plain::knowledge_tool(call));
+        }
+      }
+    }
+  }
+
+  fn check_saved(
+    self,
+    record: &Value,
+    messages: &[Value],
+    dismiss_agent: bool,
+    dismiss_knowledge: bool,
+  ) -> actix_web::Result<()> {
+    if !self.agent && !dismiss_agent && plain::agent_selected(record) {
+      return Err(error::ErrorForbidden(AGENT_DENIED));
+    }
+    if !self.knowledge && !dismiss_knowledge && plain::knowledge_selected(record, messages) {
+      return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
+    }
+    Ok(())
+  }
+}
+
+// The role view excludes former members and deleted workspaces. A member
+// with both roles set to none can still use Ask AI and permitted notes.
+pub(super) async fn resource_access(
+  pool: &sqlx::PgPool,
+  uid: i64,
+  workspace: Uuid,
+) -> actix_web::Result<ResourceAccess> {
+  sqlx::query_as("SELECT agent_role IN ('member','admin') AS agent, knowledge_role IN ('member','admin') AS knowledge FROM af_workspace_feature_roles WHERE uid=$1 AND workspace_id=$2")
+    .bind(uid).bind(workspace).fetch_optional(pool).await.map_err(unavailable)?
+    .ok_or_else(|| error::ErrorForbidden("已不在当前工作区中"))
 }
 
 pub(super) async fn workspace_user(
@@ -339,7 +453,7 @@ async fn list_conversations(
   state: web::Data<AppState>,
   query: web::Query<ListConversations>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let uid = workspace_member(&auth, *workspace, &state).await?;
   let rows = conversations::list(&state.pg_pool, uid, *workspace, query.offset)
     .await
     .map_err(unavailable)?;
@@ -398,7 +512,7 @@ async fn create_conversation(
   state: web::Data<AppState>,
   body: web::Json<CreateConversation>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let uid = workspace_member(&auth, *workspace, &state).await?;
   let title = clean_title(&body.title)?;
   let result = conversations::create(
     &state.pg_pool,
@@ -424,7 +538,7 @@ async fn delete_conversation(
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, document) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
+  let uid = workspace_member(&auth, workspace, &state).await?;
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   // Serialize deletion with message submission, including the first send.
   let locked: bool =
@@ -551,7 +665,7 @@ pub(crate) async fn authorize_artifact_blob(
     return Ok(false);
   };
   let auth = Authorization::extract(req).await?;
-  let uid = workspace_user(&auth, workspace, state).await?;
+  let uid = workspace_member(&auth, workspace, state).await?;
   if independent_access(state, workspace, document, uid)
     .await?
     .is_some()
@@ -714,7 +828,7 @@ async fn context(
   }
   let uuid = auth.uuid()?;
   let (workspace, document) = **path;
-  let uid = workspace_user(auth, workspace, state).await?;
+  let uid = workspace_member(auth, workspace, state).await?;
   let access = independent_access(state, workspace, document, uid).await?;
   let independent = access.is_some();
   let shared = access.is_some_and(|access| access.shared);
@@ -1040,6 +1154,8 @@ async fn fork(
     "scope_ids",
     "mode",
     "selected_agent",
+    "agent_selected",
+    "knowledge_selected",
     "reference_items",
     "input_contexts",
     "note_sources",
@@ -1113,10 +1229,8 @@ async fn read_history(
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("小马 Agent尚未启用"));
   }
-  let uid = match view {
-    HistoryView::Full => workspace_user(auth, workspace, state).await?,
-    HistoryView::Transcript => workspace_member(auth, workspace, state).await?,
-  };
+  let uid = workspace_member(auth, workspace, state).await?;
+  let roles = resource_access(&state.pg_pool, uid, workspace).await?;
   let access = independent_access(state, workspace, document, uid).await?;
   if access.is_none() {
     // A missing independent conversation must never fall through to a note.
@@ -1242,6 +1356,7 @@ async fn read_history(
     apply_stopped_turn(message, &record);
   }
   let knowledge_selected = plain::knowledge_selected(&record, &messages);
+  let can_resume = roles.check_saved(&record, &messages, false, false).is_ok();
   let active_id = active_message(&messages)
     .and_then(|m| m["id"].as_str())
     .map(str::to_owned);
@@ -1250,7 +1365,7 @@ async fn read_history(
     data["agent_selected"] = json!(plain::agent_selected(&record));
     // Ordinary chat never replays retrieval. Only a revoked selection needs
     // explicit dismissal. Recheck on POST too, in case the role has changed.
-    let blocked = knowledge_selected && !plain::can_use_knowledge(state, uid, workspace).await?;
+    let blocked = knowledge_selected && !roles.knowledge;
     data["knowledge_selected"] = json!(knowledge_selected);
     data["knowledge_blocked"] = json!(blocked);
     data["busy"] = json!(active_id.is_some());
@@ -1269,6 +1384,7 @@ async fn read_history(
   }
   for message in &mut messages {
     restore_reference_input(message, &record);
+    roles.filter_history(message, &record);
     ponynotes_weknora::attachments::restore_names(message, &record["attachment_names"]);
     let id = shared.then(|| message["id"].as_str().unwrap_or_default().to_owned());
     if let Some(files) = message.get_mut("artifacts").and_then(Value::as_array_mut) {
@@ -1297,10 +1413,12 @@ async fn read_history(
   plain::merge(&mut messages, &record);
   Ok(json!({
     "messages":messages, "sources":sources, "scope_changed":changed, "mode":record["mode"],
-    "selected_agent":record["selected_agent"], "knowledge_selected":knowledge_selected,
+    "agent_selected":plain::agent_selected(&record),
+    "selected_agent":if roles.agent && plain::agent_selected(&record) { &record["selected_agent"] } else { &Value::Null },
+    "knowledge_selected":knowledge_selected,
     "cloud_artifacts":artifacts, "visibility":if shared {"shared"}else{"private"},
     "can_control_run":!shared || record["active_uid"].as_i64()==Some(uid),
-    "active_message_id":if changed { None } else { active_id }
+    "active_message_id":if changed || !can_resume { None } else { active_id }
   }))
 }
 
@@ -1397,7 +1515,7 @@ async fn save_cloud_artifact(
   body: web::Json<CloudArtifact>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, conversation) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
+  let uid = workspace_member(&auth, workspace, &state).await?;
   let access = independent_access(&state, workspace, conversation, uid)
     .await?
     .ok_or_else(|| error::ErrorNotFound("独立会话不存在"))?;
@@ -1585,6 +1703,8 @@ struct SendRequest {
   builtin_scope: Option<ConversationVisibility>,
   #[serde(default)]
   dismiss_knowledge: bool,
+  #[serde(default)]
+  dismiss_agent: bool,
 }
 
 fn default_mode() -> String {
@@ -1724,6 +1844,9 @@ async fn check_active_model(
   state: &AppState,
   record: &Value,
 ) -> actix_web::Result<()> {
+  resource_access(&state.pg_pool, ctx.uid, ctx.workspace)
+    .await?
+    .check_saved(record, &[], false, false)?;
   if !ctx.independent {
     return Ok(());
   }
@@ -1762,16 +1885,14 @@ async fn send(
     message: mut payload,
     builtin_scope,
     dismiss_knowledge,
+    dismiss_agent,
   } = request.into_inner();
   validate(&payload)?;
   let mut ctx = context(&auth, &path, &state, &client).await?;
   authorize_quick_notes(&ctx.scope, &payload.note_context)?;
-  let can_use_knowledge = plain::can_use_knowledge(&state, ctx.uid, ctx.workspace).await?;
-  if !can_use_knowledge && payload.references.iter().any(|item| item.kind != "note") {
-    return Err(error::ErrorForbidden(
-      "没有知识库权限，请取消选中知识库后再发送",
-    ));
-  }
+  let roles = resource_access(&state.pg_pool, ctx.uid, ctx.workspace).await?;
+  let can_use_knowledge = roles.knowledge;
+  let explicit_agent = roles.check_request(&payload, builtin_scope.is_some())?;
   let selection = payload.agent.clone().unwrap_or_else(|| Selection {
     id: format!("builtin-{}", payload.mode),
     source_tenant_id: None,
@@ -1810,7 +1931,10 @@ async fn send(
       .selected_agent(&ctx.scope.token, &selection)
       .await
       .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
-    if !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id {
+    // Ask AI uses the engine's default loop even when the picker is unavailable.
+    // Do not inherit private or shared overrides without permission.
+    if roles.agent && !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id
+    {
       let force_shared = builtin_scope == Some(ConversationVisibility::Shared);
       super::workspace_agents::builtin::effective(
         &state,
@@ -2155,6 +2279,12 @@ async fn send(
     .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).execute(&mut *connection).await.map_err(unavailable)?;
   let mut record:Value=sqlx::query("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
     .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_one(&mut *connection).await.map_err(unavailable)?.get("state");
+  // A conversation can already have a preset before its first message.
+  // Check again while holding the same lock as the other speakers.
+  if roles != resource_access(&state.pg_pool, ctx.uid, ctx.workspace).await? {
+    return Err(error::ErrorForbidden("工作区权限已变化，请刷新后再发送"));
+  }
+  roles.check_saved(&record, &[], dismiss_agent, dismiss_knowledge)?;
   let mut retained: Vec<Reference> = serde_json::from_value(
     record["reference_items"]
       .as_array()
@@ -2203,11 +2333,7 @@ async fn send(
     for message in &mut messages {
       apply_stopped_turn(message, &record);
     }
-    if !can_use_knowledge && !dismiss_knowledge && plain::knowledge_selected(&record, &messages) {
-      return Err(error::ErrorForbidden(
-        "没有知识库权限，请取消选中知识库后再发送",
-      ));
-    }
+    roles.check_saved(&record, &messages, dismiss_agent, dismiss_knowledge)?;
     if active_message(&messages).is_some() {
       return Err(error::ErrorConflict("当前回答尚未结束，请先停止或恢复连接"));
     }
@@ -2536,7 +2662,12 @@ async fn send(
     record["agent_id"] = json!(agent_id);
     agent_id
   };
-  record["selected_agent"] = selected_agent;
+  record["agent_selected"] = json!(explicit_agent || managed_settings);
+  record["selected_agent"] = if roles.agent {
+    selected_agent
+  } else {
+    Value::Null
+  };
   record["knowledge_selected"] = json!(knowledge_used);
   record["plain_active"] = json!(false);
   save(&ctx, &record, &mut connection).await?;
@@ -2889,6 +3020,9 @@ async fn resume(
   {
     return Err(error::ErrorNotFound("回答不存在"));
   }
+  resource_access(&state.pg_pool, ctx.uid, ctx.workspace)
+    .await?
+    .check_saved(&record, &messages, false, false)?;
   if query.resume_pending_id.is_some() {
     require_active_speaker(&ctx, &record)?;
     check_active_model(&ctx, &state, &record).await?;
@@ -2925,6 +3059,156 @@ async fn resume(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[sqlx::test(migrations = false)]
+  async fn ask_ai_member_roles_are_independent_and_rechecked(pool: sqlx::PgPool) {
+    sqlx::query("CREATE TABLE af_workspace_feature_roles(uid bigint, workspace_id uuid, agent_role text, knowledge_role text)")
+      .execute(&pool).await.unwrap();
+    let workspace = Uuid::new_v4();
+    sqlx::query("INSERT INTO af_workspace_feature_roles VALUES(1,$1,'none','none')")
+      .bind(workspace)
+      .execute(&pool)
+      .await
+      .unwrap();
+    for a in ["none", "member", "admin"] {
+      for k in ["none", "member", "admin"] {
+        sqlx::query("UPDATE af_workspace_feature_roles SET agent_role=$1,knowledge_role=$2")
+          .bind(a)
+          .bind(k)
+          .execute(&pool)
+          .await
+          .unwrap();
+        let roles = resource_access(&pool, 1, workspace).await.unwrap();
+        assert_eq!((roles.agent, roles.knowledge), (a != "none", k != "none"));
+      }
+    }
+    assert!(resource_access(&pool, 2, workspace).await.is_err());
+    assert!(resource_access(&pool, 1, Uuid::new_v4()).await.is_err());
+    sqlx::query("DELETE FROM af_workspace_feature_roles")
+      .execute(&pool)
+      .await
+      .unwrap();
+    assert!(resource_access(&pool, 1, workspace).await.is_err());
+  }
+
+  #[test]
+  fn history_keeps_note_tools_without_exposing_resource_details() {
+    let roles = ResourceAccess {
+      agent: false,
+      knowledge: false,
+    };
+    let record = json!({"reference_items":[{"kind":"note","id":"n"},{"kind":"file","id":"f"}]});
+    let mut message = json!({"agent_id":"secret","content":"answer","library_search":{"faq":1},
+      "mentioned_items":[{"type":"knowledge","id":"n"},{"type":"knowledge","id":"f"}],
+      "knowledge_references":[{"knowledge_id":"note:n"},{"knowledge_id":"f"}],
+      "agent_steps":[{"tool_calls":[{"name":"read_note"},{"tool_name":"search_library"}]}]});
+    roles.filter_history(&mut message, &record);
+    assert_eq!(message["content"], "answer");
+    assert!(message.get("agent_id").is_none() && message.get("library_search").is_none());
+    assert_eq!(
+      message["mentioned_items"],
+      json!([{"type":"knowledge","kind":"note","id":"n"}])
+    );
+    assert_eq!(
+      message["knowledge_references"],
+      json!([{"knowledge_id":"note:n"}])
+    );
+    assert_eq!(
+      message["agent_steps"][0]["tool_calls"],
+      json!([{"name":"read_note"}])
+    );
+  }
+
+  #[test]
+  fn ask_ai_without_picker_keeps_tools_and_only_allows_authorized_references() {
+    let neither = ResourceAccess {
+      agent: false,
+      knowledge: false,
+    };
+    let mut turn: Send = serde_json::from_value(json!({
+      "query":"organize my notes", "client_id":Uuid::new_v4(), "web_search":true,
+      "model":{"model_name":"test","is_internal":true}, "reasoning_effort":"high",
+      "references":[{"kind":"note","id":Uuid::new_v4()}]
+    }))
+    .unwrap();
+    validate(&turn).unwrap();
+    assert!(!neither.check_request(&turn, false).unwrap());
+    assert!(neither.check_request(&turn, true).is_err());
+    turn.references[0].kind = "base".into();
+    assert!(neither.check_request(&turn, false).is_err());
+    let knowledge = ResourceAccess {
+      knowledge: true,
+      ..neither
+    };
+    assert!(!knowledge.check_request(&turn, false).unwrap());
+    turn.references.clear();
+    let agents = ResourceAccess {
+      agent: true,
+      ..neither
+    };
+    for id in [
+      "builtin-smart-reasoning",
+      "builtin-quick-answer",
+      "builtin-wiki-researcher",
+      "workspace-custom",
+    ] {
+      turn.agent = Some(Selection {
+        id: id.into(),
+        source_tenant_id: None,
+      });
+      assert!(knowledge.check_request(&turn, false).is_err());
+      assert!(agents.check_request(&turn, false).unwrap());
+    }
+    turn.agent = None;
+    turn.mode = "quick-answer".into();
+    assert!(neither.check_request(&turn, false).is_err());
+  }
+
+  #[test]
+  fn saved_selections_block_until_each_revoked_resource_is_dismissed() {
+    let neither = ResourceAccess {
+      agent: false,
+      knowledge: false,
+    };
+    let record = json!({"agent_selected":true,"knowledge_selected":true});
+    for (a, k) in [(false, false), (false, true), (true, false), (true, true)] {
+      assert_eq!(neither.check_saved(&record, &[], a, k).is_ok(), a && k);
+      assert_eq!(
+        ResourceAccess {
+          agent: true,
+          knowledge: false
+        }
+        .check_saved(&record, &[], a, k)
+        .is_ok(),
+        k
+      );
+      assert_eq!(
+        ResourceAccess {
+          agent: false,
+          knowledge: true
+        }
+        .check_saved(&record, &[], a, k)
+        .is_ok(),
+        a
+      );
+    }
+    assert!(neither
+      .check_saved(
+        &json!({"selected_agent":{"id":"builtin-smart-reasoning"}}),
+        &[],
+        false,
+        false
+      )
+      .is_ok());
+    assert!(neither
+      .check_saved(
+        &json!({"selected_agent":{"id":"builtin-quick-answer"}}),
+        &[],
+        false,
+        false
+      )
+      .is_err());
+  }
+
   #[test]
   fn transcripts_only_include_visible_questions_and_answers() {
     let messages = vec![

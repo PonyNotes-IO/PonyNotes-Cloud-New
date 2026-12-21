@@ -8,7 +8,7 @@ pub(in crate::api::agent) async fn list_artifacts(
   workspace: web::Path<Uuid>,
   state: web::Data<AppState>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let uid = workspace_member(&auth, *workspace, &state).await?;
   let items = visible_files(&state.pg_pool, uid, *workspace)
     .await
     .map_err(unavailable)?;

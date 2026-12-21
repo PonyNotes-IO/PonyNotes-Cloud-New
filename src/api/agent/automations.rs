@@ -1,6 +1,6 @@
 //! WeKnora owns the scheduler and the run loop; Cloud scopes every automation
 //! to a workspace and keeps model credentials out of the client.
-use super::conversations::{knowledge_account, unavailable, workspace_user};
+use super::conversations::{knowledge_account, unavailable, workspace_member};
 use super::gateway;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
@@ -48,7 +48,7 @@ async fn context(
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("小马 Agent尚未启用"));
   }
-  let uid = workspace_user(auth, workspace, state).await?;
+  let uid = workspace_member(auth, workspace, state).await?;
   let account = knowledge_account(auth, state).await?;
   let session = library::Session::authenticate(client, auth.uuid()?, uid, &auth.token)
     .await
@@ -406,7 +406,7 @@ pub(super) async fn list_personal(
   let workspaces: WorkspacesByAutomation = sqlx::query_as::<_, (String, Uuid, Option<String>)>(
     "SELECT a.automation_id, a.workspace_id, w.workspace_name
      FROM af_agent_automations a
-     JOIN af_workspace_feature_roles m ON m.uid = a.uid AND m.workspace_id = a.workspace_id AND m.agent_role <> 'none'
+     JOIN af_workspace_feature_roles m ON m.uid = a.uid AND m.workspace_id = a.workspace_id
      JOIN af_workspace w ON w.workspace_id = m.workspace_id AND w.deleted_at IS NULL
      WHERE a.uid = $1",
   )

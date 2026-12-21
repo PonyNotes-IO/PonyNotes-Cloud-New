@@ -15,9 +15,12 @@ pub(super) struct Question {
 }
 
 pub(super) fn agent_selected(record: &Value) -> bool {
+  if let Some(explicit) = record["agent_selected"].as_bool() {
+    return explicit;
+  }
   let selected = &record["selected_agent"];
   selected["id"].as_str().is_some_and(|id| {
-    !matches!(id, "builtin-smart-reasoning" | "builtin-quick-answer")
+    id != "builtin-smart-reasoning"
       || selected["source_tenant_id"].is_number()
       || selected["builtin_configured"] == true
   })
@@ -48,31 +51,23 @@ pub(super) fn knowledge_selected(record: &Value, messages: &[Value]) -> bool {
       .into_iter()
       .flatten()
       .flat_map(|s| s["tool_calls"].as_array().into_iter().flatten())
-      .any(|call| {
-        matches!(
-          call["name"].as_str().or_else(|| call["tool_name"].as_str()),
-          Some(
-            "search_library"
-              | agent_library::LIST_BASES
-              | "query_knowledge_graph"
-              | "list_documents"
-              | "read_document"
-              | "search_knowledge"
-              | "list_library_documents"
-              | "read_library_document"
-          )
-        )
-      })
+      .any(knowledge_tool)
 }
 
-pub(super) async fn can_use_knowledge(
-  state: &AppState,
-  uid: i64,
-  workspace: Uuid,
-) -> actix_web::Result<bool> {
-  sqlx::query_scalar("SELECT knowledge_role IN ('member','admin') FROM af_workspace_feature_roles WHERE uid=$1 AND workspace_id=$2")
-    .bind(uid).bind(workspace).fetch_optional(&state.pg_pool).await.map_err(unavailable)?
-    .ok_or_else(|| error::ErrorForbidden("已不在当前工作区中"))
+pub(super) fn knowledge_tool(call: &Value) -> bool {
+  matches!(
+    call["name"].as_str().or_else(|| call["tool_name"].as_str()),
+    Some(
+      "search_library"
+        | agent_library::LIST_BASES
+        | "query_knowledge_graph"
+        | "list_documents"
+        | "read_document"
+        | "search_knowledge"
+        | "list_library_documents"
+        | "read_library_document"
+    )
+  )
 }
 
 // Ordinary messages are persisted under the same conversation owner. Keep the
@@ -243,7 +238,7 @@ async fn append(
   sqlx::query("INSERT INTO af_weknora_agent_sessions AS s(uid,workspace_id,document_id,state)
     VALUES($1,$2,$3,jsonb_build_object('plain_messages',$4::jsonb,'plain_active',true))
     ON CONFLICT(uid,workspace_id,document_id) DO UPDATE SET state =
-      (s.state - 'selected_agent') || jsonb_build_object('plain_active',true,'knowledge_selected',false,
+      (s.state - 'selected_agent' - 'agent_selected') || jsonb_build_object('plain_active',true,'knowledge_selected',false,
       'plain_messages', COALESCE(s.state->'plain_messages','[]'::jsonb) || $4::jsonb)")
     .bind(owner).bind(workspace).bind(document).bind(pair)
     .execute(&mut *connection).await.map_err(unavailable)?;

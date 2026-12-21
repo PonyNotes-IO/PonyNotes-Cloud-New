@@ -29,7 +29,7 @@ pub(super) async fn authorize(
   path: &Document,
   state: &AppState,
 ) -> actix_web::Result<i64> {
-  let uid = super::conversations::workspace_user(auth, path.as_ref().0, state).await?;
+  let uid = super::conversations::workspace_member(auth, path.as_ref().0, state).await?;
   super::conversations::independent_access(state, path.as_ref().0, path.as_ref().1, uid).await?;
   Ok(uid)
 }
@@ -364,7 +364,9 @@ pub(super) async fn rpc(
         let uid=value["uid"].as_i64().ok_or_else(||unavailable("invalid library identity"))?;
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
         let cloud_token=access["token"].as_str().ok_or_else(||unavailable("missing library authorization"))?;
-        crate::api::feature_roles::agent_access(&state,uid,wid).await?;
+        if !super::conversations::resource_access(&state.pg_pool,uid,wid).await?.knowledge {
+          return Err(error::ErrorForbidden("知识库权限已失效"));
+        }
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("知识库权限已失效"))?;
         let output=async {
           let session=library::Session::authenticate(&client,uuid,uid,cloud_token).await?;
@@ -384,7 +386,7 @@ pub(super) async fn rpc(
       else {
         let uid=value["uid"].as_i64().ok_or_else(||unavailable("invalid note identity"))?;
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
-        crate::api::feature_roles::agent_access(&state,uid,wid).await?;
+        super::conversations::resource_access(&state.pg_pool,uid,wid).await?;
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("笔记权限已失效"))?;
         if let Some(properties)=value["tools"].as_array().and_then(|tools|tools.iter().find(|tool|tool["name"]==name)).and_then(|tool|tool["inputSchema"]["properties"].as_object()) { if properties.contains_key("workspace_id") { args["workspace_id"]=value["workspace"].clone(); } }
         let id=Uuid::new_v4();let pending_key=format!("agent:notes:pending:{id}");
