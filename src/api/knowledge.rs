@@ -64,7 +64,7 @@ async fn upload_file(
   let (workspace, base) = path.into_inner();
   if state
     .workspace_access_control
-    .enforce_action(&uid, &workspace, Action::Write)
+    .enforce_action(&uid, &workspace, Action::Read)
     .await
     .is_err()
   {
@@ -74,6 +74,12 @@ async fn upload_file(
     Ok(session) => session,
     Err(error) => return Ok(failure(library::status(&error))),
   };
+  if session
+    .authorize_knowledge(workspace, "upload_file")
+    .is_err()
+  {
+    return Ok(failure(403));
+  }
   let MultipartForm(form) =
     match MultipartForm::<KnowledgeUpload>::from_request(&request, &mut payload.into_inner()).await
     {
@@ -135,7 +141,7 @@ async fn upload_folder(
   let (workspace, base) = path.into_inner();
   if state
     .workspace_access_control
-    .enforce_action(&uid, &workspace, Action::Write)
+    .enforce_action(&uid, &workspace, Action::Read)
     .await
     .is_err()
   {
@@ -143,6 +149,7 @@ async fn upload_folder(
   }
   let authorized = async {
     let session = library::Session::authenticate(&client, user, uid, &auth.token).await?;
+    session.authorize_knowledge(workspace, "upload_folder")?;
     library::FolderUpload::authorize(
       &state.pg_pool,
       &session,
@@ -236,67 +243,36 @@ async fn knowledge(
   }
   let uuid = auth.uuid()?;
   let uid = state.user_cache.get_user_uid(&uuid).await?;
-  if action.as_str() != "bases" || payload.get("workspace_id").is_some() {
+  let scoped = if action.as_str() != "bases" || payload.get("workspace_id").is_some() {
     let workspace = match library::uuid(&payload, "workspace_id") {
       Ok(id) => id,
       Err(_) => return Ok(failure(400)),
     };
-    let permission = if matches!(
-      action.as_str(),
-      "create"
-        | "create_configured"
-        | "save_base_settings"
-        | "faq_write"
-        | "rename"
-        | "icon"
-        | "duplicate"
-        | "delete"
-        | "save_answer"
-        | "note_import_options"
-        | "import_notes"
-        | "manual_edit"
-        | "save_manual"
-        | "regenerate_summary"
-        | "edit_document_summary"
-        | "edit_document_tags"
-        | "manage_documents"
-        | "rename_document"
-        | "document_move_targets"
-        | "add_document_tag"
-        | "download_document"
-        | "import_url"
-        | "web_import_options"
-        | "file_import_options"
-        | "folder_import_options"
-        | "retry_folder_import"
-        | "data_source"
-        | "base_sync"
-        | "workspace_sync"
-        | "wiki_enable"
-        | "wiki_create_folder"
-        | "wiki_create_page"
-        | "wiki_update_page"
-        | "wiki_delete_page"
-        | "wiki_revert"
-        | "model_save"
-        | "model_delete"
-        | "model_bind"
-    ) {
-      Action::Write
-    } else {
-      Action::Read
-    };
     if state
       .workspace_access_control
-      .enforce_action(&uid, &workspace, permission)
+      .enforce_action(
+        &uid,
+        &workspace,
+        if action.as_str() == "workspace_sync" {
+          Action::Write
+        } else {
+          Action::Read
+        },
+      )
       .await
       .is_err()
     {
       return Ok(failure(403));
     }
-  }
+    Some(workspace)
+  } else {
+    None
+  };
   let result: anyhow::Result<HttpResponse> = async {
     let session = library::Session::authenticate(&client, uuid, uid, &auth.token).await?;
+    if let Some(workspace) = scoped {
+      session.authorize_knowledge(workspace, action.as_str())?;
+    }
     if matches!(action.as_str(), "download_document" | "faq_export") {
       let file = if action.as_str() == "faq_export" {
         ponynotes_weknora::faq::export(&state.pg_pool, &client, &session, &payload).await?

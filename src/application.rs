@@ -172,6 +172,7 @@ pub async fn run_actix_server(
 
     app
       .app_data(knowledge_client.clone())
+      .service(crate::api::feature_roles::scope())
       .service(knowledge_scope())
       .service(knowledge_embedding_scope())
       .service(server_info_scope())

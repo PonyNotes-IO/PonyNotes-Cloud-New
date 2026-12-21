@@ -172,8 +172,14 @@ impl Client {
     document_id: Option<Uuid>,
   ) -> Result<Scope> {
     let wid = wid.to_string();
-    session.workspace(&wid)?;
-    let views = self.agent_views(cloud_token, &wid, document_id).await?;
+    let workspace = session.workspace(&wid)?;
+    // A note guest can use an independently granted agent, without receiving the folder.
+    let views = if workspace["note_guest"] == true {
+      ensure!(document_id.is_none(), "document access denied");
+      Vec::new()
+    } else {
+      self.agent_views(cloud_token, &wid, document_id).await?
+    };
     let visible = views
       .iter()
       .map(|(node, _)| text(node, "view_id").map(str::to_owned))

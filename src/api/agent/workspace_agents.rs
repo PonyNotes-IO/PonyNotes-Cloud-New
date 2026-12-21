@@ -1,13 +1,14 @@
 pub(super) mod builtin;
 mod models;
 
-use super::conversations::{knowledge_account_for, unavailable, workspace_user};
+use super::conversations::{
+  knowledge_account_for, unavailable, workspace_agent_access, workspace_user,
+};
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
-use database_entity::dto::AFRole;
 use ponynotes_weknora::conversations::{create_on, Visibility};
 use ponynotes_weknora::{
-  agent_catalog::{marked_workspace_description, metadata, workspace_agent_description, Selection},
+  agent_catalog::{marked_workspace_description, metadata, workspace_agent_description},
   agent_library, library, Client,
 };
 use serde::Deserialize;
@@ -92,7 +93,7 @@ impl Mapping {
     profile["creator_name"] = json!(self.creator_name);
     profile["creator_avatar_url"] = json!(self.creator_avatar_url);
     profile["folder_id"] = json!(self.folder_id);
-    profile["can_edit"] = json!(self.uid == uid);
+    profile["is_creator"] = json!(self.uid == uid);
     profile["description"] = json!(agent.map(workspace_agent_description).unwrap_or(""));
     profile["instructions"] = json!(prompt);
     add_execution_settings(
@@ -180,6 +181,7 @@ pub(super) async fn visible(
   client: &Client,
   uid: i64,
   workspace: Uuid,
+  admin: bool,
 ) -> actix_web::Result<Vec<Value>> {
   let rows: Vec<Mapping> = sqlx::query_as(VISIBLE)
     .bind(uid)
@@ -216,6 +218,10 @@ pub(super) async fn visible(
       }
       profiles.push(profile);
     }
+  }
+  for profile in &mut profiles {
+    profile["can_edit"] = json!(admin);
+    profile["can_delete"] = json!(admin && profile["is_creator"] == true);
   }
   profiles.sort_by(|a, b| {
     a["name"]
@@ -333,8 +339,8 @@ async fn list(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
-  let items = visible(&state, &client, uid, *workspace).await?;
+  let (uid, admin) = workspace_agent_access(&auth, *workspace, &state).await?;
+  let items = visible(&state, &client, uid, *workspace, admin).await?;
   let folders: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
     "SELECT id,name,private_uid FROM af_workspace_agent_folder
      WHERE workspace_id=$1 AND (private_uid IS NULL OR private_uid=$2)
@@ -372,8 +378,7 @@ async fn create_folder(
   body: web::Json<FolderSettings>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   let name = body.name.trim();
   if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
     return Err(error::ErrorBadRequest("文件夹名称无效"));
@@ -437,14 +442,10 @@ async fn move_to_folder(
   body: web::Json<FolderPlacement>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   lock(&mut tx, id).await?;
   let row = lookup(&mut tx, uid, workspace, id).await?;
-  if row.uid != uid {
-    return Err(error::ErrorForbidden("无权移动此智能体"));
-  }
   check_folder(&mut tx, workspace, uid, &row.visibility, body.folder_id).await?;
   sqlx::query("UPDATE af_workspace_agent SET folder_id=$2 WHERE id=$1")
     .bind(id)
@@ -463,7 +464,7 @@ async fn settings(
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
+  let (uid, admin) = workspace_agent_access(&auth, workspace, &state).await?;
   let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
   let row = lookup(&mut connection, uid, workspace, id).await?;
   drop(connection);
@@ -479,7 +480,9 @@ async fn settings(
     (None, None)
   };
   let mut profile = row.profile(uid, agent.as_ref())?;
-  if row.uid == uid {
+  profile["can_edit"] = json!(admin);
+  profile["can_delete"] = json!(admin && row.uid == uid);
+  if admin {
     if let (Some(agent), Some(token)) = (agent.as_mut(), token.as_deref()) {
       if let Some(id) = agent["config"]["model_id"]
         .as_str()
@@ -587,7 +590,7 @@ async fn type_presets(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let uid = require_editor(&auth, *workspace, &state).await?;
   let token = option_token(&state, &client, &auth, uid, *workspace, query.template_id).await?;
   let items = client.agent_type_presets(&token).await.map_err(upstream)?;
   Ok(HttpResponse::Ok().json(json!({"items":items})))
@@ -611,7 +614,7 @@ async fn option_token(
   if let Some(id) = template {
     // New templates use the service tenant. Recognize existing mappings only
     // inside the caller's workspace and visibility boundary.
-    let mapping: Option<Mapping> = sqlx::query_as(&format!("{VISIBLE} AND a.uid=$1 AND a.id=$3"))
+    let mapping: Option<Mapping> = sqlx::query_as(&format!("{VISIBLE} AND a.id=$3"))
       .bind(uid)
       .bind(workspace)
       .bind(id)
@@ -637,8 +640,7 @@ async fn settings_options(
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, kind) = path.into_inner();
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   let items = if kind == "chat-models" {
     let mut connection = state.pg_pool.acquire().await.map_err(unavailable)?;
     models::choices(
@@ -885,12 +887,16 @@ struct Settings {
   advanced_settings: serde_json::Map<String, Value>,
 }
 
-async fn require_editor(state: &AppState, uid: i64, workspace: Uuid) -> actix_web::Result<()> {
-  state
-    .workspace_access_control
-    .enforce_role_weak(&uid, &workspace, AFRole::Member)
-    .await
-    .map_err(|_| error::ErrorForbidden("只有工作空间成员可以配置智能体"))
+async fn require_editor(
+  auth: &Authorization,
+  workspace: Uuid,
+  state: &AppState,
+) -> actix_web::Result<i64> {
+  let (uid, admin) = workspace_agent_access(auth, workspace, state).await?;
+  if !admin {
+    return Err(error::ErrorForbidden("只有智能体管理员可以配置智能体"));
+  }
+  Ok(uid)
 }
 
 async fn ensure_native(
@@ -1013,8 +1019,7 @@ async fn save(
   body: web::Json<Settings>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   validate_settings(&body)?;
   let name = body.name.trim();
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
@@ -1032,7 +1037,7 @@ async fn save(
     .bind(body.folder_id)
     .execute(&mut *tx).await.map_err(unavailable)?;
   let row = lookup(&mut tx, uid, workspace, id).await?;
-  if row.uid != uid || row.visibility != body.visibility.as_str() {
+  if row.visibility != body.visibility.as_str() {
     return Err(error::ErrorForbidden("无权修改此智能体"));
   }
   let token = template_token(&mut *tx, &client, row.legacy_owner()).await?;
@@ -1227,8 +1232,7 @@ async fn delete(
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
   lock(&mut tx, id).await?;
   let row: Option<(Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(

@@ -169,7 +169,7 @@ pub(super) async fn agent_catalog(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let uid = workspace_user(&auth, *workspace, &state).await?;
+  let (uid, admin) = workspace_agent_access(&auth, *workspace, &state).await?;
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
@@ -225,7 +225,7 @@ pub(super) async fn agent_catalog(
     &mut items,
   )
   .await?;
-  items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace).await?);
+  items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace, admin).await?);
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -283,12 +283,41 @@ pub(super) async fn workspace_user(
   workspace: Uuid,
   state: &AppState,
 ) -> actix_web::Result<i64> {
+  Ok(workspace_agent_access(auth, workspace, state).await?.0)
+}
+
+pub(super) async fn workspace_agent_access(
+  auth: &Authorization,
+  workspace: Uuid,
+  state: &AppState,
+) -> actix_web::Result<(i64, bool)> {
+  let uid = workspace_reader(auth, workspace, state).await?;
+  // The effective role view also checks live membership and workspace deletion.
+  let admin = crate::api::feature_roles::agent_access(state, uid, workspace).await?;
+  Ok((uid, admin))
+}
+
+async fn workspace_reader(
+  auth: &Authorization,
+  workspace: Uuid,
+  state: &AppState,
+) -> actix_web::Result<i64> {
   let uid = state.user_cache.get_user_uid(&auth.uuid()?).await?;
   state
     .workspace_access_control
     .enforce_action(&uid, &workspace, Action::Read)
     .await
     .map_err(|_| error::ErrorForbidden("无权访问此工作区"))?;
+  Ok(uid)
+}
+
+// Shared custom model settings are independent of the agent role.
+pub(super) async fn workspace_member(
+  auth: &Authorization,
+  workspace: Uuid,
+  state: &AppState,
+) -> actix_web::Result<i64> {
+  let uid = workspace_reader(auth, workspace, state).await?;
   let member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM af_workspace_member m JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE m.uid=$1 AND m.workspace_id=$2 AND w.deleted_at IS NULL)")
     .bind(uid).bind(workspace).fetch_one(&state.pg_pool).await.map_err(unavailable)?;
   if !member {
@@ -916,11 +945,6 @@ async fn fork(
   if !ctx.independent || ctx.shared || body.id == ctx.document {
     return Err(error::ErrorForbidden("只可为自己的私有对话创建分支"));
   }
-  state
-    .workspace_access_control
-    .enforce_role_weak(&ctx.uid, &ctx.workspace, AFRole::Member)
-    .await
-    .map_err(|_| error::ErrorForbidden("无权在此工作区创建对话"))?;
   let title = clean_title(&body.title)?;
   let mut transaction = state.pg_pool.begin().await.map_err(unavailable)?;
   let locked: bool =
@@ -1026,12 +1050,14 @@ async fn history(
     return Err(error::ErrorServiceUnavailable("小马 Agent尚未启用"));
   }
   let uid = workspace_user(&auth, workspace, &state).await?;
-  state
-    .workspace_access_control
-    .enforce_role_weak(&uid, &workspace, AFRole::Member)
-    .await
-    .map_err(|_| error::ErrorForbidden("无权访问此工作区"))?;
   let access = independent_access(&state, workspace, document, uid).await?;
+  if access.is_none() {
+    state
+      .workspace_access_control
+      .enforce_role_weak(&uid, &workspace, AFRole::Member)
+      .await
+      .map_err(|_| error::ErrorForbidden("无权访问此工作区笔记"))?;
+  }
   let shared = access.is_some_and(|access| access.shared);
   let owner = access.map_or(uid, |access| access.owner_uid);
   let page = access.is_none().then_some(document);
@@ -1657,7 +1683,7 @@ async fn send(
     }
   };
   let own_engine = !ctx.shared
-    && selected_agent["can_edit"] == true
+    && selected_agent["is_creator"] == true
     && (mapped_id.is_none() || preset["tenant_id"] == ctx.runtime_tenant);
   if ctx.external && (!managed_settings || own_engine) {
     // These secondary model bindings survive the per-conversation model override.
@@ -2258,7 +2284,7 @@ async fn send(
         Some("all" | "none") => {
           config["skills_selection_mode"] = settings["skills_selection_mode"].clone();
         },
-        Some("selected") if !ctx.shared && selected_agent["can_edit"] == true => {
+        Some("selected") if !ctx.shared && selected_agent["is_creator"] == true => {
           config["skills_selection_mode"] = json!("selected");
           config["selected_skills"] = settings["selected_skills"].clone();
         },

@@ -129,7 +129,9 @@ pub(crate) async fn catalog_with_state(
   state: &Value,
   config: &Value,
 ) -> Result<Catalog> {
-  session.workspace(&wid.to_string())?;
+  if !library::workspace_can_read(session.workspace(&wid.to_string())?) {
+    return Ok(Catalog { items: vec![], sources: BTreeMap::new() });
+  }
   let bases = library::bases(session, state, config)?;
   let mut catalog = Catalog {
     items: vec![],
@@ -266,7 +268,9 @@ pub(crate) async fn history_sources_with_state(
   config: &Value,
 ) -> Result<BTreeMap<String, Value>> {
   let wid = wid.to_string();
-  session.workspace(&wid)?;
+  if !library::workspace_can_read(session.workspace(&wid)?) {
+    return Ok(BTreeMap::new());
+  }
   let bases = library::bases(session, state, config)?;
   let mut eligible = BTreeMap::new();
   for base in &bases {

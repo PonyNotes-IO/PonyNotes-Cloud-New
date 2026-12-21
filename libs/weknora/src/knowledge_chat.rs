@@ -96,10 +96,12 @@ pub async fn authorize(
      CROSS JOIN LATERAL (SELECT record->'knowledge_chat'->$3::text AS link) l
      JOIN af_workspace w ON w.workspace_id=$5 AND w.deleted_at IS NULL
      JOIN af_user u ON u.uid=(link->>'uid')::bigint
-     JOIN af_workspace_member wm ON wm.workspace_id=w.workspace_id AND wm.uid=u.uid
+     JOIN af_workspace_feature_roles wm ON wm.workspace_id=w.workspace_id AND wm.uid=u.uid AND wm.knowledge_role='admin'
      WHERE singleton AND link->>'token'=$4 AND COALESCE(record->>'deleted','false')!='true'
-       AND (($1='workspaces' AND w.owner_uid=u.uid) OR
-            ($1='bases' AND record->>'workspace_id'=w.workspace_id::text AND record->>'owner_uuid'=u.uuid::text))")
+       AND ($1='workspaces' OR record->>'workspace_id'=w.workspace_id::text)
+       AND (COALESCE(record->>'visibility','shared')='shared'
+         OR ($1='workspaces' AND w.owner_uid=u.uid)
+         OR ($1='bases' AND record->>'owner_uuid'=u.uuid::text))")
     .bind(group).bind(base.to_string()).bind(alias).bind(bearer).bind(workspace).fetch_optional(pool).await?;
   row.ok_or_else(|| anyhow!(Rejected(403)))
 }

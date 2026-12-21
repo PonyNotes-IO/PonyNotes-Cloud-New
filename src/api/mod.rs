@@ -4,6 +4,7 @@ pub mod agent;
 pub mod billing;
 pub mod chat;
 pub mod data_import;
+pub mod feature_roles;
 pub mod file_storage;
 pub mod guest;
 pub mod history;

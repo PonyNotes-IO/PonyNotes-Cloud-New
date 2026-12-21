@@ -148,7 +148,7 @@ impl Session {
     user_id: i64,
     token: &str,
   ) -> Result<Self> {
-    let workspaces = client.cloud(token, "workspace?include_role=true").await?;
+    let workspaces = client.cloud(token, "feature-roles").await?;
     Ok(Self {
       uid,
       user_id,
@@ -182,19 +182,24 @@ impl Session {
       return None;
     }
     let visibility = record["visibility"].as_str().unwrap_or("shared");
-    let can_manage = if custom {
+    if !workspace_can_read(workspace) {
+      return None;
+    }
+    let owns_base = if custom {
       record["owner_uuid"] == self.uid.to_string()
     } else {
       workspace["owner_uid"].as_i64() == Some(self.user_id)
     };
-    if visibility != "shared" && !can_manage {
+    if visibility != "shared" && !owns_base {
       return None;
     }
+    let can_manage = workspace_can_write(workspace);
     Some(json!({"id":bid,"workspace_id":wid,
       "name":record.get("name").unwrap_or(&workspace["workspace_name"]),
       "icon":record["icon"],
       "type":record["type"].as_str().unwrap_or("document"),
-      "visibility":visibility,"can_manage":can_manage,"can_write":workspace_can_write(workspace),
+      "visibility":visibility,"can_manage":can_manage,"can_write":can_manage,
+      "can_change_visibility":can_manage && owns_base,
       "is_favorite":config["favorites"][self.uid.to_string()].as_array().is_some_and(|a| a.iter().any(|id| id == bid)),
       "ready":if custom {record["ready"] == true} else {state["workspaces"][wid]["ready"] == true}}))
   }
@@ -211,13 +216,63 @@ impl Session {
       .ok_or_else(|| anyhow!(Rejected(403)))
   }
 
+  pub fn authorize_knowledge(&self, workspace: Uuid, action: &str) -> Result<()> {
+    let workspace = self.workspace(&workspace.to_string())?;
+    // New actions require administration until explicitly classified as safe for readers.
+    let read = matches!(
+      action,
+      "bases"
+        | "favorite"
+        | "documents"
+        | "document"
+        | "graph_search"
+        | "wiki"
+        | "wiki_graph"
+        | "wiki_page"
+        | "wiki_history"
+        | "wiki_revision"
+        | "gallery"
+        | "gallery_image"
+        | "search"
+        | "faq_read"
+        | "base_activity"
+        | "sources"
+        | "models"
+        | "model_providers"
+        | "folder_imports"
+    );
+    require(
+      workspace_can_write(workspace) || (read && workspace["knowledge_role"] == "member"),
+      403,
+    )
+  }
+
+  pub(crate) async fn visible_note_ids(
+    &self,
+    client: &Client,
+    token: &str,
+    wid: &str,
+  ) -> Result<HashSet<String>> {
+    if self.workspace(wid)?["note_guest"] == true {
+      return Ok(HashSet::new());
+    }
+    visible_views(client, token, wid).await
+  }
+
   pub(crate) fn can_write(&self, wid: &str) -> Result<()> {
     require(workspace_can_write(self.workspace(wid)?), 403)
   }
 }
 
+pub(crate) fn workspace_can_read(workspace: &Value) -> bool {
+  matches!(
+    workspace["knowledge_role"].as_str(),
+    Some("member" | "admin")
+  )
+}
+
 fn workspace_can_write(workspace: &Value) -> bool {
-  matches!(workspace["role"].as_str(), Some("Owner" | "Member"))
+  workspace["knowledge_role"] == "admin"
 }
 
 pub(crate) async fn load(connection: &mut PgConnection, locked: bool) -> Result<(Value, Value)> {
@@ -350,7 +405,7 @@ pub async fn execute(
     let (state, mut config) = load(&mut transaction, true).await?;
     let info = session.accessible(&wid, &bid, &config, &state)?;
     if action == "visibility" {
-      require(info["can_manage"] == true, 403)?;
+      require(info["can_change_visibility"] == true, 403)?;
       require(
         matches!(payload["visibility"].as_str(), Some("private" | "shared")),
         400,
@@ -902,7 +957,7 @@ pub async fn download_document(
   require(mapping["ready"] == true, 503)?;
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
-  let visible = visible_views(client, token, &wid).await?;
+  let visible = session.visible_note_ids(client, token, &wid).await?;
   let response = client
     .weknora(key, &format!("knowledge/{id}"), Method::GET, None)
     .await?;
@@ -1099,7 +1154,7 @@ pub(crate) async fn read(
       .collect::<Vec<_>>();
     return Ok(json!({"sources":sources,"status":"ready"}));
   }
-  let visible = visible_views(client, token, &wid).await?;
+  let visible = session.visible_note_ids(client, token, &wid).await?;
   let uid = session.uid.to_string();
   if action == "gallery" {
     return crate::gallery::list(client, key, kb, &wid, &uid, &visible, payload).await;

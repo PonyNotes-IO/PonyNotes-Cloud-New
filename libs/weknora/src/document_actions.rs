@@ -1,5 +1,5 @@
 use crate::library::{
-  base_id, bases, entry_source, load, read_base, require, save, uuid, visible_views, Rejected,
+  base_id, bases, entry_source, load, read_base, require, save, uuid, Rejected,
   Session,
 };
 use crate::{optional_array, text, Client};
@@ -51,7 +51,7 @@ pub(super) async fn manage(
   }
   require(matches!(op, "move" | "delete" | "rebuild"), 400)?;
   let ids = document_ids(payload)?;
-  let visible = visible_views(client, token, &wid).await?;
+  let visible = session.visible_note_ids(client, token, &wid).await?;
   let entries = client.knowledge_batch(key, &ids, Some(kb)).await?;
   let uid = session.uid.to_string();
   let allowed: HashSet<_> = entries

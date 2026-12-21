@@ -1,7 +1,7 @@
 use super::{
   add_editor_settings, add_execution_settings, missing, owner_token, require_editor,
   settings_patch, settings_response, unavailable, upstream, validate_settings,
-  validate_skill_settings, workspace_user, Settings,
+  validate_skill_settings, Settings,
 };
 use crate::state::AppState;
 use actix_web::{error, web, HttpResponse};
@@ -204,7 +204,7 @@ pub(in crate::api::agent) async fn effective(
   };
   apply(&mut preset, patch.clone())?;
   let mut resolved = profile(&preset, Some(&patch), force_shared)?;
-  resolved["can_edit"] = json!(owner.is_some());
+  resolved["is_creator"] = json!(owner.is_some());
   Ok((resolved, preset, true))
 }
 
@@ -216,8 +216,7 @@ pub(super) async fn settings(
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = path.into_inner();
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   let selection = selection(id)?;
   let shared = query.shared();
   let row = read(
@@ -259,8 +258,7 @@ pub(super) async fn save(
   body: web::Json<Settings>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = path.into_inner();
-  let uid = workspace_user(&auth, workspace, &state).await?;
-  require_editor(&state, uid, workspace).await?;
+  let uid = require_editor(&auth, workspace, &state).await?;
   validate_settings(&body)?;
   if body.folder_id.is_some() {
     return Err(error::ErrorBadRequest("内置智能体设置按工作空间保存"));

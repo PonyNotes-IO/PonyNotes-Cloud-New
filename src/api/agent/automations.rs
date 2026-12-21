@@ -406,7 +406,7 @@ pub(super) async fn list_personal(
   let workspaces: WorkspacesByAutomation = sqlx::query_as::<_, (String, Uuid, Option<String>)>(
     "SELECT a.automation_id, a.workspace_id, w.workspace_name
      FROM af_agent_automations a
-     JOIN af_workspace_member m ON m.uid = a.uid AND m.workspace_id = a.workspace_id
+     JOIN af_workspace_feature_roles m ON m.uid = a.uid AND m.workspace_id = a.workspace_id AND m.agent_role <> 'none'
      JOIN af_workspace w ON w.workspace_id = m.workspace_id AND w.deleted_at IS NULL
      WHERE a.uid = $1",
   )

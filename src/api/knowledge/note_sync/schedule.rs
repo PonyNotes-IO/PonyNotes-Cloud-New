@@ -73,8 +73,9 @@ async fn process_due(state: &AppState, client: &Client) -> Result<()> {
   // Atomically claim a small batch so multiple Cloud replicas cannot queue it twice.
   let due = sqlx::query_as::<_, (Uuid, i64, Uuid, Option<Uuid>)>(
     "WITH due AS (
-      SELECT workspace_id, uid, source_id FROM af_weknora_note_sync_schedule
-      WHERE due_at <= now() ORDER BY due_at LIMIT 8 FOR UPDATE SKIP LOCKED
+      SELECT workspace_id, uid, source_id FROM af_weknora_note_sync_schedule s
+      JOIN af_workspace_feature_roles r USING (workspace_id,uid)
+      WHERE r.knowledge_role='admin' AND due_at <= now() ORDER BY due_at LIMIT 8 FOR UPDATE OF s SKIP LOCKED
     ) UPDATE af_weknora_note_sync_schedule s SET due_at=now()+make_interval(mins => s.interval_minutes)
       FROM due JOIN af_user u ON u.uid=due.uid
       WHERE (s.workspace_id,s.uid,s.source_id)=(due.workspace_id,due.uid,due.source_id)

@@ -208,7 +208,7 @@ async fn list(
   query: web::Query<ListQuery>,
 ) -> actix_web::Result<HttpResponse> {
   let workspace = *path;
-  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let uid = super::conversations::workspace_member(&auth, workspace, &state).await?;
   let can_share = is_workspace_owner(&state, workspace, uid).await?;
   let rows = sqlx::query(&format!("SELECT m.id,m.workspace_id,m.creator_uid,m.config,u.name AS creator_name,COALESCE(m.share_with_workspace AND m.creator_uid=w.owner_uid AND w.deleted_at IS NULL,FALSE) AS shared FROM af_agent_custom_models m JOIN af_user u ON u.uid=m.creator_uid LEFT JOIN af_workspace w ON w.workspace_id=m.workspace_id WHERE {} ORDER BY m.created_at,m.id",model_scope()))
     .bind(workspace).bind(uid).bind(query.personal).fetch_all(&state.pg_pool).await.map_err(unavailable)?;
@@ -248,7 +248,7 @@ async fn create(
   input: web::Json<Value>,
 ) -> actix_web::Result<HttpResponse> {
   let workspace = *path;
-  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let uid = super::conversations::workspace_member(&auth, workspace, &state).await?;
   let shared = share_setting(&input)?.unwrap_or(false);
   if shared && !is_workspace_owner(&state, workspace, uid).await? {
     return Err(error::ErrorForbidden("只有工作区主人可以共享模型"));
@@ -272,7 +272,7 @@ async fn update(
   input: web::Json<Value>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let uid = super::conversations::workspace_member(&auth, workspace, &state).await?;
   let shared = share_setting(&input)?;
   if shared == Some(true) && !is_workspace_owner(&state, workspace, uid).await? {
     return Err(error::ErrorForbidden("只有工作区主人可以共享模型"));
@@ -314,7 +314,7 @@ async fn delete(
   state: web::Data<AppState>,
 ) -> actix_web::Result<HttpResponse> {
   let (workspace, id) = *path;
-  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let uid = super::conversations::workspace_member(&auth, workspace, &state).await?;
   let result = sqlx::query("DELETE FROM af_agent_custom_models WHERE creator_uid=$1 AND id=$2")
     .bind(uid)
     .bind(id)
@@ -337,7 +337,7 @@ async fn test_connection(
     return Err(error::ErrorServiceUnavailable("模型测试服务未启用"));
   }
   let (workspace, id) = path.into_inner();
-  let uid = super::conversations::workspace_user(&auth, workspace, &state).await?;
+  let uid = super::conversations::workspace_member(&auth, workspace, &state).await?;
   let (model, key) = resolve(&state, uid, workspace, id, true).await?;
   let available = client.test_shared_chat(&model, &key).await.map_err(|err| {
     if ponynotes_weknora::library::status(&err) == 400 {
