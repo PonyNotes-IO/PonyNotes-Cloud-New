@@ -3,7 +3,7 @@ use super::conversations::{unavailable, Document};
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use access_control::act::Action;
 use actix_web::{error, web, HttpRequest, HttpResponse};
-use ponynotes_weknora::{agent_library, library, Client};
+use ponynotes_weknora::{agent::NoteTools, agent_library, library, Client};
 use redis::AsyncCommands;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -71,7 +71,7 @@ pub(super) async fn bind_library(
   sources: &BTreeMap<String, Value>,
   bases: &agent_library::BaseGrant,
   rerank_model_id: Option<Uuid>,
-) -> actix_web::Result<()> {
+) -> actix_web::Result<NoteTools> {
   let mut value = record(state, token).await?;
   value["library_access"] = json!({
     "uuid": auth.uuid()?,
@@ -86,7 +86,7 @@ pub(super) async fn bind_library(
     .set_ex(token_key(token), value.to_string(), 86400)
     .await
     .map_err(unavailable)?;
-  Ok(())
+  Ok(NoteTools::registered(&value["tools"]))
 }
 
 #[derive(Deserialize)]
