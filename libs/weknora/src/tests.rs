@@ -6,6 +6,32 @@ use std::net::TcpListener;
 use std::thread;
 
 #[tokio::test]
+async fn starter_questions_stay_inside_the_granted_documents_and_bases() {
+  let allowed = Uuid::new_v4().to_string();
+  let sibling = Uuid::new_v4();
+  let base = Uuid::new_v4();
+  let other = Uuid::new_v4();
+  let sources = std::collections::BTreeMap::from([
+    (allowed.clone(), json!({"native_base_id":base})),
+  ]);
+  let (client, task) = mock(vec![(
+    format!("GET /api/v1/agents/builtin-smart-reasoning/suggested-questions?limit=6&knowledge_ids={allowed} "),
+    200,
+    json!({"data":{"questions":[
+      {"question":"Sibling question","source":"document","knowledge_id":sibling,"knowledge_base_id":base},
+      {"question":"Moved document","source":"document","knowledge_id":allowed,"knowledge_base_id":other},
+      {"question":"Allowed question","source":"faq","knowledge_id":allowed,"knowledge_base_id":base}
+    ]}}),
+  )]);
+  let suggestions = agent_library::sample_starter_questions(&client, "key", &sources, true, 6)
+    .await
+    .unwrap();
+  assert_eq!(suggestions.len(), 1);
+  assert_eq!(suggestions[0]["question"], "Allowed question");
+  task.join().unwrap();
+}
+
+#[tokio::test]
 async fn ask_ai_lists_all_accessible_business_bases_and_maps_each_workspace() {
   let uid = Uuid::new_v4();
   let wid = Uuid::new_v4();

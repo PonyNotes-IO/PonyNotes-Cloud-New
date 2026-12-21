@@ -134,6 +134,67 @@ pub async fn extend_catalog(
   Ok(())
 }
 
+/// Use WeKnora's native FAQ/document sampler, never its default tenant-wide scope.
+pub async fn suggested_questions(
+  pool: &PgPool,
+  client: &Client,
+  sources: &BTreeMap<String, Value>,
+  smart: bool,
+  limit: usize,
+) -> Result<Vec<Value>> {
+  if sources.is_empty() {
+    return Ok(Vec::new());
+  }
+  let (state, _) = library::load(&mut *pool.acquire().await?, false).await?;
+  let key = text(&state["service"], "api_key")?;
+  sample_starter_questions(client, key, sources, smart, limit).await
+}
+
+pub(crate) async fn sample_starter_questions(
+  client: &Client,
+  key: &str,
+  sources: &BTreeMap<String, Value>,
+  smart: bool,
+  limit: usize,
+) -> Result<Vec<Value>> {
+  let agent = if smart {
+    "builtin-smart-reasoning"
+  } else {
+    "builtin-quick-answer"
+  };
+  let ids: Vec<_> = sources.keys().map(String::as_str).collect();
+  let mut result = Vec::new();
+  // WeKnora checks at most 50 documents and unions base and document filters.
+  // Recheck every result, including if deleted documents made it fall back upstream.
+  for batch in ids.chunks(50) {
+    let mut response = client
+      .weknora(
+        key,
+        &format!(
+          "agents/{agent}/suggested-questions?limit={limit}&knowledge_ids={}",
+          batch.join(","),
+        ),
+        Method::GET,
+        None,
+      )
+      .await?;
+    match response["data"]["questions"].take() {
+      Value::Null => (),
+      Value::Array(items) => result.extend(items.into_iter().filter(|item| {
+        matches!(item["source"].as_str(), Some("faq" | "document"))
+          && item["knowledge_id"].as_str().is_some_and(|id| {
+            batch.binary_search(&id).is_ok()
+              && item["knowledge_base_id"].as_str().is_some_and(|base| {
+                sources[id]["native_base_id"] == base
+              })
+          })
+      })),
+      _ => return Err(anyhow!("invalid suggested questions response")),
+    }
+  }
+  Ok(result)
+}
+
 pub(crate) async fn catalog_with_state(
   client: &Client,
   session: &library::Session,

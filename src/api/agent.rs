@@ -205,6 +205,11 @@ pub fn agent_scope() -> Scope {
       "/conversations/{workspace_id}/agents",
       web::get().to(conversations::agent_catalog),
     )
+    .service(
+      web::resource("/conversations/{workspace_id}/suggested-questions")
+        .app_data(web::JsonConfig::default().limit(16 * 1024))
+        .route(web::post().to(conversations::starter_questions)),
+    )
     .route(
       "/conversations/{workspace_id}/references",
       web::get().to(conversations::reference_catalog),

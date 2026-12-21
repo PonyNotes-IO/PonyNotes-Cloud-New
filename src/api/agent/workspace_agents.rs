@@ -112,24 +112,6 @@ fn add_execution_settings(profile: &mut Value, config: &Value) {
   profile["supported_file_types"] = config["supported_file_types"]
     .as_array()
     .map_or(json!([]), |types| json!(types));
-  if let Some(starters) = config["question_suggestions"]["starters"].as_object() {
-    let count = starters
-      .get("count")
-      .and_then(Value::as_u64)
-      .unwrap_or(6)
-      .min(8);
-    let enabled = starters.get("enabled") == Some(&Value::Bool(true));
-    let curated = starters.get("mode").and_then(Value::as_str) != Some("knowledge");
-    profile["starter_prompts"] = json!(starters
-      .get("items")
-      .and_then(Value::as_array)
-      .into_iter()
-      .flatten()
-      .filter_map(Value::as_str)
-      .filter(|item| enabled && curated && !item.trim().is_empty())
-      .take(count as usize)
-      .collect::<Vec<_>>());
-  }
 }
 
 fn missing() -> actix_web::Error {

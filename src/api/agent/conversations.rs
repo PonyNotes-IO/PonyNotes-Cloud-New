@@ -3,6 +3,8 @@ use super::issue_session_token;
 use super::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS};
 mod artifacts;
 mod plain;
+mod starters;
+pub(super) use starters::list as starter_questions;
 use crate::{api::feature_roles::Role, biz::authentication::jwt::Authorization, state::AppState};
 use access_control::act::Action;
 use actix_web::{error, web, FromRequest, HttpRequest, HttpResponse, Scope};
@@ -287,8 +289,8 @@ const KNOWLEDGE_DENIED: &str = "没有协作知识库权限，请取消选中协
 
 #[derive(Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub(super) struct ResourceAccess {
-  shared_agents: bool,
-  shared_knowledge: bool,
+  pub(super) shared_agents: bool,
+  pub(super) shared_knowledge: bool,
 }
 
 // Legacy records contain only the selected ID. Workspace profiles also save
@@ -378,8 +380,7 @@ fn shared_knowledge_selected(
       .into_iter()
       .flatten()
       .flat_map(|step| step["tool_calls"].as_array().into_iter().flatten())
-      .any(plain::knowledge_tool)
-}
+      .any(plain::knowledge_tool)}
 
 impl ResourceAccess {
   fn check_request(self, payload: &Send, scoped: bool) -> actix_web::Result<bool> {
@@ -1842,13 +1843,24 @@ fn default_mode() -> String {
   "smart-reasoning".into()
 }
 
+fn valid_references(references: &[Reference]) -> bool {
+  references.len() <= 20
+    && references.iter().all(Reference::valid)
+    && references
+      .iter()
+      .map(|r| (&r.kind, &r.id))
+      .collect::<HashSet<_>>()
+      .len()
+      == references.len()
+}
+
 fn validate(payload: &Send) -> actix_web::Result<()> {
   if payload.query.trim().is_empty()
     || payload.query.chars().count() > 100_000
     || payload.model.model_name.trim().is_empty()
     || payload.model.model_name.len() > 256
     || payload.images.len() + payload.attachments.len() > 4
-    || payload.references.len() > 20
+    || !valid_references(&payload.references)
     || payload.note_context.len() > 6
     || ![
       "",
@@ -1870,14 +1882,6 @@ fn validate(payload: &Send) -> actix_web::Result<()> {
       .map(|note| note.content.chars().count())
       .sum::<usize>()
       > 24000
-    || payload.references.iter().any(|r| !r.valid())
-    || payload
-      .references
-      .iter()
-      .map(|r| (&r.kind, &r.id))
-      .collect::<HashSet<_>>()
-      .len()
-      != payload.references.len()
     || !matches!(payload.mode.as_str(), "smart-reasoning" | "quick-answer")
     || payload
       .agent
@@ -2005,6 +2009,77 @@ fn workspace_agent_id(selection: &Selection) -> Option<Uuid> {
   Uuid::parse_str(selection.id.strip_prefix("workspace-")?).ok()
 }
 
+struct AgentLookup<'a> {
+  uid: i64,
+  workspace: Uuid,
+  allow_private: bool,
+  /// 当前对话是协作对话；协作对话中不能改用他人的私有智能体。
+  in_shared: bool,
+  external: bool,
+  token: &'a str,
+}
+
+async fn resolve_agent(
+  state: &AppState,
+  client: &Client,
+  lookup: AgentLookup<'_>,
+  selection: &Selection,
+  builtin_scope: Option<ConversationVisibility>,
+) -> actix_web::Result<(Value, Value, bool)> {
+  if let Some(id) = workspace_agent_id(selection) {
+    let (profile, preset) = super::workspace_agents::resolve(
+      state,
+      client,
+      lookup.uid,
+      lookup.workspace,
+      id,
+      lookup.allow_private,
+    )
+    .await?;
+    return Ok((profile, preset, true));
+  }
+  let shared_agent = selection.source_tenant_id.is_some();
+  if lookup.in_shared && !shared_agent && Uuid::parse_str(&selection.id).is_ok() {
+    return Err(error::ErrorForbidden("请在私有对话中使用私有智能体"));
+  }
+  if lookup.external && (shared_agent || !selection.id.starts_with("builtin-")) {
+    return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
+  }
+  if let Ok(id) = Uuid::parse_str(&selection.id) {
+    let mapped: bool = sqlx::query_scalar(
+      "SELECT EXISTS (SELECT 1 FROM af_workspace_agent WHERE weknora_agent_id=$1 OR service_agent_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&state.pg_pool)
+    .await
+    .map_err(unavailable)?;
+    if mapped {
+      return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
+    }
+  }
+  let preset = client
+    .selected_agent(lookup.token, selection)
+    .await
+    .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
+  if !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id {
+    let force_shared = builtin_scope == Some(ConversationVisibility::Shared);
+    super::workspace_agents::builtin::effective(
+      state,
+      lookup.workspace,
+      (lookup.allow_private && !force_shared).then_some(lookup.uid),
+      force_shared,
+      preset,
+    )
+    .await
+  } else {
+    Ok((
+      agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?,
+      preset,
+      false,
+    ))
+  }
+}
+
 async fn send(
   auth: Authorization,
   path: Document,
@@ -2030,58 +2105,21 @@ async fn send(
   let shared_agent = selection.source_tenant_id.is_some();
   validate_model_scope(&ctx, &payload.model, shared_agent)?;
   let mapped_id = workspace_agent_id(&selection);
-  let (selected_agent, mut preset, managed_settings) = if let Some(id) = mapped_id {
-    let (profile, preset) = super::workspace_agents::resolve(
-      &state,
-      &client,
-      ctx.uid,
-      ctx.workspace,
-      id,
-      ctx.independent && !ctx.shared,
-    )
-    .await?;
-    (profile, preset, true)
-  } else {
-    if ctx.shared && !shared_agent && Uuid::parse_str(&selection.id).is_ok() {
-      return Err(error::ErrorForbidden("请在私有对话中使用私有智能体"));
-    }
-    if ctx.external && (shared_agent || !selection.id.starts_with("builtin-")) {
-      return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
-    }
-    if let Ok(id) = Uuid::parse_str(&selection.id) {
-      let mapped: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM af_workspace_agent WHERE weknora_agent_id=$1 OR service_agent_id=$1)",
-      )
-      .bind(id)
-      .fetch_one(&state.pg_pool)
-      .await
-      .map_err(unavailable)?;
-      if mapped {
-        return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
-      }
-    }
-    let preset = client
-      .selected_agent(&ctx.scope.token, &selection)
-      .await
-      .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
-    if !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id {
-      let force_shared = builtin_scope == Some(ConversationVisibility::Shared);
-      super::workspace_agents::builtin::effective(
-        &state,
-        ctx.workspace,
-        (ctx.independent && !ctx.shared && !force_shared).then_some(ctx.uid),
-        force_shared,
-        preset,
-      )
-      .await?
-    } else {
-      (
-        agent_metadata(&preset, selection.source_tenant_id).map_err(unavailable)?,
-        preset,
-        false,
-      )
-    }
-  };
+  let (selected_agent, mut preset, managed_settings) = resolve_agent(
+    &state,
+    &client,
+    AgentLookup {
+      uid: ctx.uid,
+      workspace: ctx.workspace,
+      allow_private: ctx.independent && !ctx.shared,
+      in_shared: ctx.shared,
+      external: ctx.external,
+      token: &ctx.scope.token,
+    },
+    &selection,
+    builtin_scope,
+  )
+  .await?;
   let own_engine = !ctx.shared
     && selected_agent["is_creator"] == true
     && (mapped_id.is_none() || preset["tenant_id"] == ctx.runtime_tenant);
