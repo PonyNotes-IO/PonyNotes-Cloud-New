@@ -55,9 +55,9 @@ pub(in crate::api::agent) async fn list(
     ),
     None => None,
   };
-  let roles = resource_access(&state.pg_pool, uid, workspace).await?;
-  let agent_role = roles.agent;
-  let can_use_knowledge = roles.knowledge;
+  resource_access(&state.pg_pool, uid, workspace)
+    .await?
+    .check_agent_share(&agent)?;
   let shared = access.is_some_and(|access| access.shared);
   let account = conversation_account(&auth, &state, access).await?;
   let token = client.agent_login(&account).await.map_err(unavailable)?;
@@ -68,8 +68,8 @@ pub(in crate::api::agent) async fn list(
       uid,
       workspace,
       allow_private: !shared,
+      in_shared: shared,
       external: account["service"] == true,
-      agent_role,
       token: &token,
     },
     &agent,
@@ -109,7 +109,6 @@ pub(in crate::api::agent) async fn list(
     && mode != "curated"
     && agent.source_tenant_id.is_none()
     && (explicit_scope || implicit_scope)
-    && can_use_knowledge
   {
     let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
       .await
@@ -212,7 +211,8 @@ fn with_reference(
     .find(|item| item["kind"] == kind && item["id"] == anchor)?;
   Some(json!({
     "question": question["question"], "source": question["source"],
-    "reference": {"kind":kind,"id":anchor,"name":reference["name"],"knowledge_ids":[id]}
+    "reference": {"kind":kind,"id":anchor,"name":reference["name"],
+      "visibility":reference["visibility"],"knowledge_ids":[id]}
   }))
 }
 
@@ -285,8 +285,8 @@ mod tests {
   fn starter_questions_carry_only_a_catalog_backed_reference() {
     let catalog = Catalog {
       items: vec![
-        json!({"kind":"base","id":"base","name":"FAQ"}),
-        json!({"kind":"file","id":"doc","name":"Document"}),
+        json!({"kind":"base","id":"base","name":"FAQ","visibility":"private"}),
+        json!({"kind":"file","id":"doc","name":"Document","visibility":"private"}),
       ],
       sources: BTreeMap::new(),
     };
@@ -302,10 +302,9 @@ mod tests {
       with_reference(&faq, &sources, &catalog, &[]).unwrap()["reference"]["kind"],
       "base"
     );
-    assert_eq!(
-      with_reference(&doc, &sources, &catalog, &[]).unwrap()["reference"]["id"],
-      "doc"
-    );
+    let document = with_reference(&doc, &sources, &catalog, &[]).unwrap();
+    assert_eq!(document["reference"]["id"], "doc");
+    assert_eq!(document["reference"]["visibility"], "private");
     let explicit = [Reference {
       kind: "base".into(),
       id: "base".into(),

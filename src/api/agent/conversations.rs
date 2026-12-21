@@ -380,18 +380,20 @@ fn shared_knowledge_selected(
       .into_iter()
       .flatten()
       .flat_map(|step| step["tool_calls"].as_array().into_iter().flatten())
-      .any(plain::knowledge_tool)}
+      .any(plain::knowledge_tool)
+}
 
 impl ResourceAccess {
   fn check_request(self, payload: &Send, scoped: bool) -> actix_web::Result<bool> {
-    let explicit = payload.agent.is_some() || scoped || payload.mode != "smart-reasoning";
-    // Workspace mappings and library references must be resolved in their
-    // authenticated catalogs. Neither a UUID nor a client flag proves visibility.
-    if payload
-      .agent
-      .as_ref()
-      .is_some_and(|a| a.source_tenant_id.is_some())
-    {
+    if let Some(agent) = &payload.agent {
+      self.check_agent_share(agent)?;
+    }
+    Ok(payload.agent.is_some() || scoped || payload.mode != "smart-reasoning")
+  }
+
+  fn check_agent_share(self, agent: &Selection) -> actix_web::Result<()> {
+    // Workspace mappings use their authenticated catalog instead.
+    if agent.source_tenant_id.is_some() {
       if !self.shared_agents {
         return Err(error::ErrorForbidden(AGENT_DENIED));
       }
@@ -400,7 +402,7 @@ impl ResourceAccess {
         return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
       }
     }
-    Ok(explicit)
+    Ok(())
   }
 
   fn filter_history(self, message: &mut Value, record: &Value, sources: &BTreeMap<String, Value>) {
