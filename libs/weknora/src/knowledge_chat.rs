@@ -96,12 +96,13 @@ pub async fn authorize(
      CROSS JOIN LATERAL (SELECT record->'knowledge_chat'->$3::text AS link) l
      JOIN af_workspace w ON w.workspace_id=$5 AND w.deleted_at IS NULL
      JOIN af_user u ON u.uid=(link->>'uid')::bigint
-     JOIN af_workspace_feature_roles wm ON wm.workspace_id=w.workspace_id AND wm.uid=u.uid AND wm.knowledge_role='admin'
+     JOIN af_workspace_feature_roles wm ON wm.workspace_id=w.workspace_id AND wm.uid=u.uid AND wm.knowledge_role IN ('none','member','admin')
      WHERE singleton AND link->>'token'=$4 AND COALESCE(record->>'deleted','false')!='true'
        AND ($1='workspaces' OR record->>'workspace_id'=w.workspace_id::text)
-       AND (COALESCE(record->>'visibility','shared')='shared'
-         OR ($1='workspaces' AND w.owner_uid=u.uid)
-         OR ($1='bases' AND record->>'owner_uuid'=u.uuid::text))")
+       AND ((COALESCE(record->>'visibility','shared')='shared' AND wm.knowledge_role='admin')
+         OR (record->>'visibility'='private' AND
+           (($1='workspaces' AND w.owner_uid=u.uid)
+           OR ($1='bases' AND record->>'owner_uuid'=u.uuid::text))))")
     .bind(group).bind(base.to_string()).bind(alias).bind(bearer).bind(workspace).fetch_optional(pool).await?;
   row.ok_or_else(|| anyhow!(Rejected(403)))
 }
@@ -121,7 +122,7 @@ mod tests {
     sqlx::raw_sql("CREATE TEMP TABLE af_workspace(workspace_id uuid,owner_uid bigint,deleted_at timestamptz);
       CREATE TEMP TABLE af_agent_custom_models(id uuid,workspace_id uuid,creator_uid bigint,config jsonb,share_with_workspace bool,created_at timestamptz);
       CREATE TEMP TABLE af_user(uid bigint,uuid uuid);
-      CREATE TEMP TABLE af_workspace_member(workspace_id uuid,uid bigint);
+      CREATE TEMP TABLE af_workspace_feature_roles(workspace_id uuid,uid bigint,knowledge_role text);
       CREATE TEMP TABLE af_weknora_sync_state(singleton bool,settings jsonb);").execute(&mut *db).await?;
     let wid = Uuid::new_v4();
     let own = Uuid::new_v4();
@@ -152,16 +153,22 @@ mod tests {
     );
     let links = json!({"agent:builtin":{"id":"native","uid":1,"token":"secret"}});
     assert_eq!(alias(&links, &json!("native")), Some("agent:builtin"));
+    let user = Uuid::new_v4();
     sqlx::query("INSERT INTO af_user VALUES(1,$1)")
-      .bind(Uuid::new_v4())
+      .bind(user)
       .execute(&mut *db)
       .await?;
-    sqlx::query("INSERT INTO af_workspace_member VALUES($1,1)")
+    sqlx::query("INSERT INTO af_workspace_feature_roles VALUES($1,1,'admin')")
       .bind(wid)
       .execute(&mut *db)
       .await?;
+    let base = Uuid::new_v4();
     sqlx::query("INSERT INTO af_weknora_sync_state VALUES(true,$1)")
-      .bind(json!({"workspaces":{wid.to_string():{"knowledge_chat":links}}}))
+      .bind(json!({
+        "workspaces":{wid.to_string():{"knowledge_chat":links}},
+        "bases":{base.to_string():{"workspace_id":wid,"owner_uuid":user,
+          "visibility":"private","knowledge_chat":links}}
+      }))
       .execute(&mut *db)
       .await?;
     drop(db);
@@ -177,6 +184,42 @@ mod tests {
         .await
         .is_err()
     );
+    sqlx::query("UPDATE af_workspace SET owner_uid=2")
+      .execute(&pool)
+      .await?;
+    assert!(authorize(&pool, wid, wid, "agent:builtin", "secret")
+      .await
+      .is_ok());
+    for role in ["member", "none"] {
+      sqlx::query("UPDATE af_workspace_feature_roles SET knowledge_role=$1")
+        .bind(role)
+        .execute(&pool)
+        .await?;
+      assert!(authorize(&pool, wid, wid, "agent:builtin", "secret")
+        .await
+        .is_err());
+      assert_eq!(
+        authorize(&pool, wid, base, "agent:builtin", "secret").await?,
+        (1, true)
+      );
+    }
+    sqlx::query("UPDATE af_user SET uuid=$1")
+      .bind(Uuid::new_v4())
+      .execute(&pool)
+      .await?;
+    assert!(authorize(&pool, wid, base, "agent:builtin", "secret")
+      .await
+      .is_err());
+    sqlx::query("UPDATE af_user SET uuid=$1")
+      .bind(user)
+      .execute(&pool)
+      .await?;
+    sqlx::query("DELETE FROM af_workspace_feature_roles")
+      .execute(&pool)
+      .await?;
+    assert!(authorize(&pool, wid, base, "agent:builtin", "secret")
+      .await
+      .is_err());
     Ok(())
   }
 }

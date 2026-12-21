@@ -142,7 +142,8 @@ pub(crate) async fn catalog_with_state(
   state: &Value,
   config: &Value,
 ) -> Result<Catalog> {
-  if !library::workspace_can_read(session.workspace(&wid.to_string())?) {
+  let workspace = session.workspace(&wid.to_string())?;
+  if !library::workspace_can_read(workspace) {
     return Ok(Catalog { items: vec![], sources: BTreeMap::new() });
   }
   let bases = library::bases(session, state, config)?;
@@ -150,7 +151,12 @@ pub(crate) async fn catalog_with_state(
     items: vec![],
     sources: BTreeMap::new(),
   };
+  let allow_shared = library::workspace_can_read_shared(workspace);
   for info in &bases {
+    // Cross-workspace picks must respect both the active and source workspace.
+    if !allow_shared && info["visibility"] != "private" {
+      continue;
+    }
     let bid = text(info, "id")?;
     let wid = text(info, "workspace_id")?;
     let (_, mapping) = library::read_base(session, wid, bid, state, config)?;
@@ -262,14 +268,19 @@ pub(crate) async fn history_sources_with_state(
   config: &Value,
 ) -> Result<BTreeMap<String, Value>> {
   let wid = wid.to_string();
-  if !library::workspace_can_read(session.workspace(&wid)?) {
+  let active = session.workspace(&wid)?;
+  if !library::workspace_can_read(active) {
     return Ok(BTreeMap::new());
   }
+  let allow_shared = library::workspace_can_read_shared(active);
   let bases = library::bases(session, state, config)?;
   let mut eligible = BTreeMap::new();
   for base in &bases {
     let workspace = text(base, "workspace_id")?;
-    if base["ready"] != true || (shared && (workspace != wid || base["visibility"] != "shared")) {
+    if base["ready"] != true
+      || (!allow_shared && base["visibility"] != "private")
+      || (shared && (workspace != wid || base["visibility"] != "shared"))
+    {
       continue;
     }
     let bid = text(base, "id")?;
@@ -318,6 +329,7 @@ pub(crate) async fn history_sources_with_state(
       source["id"] = json!(id);
       source["is_note"] = json!(false);
       source["status"] = entry["parse_status"].clone();
+      source["library_visibility"] = base["visibility"].clone();
       ensure!(
         sources
           .insert(id.to_owned(), library_source(source, id, workspace, bid))

@@ -20,11 +20,11 @@ pub(super) async fn manage(
 ) -> Result<Value> {
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
-  session.can_write(&wid)?;
   let op = payload["operation"].as_str().unwrap_or("");
   let mut tx = pool.begin().await?;
   let (state, mut config) = load(&mut tx, matches!(op, "delete" | "move")).await?;
-  let (_, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  let (info, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  require(info["can_write"] == true, 403)?;
   require(mapping["ready"] == true, 503)?;
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
@@ -40,7 +40,11 @@ pub(super) async fn manage(
     let native = optional_array(&response["data"])?;
     let mut targets = Vec::new();
     for base in bases(session, &state, &config)? {
-      if base["workspace_id"] == wid && base["ready"] == true && base["id"] != bid {
+      if base["workspace_id"] == wid
+        && base["can_write"] == true
+        && base["ready"] == true
+        && base["id"] != bid
+      {
         let (_, dest) = read_base(session, &wid, text(&base, "id")?, &state, &config)?;
         if native.iter().any(|v| v["id"] == dest["id"]) {
           targets.push(base);
@@ -62,7 +66,8 @@ pub(super) async fn manage(
   require(ids.iter().all(|id| allowed.contains(id)), 403)?;
   let (path, body) = if op == "move" {
     let target = uuid(payload, "target_base_id")?.to_string();
-    let (_, dest) = read_base(session, &wid, &target, &state, &config)?;
+    let (target_info, dest) = read_base(session, &wid, &target, &state, &config)?;
+    require(target_info["can_write"] == true, 403)?;
     require(
       target != bid && dest["ready"] == true && dest["id"] != kb,
       400,

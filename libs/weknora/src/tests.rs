@@ -812,7 +812,9 @@ async fn save_answer_publishes_markdown_only_to_an_owned_library() {
     200,
     json!({"success":true,"data":{"id":entry,"knowledge_base_id":engine}}),
   )]);
-  session.workspaces[0]["role"] = json!("Guest");
+  session.workspaces[0]["knowledge_role"] = json!("member");
+  let mut shared = config.clone();
+  shared["bases"][base.to_string()]["visibility"] = json!("shared");
   let error = library::read(
     &client,
     &session,
@@ -820,12 +822,12 @@ async fn save_answer_publishes_markdown_only_to_an_owned_library() {
     "save_answer",
     &payload,
     &state,
-    &config,
+    &shared,
   )
   .await
   .unwrap_err();
   assert_eq!(library::status(&error), 403);
-  session.workspaces[0]["role"] = json!("Member");
+  session.workspaces[0]["knowledge_role"] = json!("none");
   let saved = library::read(
     &client,
     &session,
@@ -2510,7 +2512,7 @@ async fn native_library_permissions_import_and_connector_redaction() {
     uid,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Member"}),
+      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Member","knowledge_role":"admin"}),
     ],
   };
   let mut config = json!({"bases":{bid.to_string():{"id":bid,"workspace_id":wid,"name":"神","owner_uuid":uid,"visibility":"private","ready":true}},"workspaces":{wid.to_string():{"visibility":"private"}}});
@@ -2532,7 +2534,8 @@ async fn native_library_permissions_import_and_connector_redaction() {
   assert_eq!(list["bases"][0]["can_manage"], true);
   assert!(!list.to_string().contains("server-secret"));
   let payload = json!({"workspace_id":wid,"base_id":bid,"url":" https://example.test/article ","chunk_size":800,"chunk_overlap":100,"strategy":"heading","kb_id":"forged","user_id":"forged"});
-  session.workspaces[0]["role"] = json!("Guest");
+  session.workspaces[0]["knowledge_role"] = json!("member");
+  config["bases"][bid.to_string()]["visibility"] = json!("shared");
   assert_eq!(
     library::status(
       &read(
@@ -2549,7 +2552,8 @@ async fn native_library_permissions_import_and_connector_redaction() {
     ),
     403
   );
-  session.workspaces[0]["role"] = json!("Member");
+  session.workspaces[0]["knowledge_role"] = json!("admin");
+  config["bases"][bid.to_string()]["visibility"] = json!("private");
   config["bases"][bid.to_string()]["owner_uuid"] = json!(Uuid::new_v4());
   assert_eq!(
     library::status(
@@ -2623,6 +2627,7 @@ async fn native_library_permissions_import_and_connector_redaction() {
       ],"total":3}),
     ),
   ]);
+  session.workspaces[0]["knowledge_role"] = json!("none");
   config["bases"][bid.to_string()]["owner_uuid"] = json!(uid);
   let options = read(
     &client,
@@ -2931,7 +2936,7 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
     uid,
     user_id: 1,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Owner"}),
+      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Owner","knowledge_role":"admin"}),
     ],
   };
   let payload =
@@ -2976,12 +2981,45 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
   let (client, task) = mock(vec![]);
   let favorite = json!({"workspace_id":wid,"base_id":bid,"is_favorite":true});
   let visibility = json!({"workspace_id":wid,"base_id":bid,"visibility":"shared"});
+  let private_only = library::Session {
+    uid,
+    user_id: 1,
+    workspaces: vec![json!({"knowledge_role":"none","workspace_id":wid,"owner_uid":2})],
+  };
+  // A role change affects the next request even for the creator. The server
+  // uses the saved visibility, ignoring a forged private flag on shared bases.
+  let mut shared_create = payload.clone();
+  shared_create["visibility"] = json!("shared");
+  shared_create["request_id"] = json!(Uuid::new_v4());
+  for (action, body) in [("visibility", &visibility), ("create", &shared_create)] {
+    let error = library::execute(&pool, &client, &private_only, "t", action, body)
+      .await
+      .unwrap_err();
+    assert_eq!(library::status(&error), 403);
+  }
+  let private_list = library::execute(&pool, &client, &private_only, "t", "bases", &json!({}))
+    .await
+    .unwrap();
+  assert_eq!(private_list["private_count"], 1);
+  assert_eq!(private_list["shared_count"], 0);
+  assert_eq!(private_list["bases"][0]["can_manage"], true);
+  assert_eq!(private_list["bases"][0]["can_change_visibility"], false);
+  library::execute(&pool, &client, &private_only, "t", "favorite", &favorite)
+    .await
+    .unwrap();
   let (fav, vis) = tokio::join!(
     library::execute(&pool, &client, &session, "t", "favorite", &favorite),
     library::execute(&pool, &client, &session, "t", "visibility", &visibility)
   );
   fav.unwrap();
   vis.unwrap();
+  let forged = json!({"workspace_id":wid,"base_id":bid,"visibility":"private","owner_uuid":uid});
+  for action in ["documents", "rename", "delete", "faq_read", "save_base_settings"] {
+    let error = library::execute(&pool, &client, &private_only, "t", action, &forged)
+      .await
+      .unwrap_err();
+    assert_eq!(library::status(&error), 403);
+  }
   // Worker writes cannot clobber independently locked library settings.
   sync::persist(
     &mut pool.acquire().await.unwrap(),
@@ -3050,7 +3088,7 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
     uid: member,
     user_id: 2,
     workspaces: vec![
-      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Member"}),
+      json!({"workspace_id":wid,"workspace_name":"空间","owner_uid":1,"role":"Member","knowledge_role":"member"}),
     ],
   };
   for (action, payload) in [
@@ -3526,4 +3564,91 @@ fn model_delete_rejects_other_workspaces_builtins_and_bound_models() {
   let mut builtin = model;
   builtin["is_builtin"] = json!(true);
   assert!(crate::models::validate_delete(&[builtin], &wid, "model-id", &json!({})).is_err());
+}
+
+#[test]
+fn knowledge_grants_are_independent_of_notes_and_preserve_private_visibility() {
+  let uid = Uuid::new_v4();
+  let wid = Uuid::new_v4();
+  let other = Uuid::new_v4();
+  let owned = Uuid::new_v4().to_string();
+  let hidden = Uuid::new_v4().to_string();
+  let shared = Uuid::new_v4().to_string();
+  let config = json!({"bases":{
+    (&owned):{"owner_uuid":uid,"visibility":"private","workspace_id":wid},
+    (&hidden):{"owner_uuid":Uuid::new_v4(),"visibility":"private","workspace_id":wid},
+    (&shared):{"owner_uuid":Uuid::new_v4(),"visibility":"shared","workspace_id":wid}
+  }});
+  for role in ["none", "member", "admin", "unknown"] {
+    let session = library::Session {
+      uid,
+      user_id: 5,
+      workspaces: vec![
+        json!({"workspace_id":wid,"knowledge_role":role,"role":"Owner"}),
+        json!({"workspace_id":other,"knowledge_role":"none"}),
+      ],
+    };
+    let valid = matches!(role, "none" | "member" | "admin");
+    let can_share = matches!(role, "member" | "admin");
+    let admin = role == "admin";
+    let all = library::bases(&session, &json!({}), &config).unwrap();
+    assert_eq!(all.len(), usize::from(valid) + 2 * usize::from(can_share));
+    for base in &all {
+      let can_edit = admin || base["id"] == owned;
+      assert_eq!(base["can_write"], can_edit);
+      assert_eq!(base["can_manage"], can_edit);
+      assert_eq!(base["can_change_visibility"], admin && base["id"] == owned);
+    }
+    for (bid, allowed) in [(&owned, valid), (&shared, can_share), (&hidden, false)] {
+      assert_eq!(
+        session
+          .accessible(&wid.to_string(), bid, &config, &json!({}))
+          .is_ok(),
+        allowed
+      );
+    }
+    assert_eq!(session.can_create(&wid.to_string(), "private").is_ok(), valid);
+    assert_eq!(session.can_create(&wid.to_string(), "shared").is_ok(), admin);
+    assert!(session.can_create(&wid.to_string(), "public").is_err());
+    assert!(session.authorize_knowledge(Uuid::new_v4(), "bases").is_err());
+    assert!(session.authorize_knowledge(wid, "new_action").is_err());
+    for action in [
+      "bases", "document", "search", "wiki", "favorite", "faq_read",
+      "create", "delete", "rename", "save_manual", "upload_file", "upload_folder", "faq_write",
+    ] {
+      assert_eq!(session.authorize_knowledge(wid, action).is_ok(), valid);
+    }
+    for action in ["visibility", "workspace_sync", "model_save", "model_delete"] {
+      assert_eq!(session.authorize_knowledge(wid, action).is_ok(), admin);
+    }
+  }
+}
+
+#[tokio::test]
+async fn agent_without_shared_knowledge_permission_only_sees_owned_private_bases() {
+  let wid = Uuid::new_v4();
+  let other = Uuid::new_v4();
+  let session = library::Session {
+    uid: Uuid::new_v4(),
+    user_id: 1,
+    workspaces: vec![
+      json!({"workspace_id":wid,"knowledge_role":"none","agent_role":"member"}),
+      json!({"workspace_id":other,"knowledge_role":"admin"}),
+    ],
+  };
+  let (client, task) = mock(vec![]);
+  let owned = Uuid::new_v4().to_string();
+  let settings = json!({"bases":{
+    (&owned):{"owner_uuid":session.uid,"visibility":"private","workspace_id":wid},
+    (Uuid::new_v4().to_string()):{"owner_uuid":session.uid,"visibility":"shared","workspace_id":wid},
+    (Uuid::new_v4().to_string()):{"owner_uuid":Uuid::new_v4(),"visibility":"private","workspace_id":wid}
+  }});
+  let catalog =
+    agent_library::catalog_with_state(&client, &session, "token", wid, &json!({}), &settings)
+      .await
+      .unwrap();
+  assert_eq!(catalog.items.len(), 1);
+  assert_eq!(catalog.items[0]["id"], owned);
+  assert!(catalog.sources.is_empty());
+  task.join().unwrap();
 }

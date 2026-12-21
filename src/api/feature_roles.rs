@@ -70,9 +70,9 @@ enum Feature {
   Agent,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Role {
+pub(super) enum Role {
   None,
   Member,
   Admin,
@@ -126,7 +126,7 @@ pub(super) async fn agent_access(
   state: &AppState,
   uid: i64,
   workspace: Uuid,
-) -> actix_web::Result<bool> {
+) -> actix_web::Result<Role> {
   let role: Option<String> = sqlx::query_scalar(
     "SELECT agent_role FROM af_workspace_feature_roles WHERE uid=$1 AND workspace_id=$2",
   )
@@ -136,8 +136,9 @@ pub(super) async fn agent_access(
   .await
   .map_err(unavailable)?;
   match role.as_deref() {
-    Some("admin") => Ok(true),
-    Some("member") => Ok(false),
+    Some("admin") => Ok(Role::Admin),
+    Some("member") => Ok(Role::Member),
+    Some("none") => Ok(Role::None),
     _ => Err(error::ErrorForbidden("无权访问此工作区的智能体")),
   }
 }

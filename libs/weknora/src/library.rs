@@ -190,16 +190,19 @@ impl Session {
     } else {
       workspace["owner_uid"].as_i64() == Some(self.user_id)
     };
-    if visibility != "shared" && !owns_base {
-      return None;
-    }
-    let can_manage = workspace_can_write(workspace);
+    // Feature roles govern collaboration. Even a workspace administrator
+    // cannot open someone else's private library.
+    let can_manage = match visibility {
+      "private" if owns_base => true,
+      "shared" if workspace_can_read_shared(workspace) => workspace_can_write(workspace),
+      _ => return None,
+    };
     Some(json!({"id":bid,"workspace_id":wid,
       "name":record.get("name").unwrap_or(&workspace["workspace_name"]),
       "icon":record["icon"],
       "type":record["type"].as_str().unwrap_or("document"),
       "visibility":visibility,"can_manage":can_manage,"can_write":can_manage,
-      "can_change_visibility":can_manage && owns_base,
+      "can_change_visibility":workspace_can_write(workspace) && owns_base,
       "is_favorite":config["favorites"][self.uid.to_string()].as_array().is_some_and(|a| a.iter().any(|id| id == bid)),
       "ready":if custom {record["ready"] == true} else {state["workspaces"][wid]["ready"] == true}}))
   }
@@ -218,33 +221,29 @@ impl Session {
 
   pub fn authorize_knowledge(&self, workspace: Uuid, action: &str) -> Result<()> {
     let workspace = self.workspace(&workspace.to_string())?;
-    // New actions require administration until explicitly classified as safe for readers.
-    let read = matches!(
-      action,
-      "bases"
-        | "favorite"
-        | "documents"
-        | "document"
-        | "graph_search"
-        | "wiki"
-        | "wiki_graph"
-        | "wiki_page"
-        | "wiki_history"
-        | "wiki_revision"
-        | "gallery"
-        | "gallery_image"
-        | "search"
-        | "faq_read"
-        | "base_activity"
-        | "sources"
-        | "models"
-        | "model_providers"
-        | "folder_imports"
-    );
+    // This is only the workspace gate. Per-base handlers must resolve the
+    // stored owner and visibility before reading or mutating any content.
+    require(workspace_can_read(workspace), 403)?;
     require(
-      workspace_can_write(workspace) || (read && workspace["knowledge_role"] == "member"),
+      ACTIONS.contains(&action) || matches!(action, "upload_file" | "upload_folder"),
       403,
-    )
+    )?;
+    if matches!(
+      action,
+      "workspace_sync" | "visibility" | "model_save" | "model_test" | "model_delete"
+    ) {
+      require(workspace_can_write(workspace), 403)?;
+    }
+    Ok(())
+  }
+
+  pub(crate) fn can_create(&self, wid: &str, visibility: &str) -> Result<()> {
+    let workspace = self.workspace(wid)?;
+    match visibility {
+      "private" => require(workspace_can_read(workspace), 403),
+      "shared" => require(workspace_can_write(workspace), 403),
+      _ => Err(anyhow!(Rejected(400))),
+    }
   }
 
   pub(crate) async fn visible_note_ids(
@@ -265,6 +264,10 @@ impl Session {
 }
 
 pub(crate) fn workspace_can_read(workspace: &Value) -> bool {
+  workspace["knowledge_role"] == "none" || workspace_can_read_shared(workspace)
+}
+
+pub(crate) fn workspace_can_read_shared(workspace: &Value) -> bool {
   matches!(
     workspace["knowledge_role"].as_str(),
     Some("member" | "admin")
@@ -372,7 +375,6 @@ pub async fn execute(
       | "edit_document_tags"
       | "rename_document"
   ) {
-    session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
     let id = uuid(payload, "document_id")?;
     let mut tx = pool.begin().await?;
     // Serialize native read/modify/write operations across Cloud replicas.
@@ -477,7 +479,6 @@ async fn manage_base(
 ) -> Result<Value> {
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
-  session.can_write(&wid)?;
   let mut transaction = pool.begin().await?;
   let (state, mut config) = load(&mut transaction, true).await?;
   let custom = bid != wid;
@@ -599,17 +600,13 @@ async fn create(
   duplicate: bool,
 ) -> Result<Value> {
   let wid = uuid(payload, "workspace_id")?.to_string();
-  session.can_write(&wid)?;
   let name = base_name(payload)?;
   let visibility = if duplicate {
     &json!("private")
   } else {
     &payload["visibility"]
   };
-  require(
-    matches!(visibility.as_str(), Some("private" | "shared")),
-    400,
-  )?;
+  session.can_create(&wid, visibility.as_str().unwrap_or_default())?;
   let source = duplicate.then(|| base_id(payload, &wid)).transpose()?;
   let request_id = uuid(payload, "request_id")?;
   let bid = Uuid::new_v5(
@@ -683,6 +680,7 @@ async fn create(
   let mut transaction = pool.begin().await?;
   let (state, mut config) = load(&mut transaction, true).await?;
   let info = session.accessible(&wid, &bid, &config, &state)?;
+  require(info["can_manage"] == true, 403)?;
   if info["ready"] != true {
     let proxy = &state["workspaces"][&wid]["embedding_proxy"];
     require(proxy["ready"] == true, 503)?;
@@ -951,9 +949,9 @@ pub async fn download_document(
   let wid = uuid(payload, "workspace_id")?.to_string();
   let bid = base_id(payload, &wid)?;
   let id = uuid(payload, "document_id")?;
-  session.can_write(&wid)?;
   let (state, config) = load(&mut *pool.acquire().await?, false).await?;
-  let (_, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  let (info, mapping) = read_base(session, &wid, &bid, &state, &config)?;
+  require(info["can_write"] == true, 403)?;
   require(mapping["ready"] == true, 503)?;
   let key = text(&state["service"], "api_key")?;
   let kb = text(mapping, "id")?;
@@ -1057,13 +1055,7 @@ pub(crate) async fn read(
       | "edit_document_tags"
   );
   if requires_write {
-    session.can_write(&wid)?;
-  }
-  if matches!(
-    action,
-    "data_source" | "base_sync" | "save_answer" | "wiki_enable"
-  ) {
-    require(info["can_manage"] == true, 403)?;
+    require(info["can_write"] == true, 403)?;
   }
   if action == "search" {
     let query = payload["query"]

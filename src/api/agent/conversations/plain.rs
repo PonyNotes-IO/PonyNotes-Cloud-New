@@ -56,7 +56,10 @@ pub(super) fn knowledge_selected(record: &Value, messages: &[Value]) -> bool {
 
 pub(super) fn knowledge_tool(call: &Value) -> bool {
   matches!(
-    call["name"].as_str().or_else(|| call["tool_name"].as_str()),
+    call["target"]["tool_name"]
+      .as_str()
+      .or_else(|| call["tool_name"].as_str())
+      .or_else(|| call["name"].as_str()),
     Some(
       "search_library"
         | agent_library::LIST_BASES
@@ -238,7 +241,7 @@ async fn append(
   sqlx::query("INSERT INTO af_weknora_agent_sessions AS s(uid,workspace_id,document_id,state)
     VALUES($1,$2,$3,jsonb_build_object('plain_messages',$4::jsonb,'plain_active',true))
     ON CONFLICT(uid,workspace_id,document_id) DO UPDATE SET state =
-      (s.state - 'selected_agent' - 'agent_selected') || jsonb_build_object('plain_active',true,'knowledge_selected',false,
+      (s.state - 'selected_agent' - 'agent_selected' - 'knowledge_shared_selected' - 'private_library_grant') || jsonb_build_object('plain_active',true,'knowledge_selected',false,
       'plain_messages', COALESCE(s.state->'plain_messages','[]'::jsonb) || $4::jsonb)")
     .bind(owner).bind(workspace).bind(document).bind(pair)
     .execute(&mut *connection).await.map_err(unavailable)?;

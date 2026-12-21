@@ -20,24 +20,21 @@ struct Target {
 }
 
 async fn target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
-  session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
-  readable_target(pool, session, payload).await
-}
-
-async fn readable_target(pool: &PgPool, session: &Session, payload: &Value) -> Result<Target> {
-  Ok(target_state(pool, session, payload).await?.0)
+  Ok(target_state(pool, session, payload, true).await?.0)
 }
 
 async fn target_state(
   pool: &PgPool,
   session: &Session,
   payload: &Value,
+  write: bool,
 ) -> Result<(Target, Value)> {
   let workspace = uuid(payload, "workspace_id")?.to_string();
   let base = base_id(payload, &workspace)?;
   let mut connection = pool.acquire().await?;
   let (state, config) = load(&mut connection, false).await?;
   let (info, mapping) = read_base(session, &workspace, &base, &state, &config)?;
+  require(!write || info["can_write"] == true, 403)?;
   require(mapping["ready"] == true, 503)?;
   Ok((
     Target {
@@ -59,8 +56,7 @@ pub async fn upload_file(
   size: u64,
 ) -> Result<Value> {
   use crate::web_import::{file_catalog, image_pipelines, load_base, validate_for, validate_tags};
-  session.can_write(&uuid(payload, "workspace_id")?.to_string())?;
-  let (target, state) = target_state(pool, session, payload).await?;
+  let (target, state) = target_state(pool, session, payload, true).await?;
   require(size > 0, 400)?;
   require(size <= 50 * 1024 * 1024, 413)?;
   let name = payload["name"]
@@ -222,11 +218,7 @@ pub(crate) async fn folder_imports(
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
-  let target = if action == "folder_imports" {
-    readable_target(pool, session, payload).await?
-  } else {
-    target(pool, session, payload).await?
-  };
+  let (target, _) = target_state(pool, session, payload, action != "folder_imports").await?;
   let path = format!("knowledge-bases/{}/folder-imports", target.base);
   match action {
     "folder_import_options" => {

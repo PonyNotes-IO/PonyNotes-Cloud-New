@@ -15,11 +15,9 @@ async fn target(
 ) -> Result<(String, String)> {
   let wid = library::uuid(input, "workspace_id")?.to_string();
   let bid = library::base_id(input, &wid)?;
-  if write {
-    session.can_write(&wid)?;
-  }
   let (state, config) = library::load(&mut *pool.acquire().await?, false).await?;
   let info = session.accessible(&wid, &bid, &config, &state)?;
+  require(!write || info["can_write"] == true, 403)?;
   require(info["type"] == "faq", 400)?;
   require(info["ready"] == true, 409)?;
   Ok((bid, text(&state["service"], "api_key")?.to_owned()))
@@ -343,7 +341,7 @@ pub async fn export(
   session: &Session,
   input: &Value,
 ) -> Result<reqwest::Response> {
-  let (kb, key) = target(pool, session, input, false).await?;
+  let (kb, key) = target(pool, session, input, true).await?;
   let format = match input["format"].as_str() {
     Some(format @ ("json" | "csv")) => format,
     _ => return Err(anyhow!(Rejected(400))),

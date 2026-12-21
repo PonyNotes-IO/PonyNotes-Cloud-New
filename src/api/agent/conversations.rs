@@ -3,7 +3,7 @@ use super::issue_session_token;
 use super::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS};
 mod artifacts;
 mod plain;
-use crate::{biz::authentication::jwt::Authorization, state::AppState};
+use crate::{api::feature_roles::Role, biz::authentication::jwt::Authorization, state::AppState};
 use access_control::act::Action;
 use actix_web::{error, web, FromRequest, HttpRequest, HttpResponse, Scope};
 use appflowy_ai_client::ModelLimits;
@@ -170,7 +170,7 @@ pub(super) async fn agent_catalog(
   state: web::Data<AppState>,
   client: web::Data<Client>,
 ) -> actix_web::Result<HttpResponse> {
-  let (uid, admin) = workspace_agent_access(&auth, *workspace, &state).await?;
+  let (uid, role) = workspace_agent_access(&auth, *workspace, &state).await?;
   if !ponynotes_weknora::enabled() {
     return Err(error::ErrorServiceUnavailable("知识库尚未启用"));
   }
@@ -217,6 +217,9 @@ pub(super) async fn agent_catalog(
     });
     items
   };
+  if role == Role::None {
+    items.retain(|item| item["group"] != "shared" && item["source_tenant_id"].is_null());
+  }
   super::workspace_agents::builtin::apply_catalog(
     &state,
     &client,
@@ -226,7 +229,7 @@ pub(super) async fn agent_catalog(
     &mut items,
   )
   .await?;
-  items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace, admin).await?);
+  items.extend(super::workspace_agents::visible(&state, &client, uid, *workspace, role).await?);
   Ok(
     HttpResponse::Ok()
       .insert_header(("Cache-Control", "no-store"))
@@ -279,39 +282,131 @@ pub(super) async fn reference_file(
   library_file(&auth, workspace, id, page.page, &catalog, &state, &client).await
 }
 
-const AGENT_DENIED: &str = "没有智能体权限，请取消选中智能体后再发送";
-const KNOWLEDGE_DENIED: &str = "没有知识库权限，请取消选中知识库后再发送";
+const AGENT_DENIED: &str = "没有协作智能体权限，请取消选中协作智能体后再发送";
+const KNOWLEDGE_DENIED: &str = "没有协作知识库权限，请取消选中协作知识库后再发送";
 
 #[derive(Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub(super) struct ResourceAccess {
-  agent: bool,
-  pub(super) knowledge: bool,
+  shared_agents: bool,
+  shared_knowledge: bool,
+}
+
+// Legacy records contain only the selected ID. Workspace profiles also save
+// their group, which is needed to distinguish private and shared mappings.
+fn shared_agent_selected(record: &Value) -> bool {
+  if !plain::agent_selected(record) {
+    return false;
+  }
+  let agent = &record["selected_agent"];
+  if !agent["source_tenant_id"].is_null() || agent["group"] == "shared" {
+    return true;
+  }
+  if matches!(agent["group"].as_str(), Some("private" | "builtin")) {
+    return false;
+  }
+  // Unknown workspace mappings remain blocked until explicitly dismissed.
+  !agent["id"].as_str().is_some_and(|id| {
+    Uuid::parse_str(id).is_ok()
+      || (id.starts_with("builtin-")
+        && Selection {
+          id: id.into(),
+          source_tenant_id: None,
+        }
+        .valid())
+  })
+}
+
+fn reference_visibility<'a>(
+  kind: &str,
+  id: &str,
+  sources: &'a BTreeMap<String, Value>,
+) -> Option<&'a str> {
+  let source = match kind {
+    "file" => sources.get(id)?,
+    "base" => sources.values().find(|s| s["library_id"] == id)?,
+    _ => return None,
+  };
+  source["library_visibility"].as_str()
+}
+
+fn shared_knowledge_selected(
+  record: &Value,
+  messages: &[Value],
+  sources: &BTreeMap<String, Value>,
+) -> bool {
+  if record["plain_active"] == true {
+    return false;
+  }
+  // Historical reference_items accumulate across turns. Prefer the current
+  // turn's server-side snapshot, falling back to live visibility on old data.
+  if let Some(shared) = record["knowledge_shared_selected"].as_bool() {
+    if shared {
+      return true;
+    }
+  } else if plain::knowledge_selected(record, &[]) {
+    let mut resolved = false;
+    for item in record["reference_items"].as_array().into_iter().flatten() {
+      if let (Some(kind @ ("base" | "file")), Some(id)) =
+        (item["kind"].as_str(), item["id"].as_str())
+      {
+        if reference_visibility(kind, id, sources) != Some("private") {
+          return true;
+        }
+        resolved = true;
+      }
+    }
+    if !resolved {
+      return true;
+    }
+  }
+  let Some(last) = messages.iter().rev().find(|m| m["role"] == "assistant") else {
+    return false;
+  };
+  let mut cited = false;
+  for id in cited_knowledge_ids(std::slice::from_ref(last))
+    .filter(|id| !id.is_empty() && !id.starts_with("note:"))
+  {
+    if reference_visibility("file", id, sources) != Some("private") {
+      return true;
+    }
+    cited = true;
+  }
+  !cited
+    && record["private_library_grant"] != true
+    && last["agent_steps"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .flat_map(|step| step["tool_calls"].as_array().into_iter().flatten())
+      .any(plain::knowledge_tool)
 }
 
 impl ResourceAccess {
   fn check_request(self, payload: &Send, scoped: bool) -> actix_web::Result<bool> {
     let explicit = payload.agent.is_some() || scoped || payload.mode != "smart-reasoning";
-    if !self.agent && explicit {
-      return Err(error::ErrorForbidden(AGENT_DENIED));
-    }
-    // A shared native preset runs with the owner's retrieval settings.
-    if !self.knowledge
-      && (payload.references.iter().any(|r| r.kind != "note")
-        || payload
-          .agent
-          .as_ref()
-          .is_some_and(|a| a.source_tenant_id.is_some()))
+    // Workspace mappings and library references must be resolved in their
+    // authenticated catalogs. Neither a UUID nor a client flag proves visibility.
+    if payload
+      .agent
+      .as_ref()
+      .is_some_and(|a| a.source_tenant_id.is_some())
     {
-      return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
+      if !self.shared_agents {
+        return Err(error::ErrorForbidden(AGENT_DENIED));
+      }
+      // Native tenant shares use the owner's retrieval settings.
+      if !self.shared_knowledge {
+        return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
+      }
     }
     Ok(explicit)
   }
 
-  fn filter_history(self, message: &mut Value, record: &Value) {
+  fn filter_history(self, message: &mut Value, record: &Value, sources: &BTreeMap<String, Value>) {
     let Some(fields) = message.as_object_mut() else {
       return;
     };
-    if !self.agent {
+    if !self.shared_agents {
       for key in [
         "agent_id",
         "agent_name",
@@ -335,24 +430,33 @@ impl ResourceAccess {
       for item in items.iter_mut().filter(|item| item.is_object()) {
         if let Some(reference) = references.iter().find(|r| r["id"] == item["id"]) {
           item["kind"] = reference["kind"].clone();
+          if item["kind"] != "note" {
+            item["visibility"] = json!(reference_visibility(
+              item["kind"].as_str().unwrap_or_default(),
+              item["id"].as_str().unwrap_or_default(),
+              sources,
+            ));
+          }
         }
       }
-      if !self.knowledge {
-        items.retain(|item| item["kind"] == "note");
+      if !self.shared_knowledge {
+        items.retain(|item| item["kind"] == "note" || item["visibility"] == "private");
       }
     }
-    if self.knowledge {
+    if self.shared_knowledge {
       return;
     }
-    fields.remove("library_search");
+    if record["private_library_grant"] != true {
+      fields.remove("library_search");
+    }
     if let Some(refs) = fields
       .get_mut("knowledge_references")
       .and_then(Value::as_array_mut)
     {
       refs.retain(|item| {
-        item["knowledge_id"]
-          .as_str()
-          .is_some_and(|id| id.starts_with("note:"))
+        item["knowledge_id"].as_str().is_some_and(|id| {
+          id.starts_with("note:") || reference_visibility("file", id, sources) == Some("private")
+        })
       });
     }
     if let Some(steps) = fields.get_mut("agent_steps").and_then(Value::as_array_mut) {
@@ -368,13 +472,17 @@ impl ResourceAccess {
     self,
     record: &Value,
     messages: &[Value],
+    sources: &BTreeMap<String, Value>,
     dismiss_agent: bool,
     dismiss_knowledge: bool,
   ) -> actix_web::Result<()> {
-    if !self.agent && !dismiss_agent && plain::agent_selected(record) {
+    if !self.shared_agents && !dismiss_agent && shared_agent_selected(record) {
       return Err(error::ErrorForbidden(AGENT_DENIED));
     }
-    if !self.knowledge && !dismiss_knowledge && plain::knowledge_selected(record, messages) {
+    if !self.shared_knowledge
+      && !dismiss_knowledge
+      && shared_knowledge_selected(record, messages, sources)
+    {
       return Err(error::ErrorForbidden(KNOWLEDGE_DENIED));
     }
     Ok(())
@@ -388,7 +496,7 @@ pub(super) async fn resource_access(
   uid: i64,
   workspace: Uuid,
 ) -> actix_web::Result<ResourceAccess> {
-  sqlx::query_as("SELECT agent_role IN ('member','admin') AS agent, knowledge_role IN ('member','admin') AS knowledge FROM af_workspace_feature_roles WHERE uid=$1 AND workspace_id=$2")
+  sqlx::query_as("SELECT agent_role IN ('member','admin') AS shared_agents, knowledge_role IN ('member','admin') AS shared_knowledge FROM af_workspace_feature_roles WHERE uid=$1 AND workspace_id=$2")
     .bind(uid).bind(workspace).fetch_optional(pool).await.map_err(unavailable)?
     .ok_or_else(|| error::ErrorForbidden("已不在当前工作区中"))
 }
@@ -405,11 +513,11 @@ pub(super) async fn workspace_agent_access(
   auth: &Authorization,
   workspace: Uuid,
   state: &AppState,
-) -> actix_web::Result<(i64, bool)> {
+) -> actix_web::Result<(i64, Role)> {
   let uid = workspace_reader(auth, workspace, state).await?;
   // The effective role view also checks live membership and workspace deletion.
-  let admin = crate::api::feature_roles::agent_access(state, uid, workspace).await?;
-  Ok((uid, admin))
+  let role = crate::api::feature_roles::agent_access(state, uid, workspace).await?;
+  Ok((uid, role))
 }
 
 async fn workspace_reader(
@@ -1013,8 +1121,23 @@ fn session_id(record: &Value) -> actix_web::Result<&str> {
     .ok_or_else(|| error::ErrorNotFound("此文档还没有小马 Agent会话"))
 }
 
-fn scope_ids(ctx: &Context) -> Value {
-  json!(ctx.scope.documents.keys().collect::<Vec<_>>())
+// Only material actually granted to this session should invalidate its history.
+// Preserve all previous grants while the same engine session is continued.
+fn scope_ids(
+  documents: &BTreeMap<String, Value>,
+  library_sources: &BTreeMap<String, Value>,
+  previous: &Value,
+) -> Value {
+  let mut ids: BTreeSet<&str> = previous
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .collect();
+  ids.extend(documents.iter().filter_map(|(id, source)| {
+    (!source["library_id"].is_string() || library_sources.contains_key(id)).then_some(id.as_str())
+  }));
+  json!(ids)
 }
 fn scope_matches(ctx: &Context, record: &Value) -> bool {
   // A shared transcript is intentionally visible to all workspace members.
@@ -1156,6 +1279,8 @@ async fn fork(
     "selected_agent",
     "agent_selected",
     "knowledge_selected",
+    "knowledge_shared_selected",
+    "private_library_grant",
     "reference_items",
     "input_contexts",
     "note_sources",
@@ -1356,18 +1481,21 @@ async fn read_history(
     apply_stopped_turn(message, &record);
   }
   let knowledge_selected = plain::knowledge_selected(&record, &messages);
-  let can_resume = roles.check_saved(&record, &messages, false, false).is_ok();
+  let knowledge_shared_selected = shared_knowledge_selected(&record, &messages, &sources);
+  let agent_blocked = !roles.shared_agents && shared_agent_selected(&record);
+  let knowledge_blocked = !roles.shared_knowledge && knowledge_shared_selected;
+  let can_resume = !agent_blocked && !knowledge_blocked;
   let active_id = active_message(&messages)
     .and_then(|m| m["id"].as_str())
     .map(str::to_owned);
   if view == HistoryView::Transcript {
     let mut data = transcript_body(messages, &record, changed);
-    data["agent_selected"] = json!(plain::agent_selected(&record));
+    // The text-only client treats this flag as a mandatory dismissal.
+    data["agent_selected"] = json!(agent_blocked);
     // Ordinary chat never replays retrieval. Only a revoked selection needs
     // explicit dismissal. Recheck on POST too, in case the role has changed.
-    let blocked = knowledge_selected && !roles.knowledge;
     data["knowledge_selected"] = json!(knowledge_selected);
-    data["knowledge_blocked"] = json!(blocked);
+    data["knowledge_blocked"] = json!(knowledge_blocked);
     data["busy"] = json!(active_id.is_some());
     data["models"] = Value::Array(
       state
@@ -1384,7 +1512,7 @@ async fn read_history(
   }
   for message in &mut messages {
     restore_reference_input(message, &record);
-    roles.filter_history(message, &record);
+    roles.filter_history(message, &record, &sources);
     ponynotes_weknora::attachments::restore_names(message, &record["attachment_names"]);
     let id = shared.then(|| message["id"].as_str().unwrap_or_default().to_owned());
     if let Some(files) = message.get_mut("artifacts").and_then(Value::as_array_mut) {
@@ -1414,8 +1542,11 @@ async fn read_history(
   Ok(json!({
     "messages":messages, "sources":sources, "scope_changed":changed, "mode":record["mode"],
     "agent_selected":plain::agent_selected(&record),
-    "selected_agent":if roles.agent && plain::agent_selected(&record) { &record["selected_agent"] } else { &Value::Null },
+    "agent_blocked":agent_blocked,
+    "selected_agent":if !agent_blocked && plain::agent_selected(&record) { &record["selected_agent"] } else { &Value::Null },
     "knowledge_selected":knowledge_selected,
+    "knowledge_shared_selected":knowledge_shared_selected,
+    "knowledge_blocked":knowledge_blocked,
     "cloud_artifacts":artifacts, "visibility":if shared {"shared"}else{"private"},
     "can_control_run":!shared || record["active_uid"].as_i64()==Some(uid),
     "active_message_id":if changed || !can_resume { None } else { active_id }
@@ -1846,7 +1977,7 @@ async fn check_active_model(
 ) -> actix_web::Result<()> {
   resource_access(&state.pg_pool, ctx.uid, ctx.workspace)
     .await?
-    .check_saved(record, &[], false, false)?;
+    .check_saved(record, &[], &ctx.scope.documents, false, false)?;
   if !ctx.independent {
     return Ok(());
   }
@@ -1891,7 +2022,6 @@ async fn send(
   let mut ctx = context(&auth, &path, &state, &client).await?;
   authorize_quick_notes(&ctx.scope, &payload.note_context)?;
   let roles = resource_access(&state.pg_pool, ctx.uid, ctx.workspace).await?;
-  let can_use_knowledge = roles.knowledge;
   let explicit_agent = roles.check_request(&payload, builtin_scope.is_some())?;
   let selection = payload.agent.clone().unwrap_or_else(|| Selection {
     id: format!("builtin-{}", payload.mode),
@@ -1912,6 +2042,9 @@ async fn send(
     .await?;
     (profile, preset, true)
   } else {
+    if ctx.shared && !shared_agent && Uuid::parse_str(&selection.id).is_ok() {
+      return Err(error::ErrorForbidden("请在私有对话中使用私有智能体"));
+    }
     if ctx.external && (shared_agent || !selection.id.starts_with("builtin-")) {
       return Err(error::ErrorForbidden("请在所属工作区选择此智能体"));
     }
@@ -1931,10 +2064,7 @@ async fn send(
       .selected_agent(&ctx.scope.token, &selection)
       .await
       .map_err(|_| error::ErrorForbidden("智能体已停用、删除或无权访问，请重新选择"))?;
-    // Ask AI uses the engine's default loop even when the picker is unavailable.
-    // Do not inherit private or shared overrides without permission.
-    if roles.agent && !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id
-    {
+    if !shared_agent && preset["is_builtin"] == true && preset["id"] == selection.id {
       let force_shared = builtin_scope == Some(ConversationVisibility::Shared);
       super::workspace_agents::builtin::effective(
         &state,
@@ -2047,8 +2177,7 @@ async fn send(
   let workspace = ctx.workspace.to_string();
   // Explicit references override the preset; implicit retrieval keeps its configured scope.
   library_sources.retain(|_, source| {
-    can_use_knowledge
-      && !shared_agent
+    !shared_agent
       && (!managed_settings || source["workspace_id"] == workspace)
       && preset["config"]["retrieve_kb_only_when_mentioned"] != true
       && ponynotes_weknora::agent_catalog::permits_document(
@@ -2059,7 +2188,6 @@ async fn send(
           .filter(|_| managed_settings),
       )
   });
-  let explicit_libraries = payload.references.iter().any(|r| r.kind != "note");
   let mut selected_libraries = BTreeMap::new();
   if !payload.references.is_empty() {
     let catalog = ctx.catalog.as_ref().unwrap();
@@ -2126,9 +2254,12 @@ async fn send(
   library_sources.retain(|_, source| source["library_id"].is_string());
   let explicit_libraries = payload.references.iter().any(|r| r.kind != "note");
   let mut knowledge_used = explicit_libraries;
+  let mut shared_knowledge_used = payload.references.iter().any(|reference| {
+    reference.kind != "note"
+      && reference_visibility(&reference.kind, &reference.id, &selected_libraries) != Some("private")
+  });
   let mut native_ids = BTreeMap::new();
-  if can_use_knowledge
-    && managed_settings
+  if managed_settings
     && !shared_agent
     && !explicit_libraries
     && preset["config"]["retrieve_kb_only_when_mentioned"] != true
@@ -2148,9 +2279,7 @@ async fn send(
     }
   }
   let catalog = ctx.catalog.as_ref().unwrap();
-  let (base_grant, library_sources) = if !can_use_knowledge {
-    (agent_library::BaseGrant::new(), BTreeMap::new())
-  } else if shared_agent {
+  let (base_grant, library_sources) = if shared_agent {
     (agent_library::BaseGrant::new(), selected_libraries)
   } else {
     agent_library::grant_libraries(
@@ -2196,6 +2325,11 @@ async fn send(
     .await
     .map_err(unavailable)?;
     knowledge_used |= material["status"] == "matched";
+    shared_knowledge_used |= material["sources"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .any(|source| source["library_visibility"] != "private");
     let hits = material["sources"]
       .as_array()
       .map(Vec::as_slice)
@@ -2284,7 +2418,13 @@ async fn send(
   if roles != resource_access(&state.pg_pool, ctx.uid, ctx.workspace).await? {
     return Err(error::ErrorForbidden("工作区权限已变化，请刷新后再发送"));
   }
-  roles.check_saved(&record, &[], dismiss_agent, dismiss_knowledge)?;
+  roles.check_saved(
+    &record,
+    &[],
+    &ctx.scope.documents,
+    dismiss_agent,
+    dismiss_knowledge,
+  )?;
   let mut retained: Vec<Reference> = serde_json::from_value(
     record["reference_items"]
       .as_array()
@@ -2333,7 +2473,13 @@ async fn send(
     for message in &mut messages {
       apply_stopped_turn(message, &record);
     }
-    roles.check_saved(&record, &messages, dismiss_agent, dismiss_knowledge)?;
+    roles.check_saved(
+      &record,
+      &messages,
+      &ctx.scope.documents,
+      dismiss_agent,
+      dismiss_knowledge,
+    )?;
     if active_message(&messages).is_some() {
       return Err(error::ErrorConflict("当前回答尚未结束，请先停止或恢复连接"));
     }
@@ -2663,12 +2809,15 @@ async fn send(
     agent_id
   };
   record["agent_selected"] = json!(explicit_agent || managed_settings);
-  record["selected_agent"] = if roles.agent {
-    selected_agent
-  } else {
-    Value::Null
-  };
+  record["selected_agent"] = selected_agent;
   record["knowledge_selected"] = json!(knowledge_used);
+  record["knowledge_shared_selected"] = json!(shared_knowledge_used);
+  record["private_library_grant"] = json!(
+    base_grant.values().all(|v| v == "private")
+      && library_sources
+        .values()
+        .all(|source| source["library_visibility"] == "private")
+  );
   record["plain_active"] = json!(false);
   save(&ctx, &record, &mut connection).await?;
   if !scope_matches(&ctx, &record) || record["session_id"].is_null() {
@@ -2690,8 +2839,9 @@ async fn send(
       .await
       .map_err(unavailable)?;
     record["session_id"] = created["data"]["id"].clone();
+    record["scope_ids"] = Value::Null;
   }
-  record["scope_ids"] = scope_ids(&ctx);
+  record["scope_ids"] = scope_ids(&ctx.scope.documents, &library_sources, &record["scope_ids"]);
   record["active_uid"] = json!(ctx.uid);
   record["active_model"] = json!({
     "custom_id":payload.model.custom_model_id,
@@ -3022,7 +3172,7 @@ async fn resume(
   }
   resource_access(&state.pg_pool, ctx.uid, ctx.workspace)
     .await?
-    .check_saved(&record, &messages, false, false)?;
+    .check_saved(&record, &messages, &ctx.scope.documents, false, false)?;
   if query.resume_pending_id.is_some() {
     require_active_speaker(&ctx, &record)?;
     check_active_model(&ctx, &state, &record).await?;
@@ -3078,7 +3228,10 @@ mod tests {
           .await
           .unwrap();
         let roles = resource_access(&pool, 1, workspace).await.unwrap();
-        assert_eq!((roles.agent, roles.knowledge), (a != "none", k != "none"));
+        assert_eq!(
+          (roles.shared_agents, roles.shared_knowledge),
+          (a != "none", k != "none")
+        );
       }
     }
     assert!(resource_access(&pool, 2, workspace).await.is_err());
@@ -3093,15 +3246,15 @@ mod tests {
   #[test]
   fn history_keeps_note_tools_without_exposing_resource_details() {
     let roles = ResourceAccess {
-      agent: false,
-      knowledge: false,
+      shared_agents: false,
+      shared_knowledge: false,
     };
     let record = json!({"reference_items":[{"kind":"note","id":"n"},{"kind":"file","id":"f"}]});
     let mut message = json!({"agent_id":"secret","content":"answer","library_search":{"faq":1},
       "mentioned_items":[{"type":"knowledge","id":"n"},{"type":"knowledge","id":"f"}],
       "knowledge_references":[{"knowledge_id":"note:n"},{"knowledge_id":"f"}],
       "agent_steps":[{"tool_calls":[{"name":"read_note"},{"tool_name":"search_library"}]}]});
-    roles.filter_history(&mut message, &record);
+    roles.filter_history(&mut message, &record, &BTreeMap::new());
     assert_eq!(message["content"], "answer");
     assert!(message.get("agent_id").is_none() && message.get("library_search").is_none());
     assert_eq!(
@@ -3119,10 +3272,10 @@ mod tests {
   }
 
   #[test]
-  fn ask_ai_without_picker_keeps_tools_and_only_allows_authorized_references() {
+  fn ask_ai_allows_private_and_builtin_agents_and_checks_native_shares() {
     let neither = ResourceAccess {
-      agent: false,
-      knowledge: false,
+      shared_agents: false,
+      shared_knowledge: false,
     };
     let mut turn: Send = serde_json::from_value(json!({
       "query":"organize my notes", "client_id":Uuid::new_v4(), "web_search":true,
@@ -3132,61 +3285,125 @@ mod tests {
     .unwrap();
     validate(&turn).unwrap();
     assert!(!neither.check_request(&turn, false).unwrap());
-    assert!(neither.check_request(&turn, true).is_err());
-    turn.references[0].kind = "base".into();
-    assert!(neither.check_request(&turn, false).is_err());
-    let knowledge = ResourceAccess {
-      knowledge: true,
-      ..neither
-    };
-    assert!(!knowledge.check_request(&turn, false).unwrap());
-    turn.references.clear();
-    let agents = ResourceAccess {
-      agent: true,
-      ..neither
-    };
+    assert!(neither.check_request(&turn, true).unwrap());
     for id in [
       "builtin-smart-reasoning",
       "builtin-quick-answer",
       "builtin-wiki-researcher",
-      "workspace-custom",
+      "builtin-data-analyst",
     ] {
       turn.agent = Some(Selection {
         id: id.into(),
         source_tenant_id: None,
       });
-      assert!(knowledge.check_request(&turn, false).is_err());
-      assert!(agents.check_request(&turn, false).unwrap());
+      validate(&turn).unwrap();
+      assert!(neither.check_request(&turn, false).unwrap());
+      turn.agent.as_mut().unwrap().source_tenant_id = Some(42);
+      assert!(neither.check_request(&turn, false).is_err());
     }
     turn.agent = None;
     turn.mode = "quick-answer".into();
-    assert!(neither.check_request(&turn, false).is_err());
+    assert!(neither.check_request(&turn, false).unwrap());
+  }
+
+  #[test]
+  fn private_turn_does_not_add_unrelated_shared_documents_to_history_scope() {
+    let private = BTreeMap::from([("doc".into(), json!({"library_id":"mine"}))]);
+    let mut documents = private.clone();
+    documents.insert("other".into(), json!({"library_id":"shared"}));
+    documents.insert("note:1".into(), json!({"title":"note"}));
+    assert_eq!(
+      scope_ids(&documents, &private, &Value::Null),
+      json!(["doc", "note:1"])
+    );
+    assert_eq!(
+      scope_ids(&documents, &private, &json!(["other"])),
+      json!(["doc", "note:1", "other"])
+    );
+  }
+
+  #[test]
+  fn private_sources_remain_usable_after_collaboration_is_revoked() {
+    let roles = ResourceAccess {
+      shared_agents: false,
+      shared_knowledge: false,
+    };
+    let sources = BTreeMap::from([(
+      "doc".into(),
+      json!({"library_id":"mine","library_visibility":"private"}),
+    )]);
+    let mut record = json!({
+      "agent_selected":true, "selected_agent":{"id":"workspace-a","group":"private"},
+      "knowledge_selected":true, "reference_items":[{"id":"mine","kind":"base"},{"id":"doc","kind":"file"}]
+    });
+    let mut message = json!({"role":"assistant", "knowledge_references":[{"knowledge_id":"doc"}],
+      "mentioned_items":[{"id":"mine"},{"id":"doc"}]});
+    roles
+      .check_saved(
+        &record,
+        std::slice::from_ref(&message),
+        &sources,
+        false,
+        false,
+      )
+      .unwrap();
+    roles.filter_history(&mut message, &record, &sources);
+    assert_eq!(message["mentioned_items"][0]["visibility"], "private");
+    assert_eq!(message["mentioned_items"][1]["visibility"], "private");
+    assert_eq!(message["knowledge_references"][0]["knowledge_id"], "doc");
+    record["selected_agent"]["group"] = json!("shared");
+    assert!(roles
+      .check_saved(&record, &[], &sources, false, false)
+      .is_err());
+    record["selected_agent"] = json!({"id":"builtin-smart-reasoning","builtin_scope":"shared"});
+    roles
+      .check_saved(&record, &[], &sources, false, false)
+      .unwrap();
+    record["knowledge_shared_selected"] = json!(true);
+    assert!(roles
+      .check_saved(&record, &[], &sources, false, false)
+      .is_err());
+    roles
+      .check_saved(&record, &[], &sources, false, true)
+      .unwrap();
+    record["knowledge_shared_selected"] = json!(false);
+    record["private_library_grant"] = json!(true);
+    let tools =
+      [json!({"role":"assistant","agent_steps":[{"tool_calls":[{"name":"search_library"}]}]})];
+    roles
+      .check_saved(&record, &tools, &sources, false, false)
+      .unwrap();
   }
 
   #[test]
   fn saved_selections_block_until_each_revoked_resource_is_dismissed() {
     let neither = ResourceAccess {
-      agent: false,
-      knowledge: false,
+      shared_agents: false,
+      shared_knowledge: false,
     };
-    let record = json!({"agent_selected":true,"knowledge_selected":true});
+    let record = json!({"agent_selected":true,"selected_agent":{"group":"shared","id":"workspace-x"},
+      "knowledge_selected":true,"knowledge_shared_selected":true});
+    let sources = BTreeMap::new();
     for (a, k) in [(false, false), (false, true), (true, false), (true, true)] {
-      assert_eq!(neither.check_saved(&record, &[], a, k).is_ok(), a && k);
+      assert_eq!(
+        neither.check_saved(&record, &[], &sources, a, k).is_ok(),
+        a && k
+      );
       assert_eq!(
         ResourceAccess {
-          agent: true,
-          knowledge: false
+          shared_agents: true,
+          shared_knowledge: false
         }
-        .check_saved(&record, &[], a, k)
+        .check_saved(&record, &[], &sources, a, k)
         .is_ok(),
         k
       );
       assert_eq!(
         ResourceAccess {
-          agent: false,
-          knowledge: true
+          shared_agents: false,
+          shared_knowledge: true
         }
-        .check_saved(&record, &[], a, k)
+        .check_saved(&record, &[], &sources, a, k)
         .is_ok(),
         a
       );
@@ -3195,6 +3412,7 @@ mod tests {
       .check_saved(
         &json!({"selected_agent":{"id":"builtin-smart-reasoning"}}),
         &[],
+        &sources,
         false,
         false
       )
@@ -3203,10 +3421,11 @@ mod tests {
       .check_saved(
         &json!({"selected_agent":{"id":"builtin-quick-answer"}}),
         &[],
+        &sources,
         false,
         false
       )
-      .is_err());
+      .is_ok());
   }
 
   #[test]

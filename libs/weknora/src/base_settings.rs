@@ -336,7 +336,7 @@ pub async fn execute(
   use crate::knowledge_chat as chat;
   let wid = library::uuid(input, "workspace_id")?.to_string();
   if input["creating"] == true && matches!(action, "settings_catalog" | "preview_chunking") {
-    session.can_write(&wid)?;
+    session.can_create(&wid, "private")?;
     let mut connection = pool.acquire().await?;
     let (state, _) = library::load(&mut connection, false).await?;
     drop(connection);
@@ -347,9 +347,6 @@ pub async fn execute(
   }
   let bid = library::base_id(input, &wid)?;
   let write = action == "save_base_settings";
-  if write {
-    session.can_write(&wid)?;
-  }
   let mut tx = pool.begin().await?;
   let (state, mut config) = library::load(&mut tx, write).await?;
   let info = session.accessible(&wid, &bid, &config, &state)?;

@@ -364,9 +364,8 @@ pub(super) async fn rpc(
         let uid=value["uid"].as_i64().ok_or_else(||unavailable("invalid library identity"))?;
         let wid=Uuid::parse_str(value["workspace"].as_str().unwrap_or("")).map_err(unavailable)?;
         let cloud_token=access["token"].as_str().ok_or_else(||unavailable("missing library authorization"))?;
-        if !super::conversations::resource_access(&state.pg_pool,uid,wid).await?.knowledge {
-          return Err(error::ErrorForbidden("知识库权限已失效"));
-        }
+        // Each lookup intersects the saved grant with the live, owner-scoped catalog.
+        super::conversations::resource_access(&state.pg_pool,uid,wid).await?;
         state.workspace_access_control.enforce_action(&uid,&wid,Action::Read).await.map_err(|_|error::ErrorForbidden("知识库权限已失效"))?;
         let output=async {
           let session=library::Session::authenticate(&client,uuid,uid,cloud_token).await?;
