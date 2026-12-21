@@ -83,10 +83,14 @@ impl Client {
     path: &str,
     method: Method,
     payload: Option<&Value>,
+    request_id: Option<Uuid>,
   ) -> Result<reqwest::Response> {
     let mut request = self
       .session_http(auth, method, &(self.base.clone() + path))?
       .timeout(Duration::from_secs(600));
+    if let Some(id) = request_id {
+      request = request.header("X-Request-ID", id.to_string());
+    }
     if let Some(payload) = payload {
       request = request.json(payload);
     }

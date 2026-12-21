@@ -1,5 +1,5 @@
 pub(super) mod builtin;
-mod models;
+pub(super) mod models;
 
 use super::conversations::{
   knowledge_account_for, unavailable, workspace_agent_access, workspace_user,
@@ -1162,6 +1162,22 @@ async fn settings_patch(
   body: &Settings,
   shared_scope: bool,
 ) -> actix_web::Result<Value> {
+  if let Some(id) = body
+    .advanced_settings
+    .get("question_suggestions")
+    .and_then(|settings| settings["follow_ups"]["model_id"].as_str())
+    .filter(|id| id.starts_with("custom:"))
+  {
+    if !models::choices(connection, workspace, uid, body.visibility)
+      .await?
+      .iter()
+      .any(|model| model["id"] == id)
+    {
+      return Err(error::ErrorForbidden(
+        "追问生成模型已删除或无权使用，请重新选择",
+      ));
+    }
+  }
   if let Some(id) = body
     .advanced_settings
     .get("rerank_model_id")

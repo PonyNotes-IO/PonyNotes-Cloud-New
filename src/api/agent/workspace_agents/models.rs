@@ -9,7 +9,7 @@ use secrecy::ExposeSecret;
 
 const MARKER: &str = "PonyNotes knowledge chat agent ";
 
-pub(super) async fn choices(
+pub(in crate::api::agent) async fn choices(
   connection: &mut PgConnection,
   workspace: Uuid,
   uid: i64,
@@ -52,7 +52,7 @@ pub(super) async fn selected_choice(
     .ok_or_else(|| error::ErrorForbidden("所选模型已删除或无权使用，请重新选择"))
 }
 
-pub(super) async fn bind(
+pub(in crate::api::agent) async fn bind(
   connection: &mut PgConnection,
   state: &AppState,
   client: &Client,

@@ -137,6 +137,70 @@ fn preferred_model(models: &[Value], kind: &str) -> String {
     String::new()
   }
 }
+async fn provision_service_key(client: &Client, login: &Value, service: &Value) -> Result<String> {
+  let path = format!("tenants/{}/api-keys", display_id(&service["tenant_id"])?);
+  let keys = admin(client, login, &path, Method::GET, None).await?;
+  let name = "PonyNotes workspaces";
+  // Suggested questions require only the read-only Agent capability.
+  let capabilities = [
+    "retrieve",
+    "ingest",
+    "manage_kbs",
+    "manage_datasources",
+    "read_agents",
+  ];
+  let scope =
+    || json!({"name":name,"full_access":false,"knowledge_base_ids":[],"capabilities":capabilities});
+  let key = match &keys["data"] {
+    Value::Null => None,
+    keys => array(keys)?.iter().find(|k| k["name"] == name),
+  };
+  let known = key.and_then(|_| service["api_key"].as_str());
+  let response;
+  let key = if let Some(key) = key {
+    let current: &[Value] = match &key["capabilities"] {
+      Value::Null => &[],
+      values => array(values)?.as_slice(),
+    };
+    let exact = current.len() == capabilities.len()
+      && capabilities
+        .iter()
+        .all(|cap| current.iter().any(|v| v.as_str() == Some(*cap)));
+    if key["full_access"] == true
+      || key["knowledge_base_ids"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+      || !exact
+    {
+      let mut scope = scope();
+      // PUT replaces the expiry; updating capabilities must not remove it.
+      if !key["expires_at"].is_null() {
+        scope["expires_at_unix"] =
+          json!(chrono::DateTime::parse_from_rfc3339(text(key, "expires_at")?)?.timestamp());
+      }
+      response = admin(
+        client,
+        login,
+        &format!("{path}/{}", display_id(&key["id"])?),
+        Method::PUT,
+        Some(&scope),
+      )
+      .await?;
+      &response["data"]
+    } else {
+      key
+    }
+  } else {
+    response = admin(client, login, &path, Method::POST, Some(&scope())).await?;
+    &response["data"]
+  };
+  known
+    .or_else(|| key["token"].as_str())
+    .or_else(|| key["api_key"].as_str())
+    .map(str::to_owned)
+    .ok_or_else(|| anyhow!("missing service key"))
+}
+
 async fn provision(
   client: &Client,
   connection: &mut PgConnection,
@@ -155,48 +219,7 @@ async fn provision(
     tracing::error!(%err, "WeKnora external identity check failed");
     return Err(err);
   }
-  let path = format!("tenants/{}/api-keys", display_id(&service["tenant_id"])?);
-  let keys = admin(client, &login, &path, Method::GET, None).await?;
-  let scope = json!({"name":"PonyNotes workspaces","full_access":false,"knowledge_base_ids":[],
-    "capabilities":["retrieve","ingest","manage_kbs","manage_datasources"]});
-  let key = optional_array(&keys["data"])?
-    .into_iter()
-    .find(|k| k["name"] == "PonyNotes workspaces");
-  let known = key
-    .and_then(|_| service["api_key"].as_str())
-    .map(str::to_owned);
-  let key = if let Some(key) = key {
-    let capabilities = optional_array(&key["capabilities"])?
-      .into_iter()
-      .filter_map(Value::as_str)
-      .collect::<HashSet<_>>();
-    if key["full_access"] == true
-      || key["knowledge_base_ids"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-      || capabilities != HashSet::from(["retrieve", "ingest", "manage_kbs", "manage_datasources"])
-    {
-      admin(
-        client,
-        &login,
-        &format!("{path}/{}", display_id(&key["id"])?),
-        Method::PUT,
-        Some(&scope),
-      )
-      .await?["data"]
-        .clone()
-    } else {
-      key.clone()
-    }
-  } else {
-    admin(client, &login, &path, Method::POST, Some(&scope)).await?["data"].clone()
-  };
-  service["api_key"] = json!(known
-    .or_else(|| key["token"]
-      .as_str()
-      .or_else(|| key["api_key"].as_str())
-      .map(str::to_owned))
-    .ok_or_else(|| anyhow!("missing service key"))?);
+  service["api_key"] = json!(provision_service_key(client, &login, &service).await?);
   let response = admin(client, &login, "models", Method::GET, None).await?;
   let models = optional_array(&response["data"])?
     .into_iter()
@@ -762,4 +785,75 @@ async fn cycle(connection: &mut PgConnection, client: &Client) -> Result<Value> 
     .execute(connection)
     .await?;
   Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::tests::mock_recorded;
+
+  #[tokio::test]
+  async fn service_key_grants_only_the_minimum_recommendation_scope() {
+    let login = json!({"token":"admin"});
+    let update = "PUT /api/v1/tenants/1/api-keys/7 ";
+    let legacy = json!(["retrieve", "ingest", "manage_kbs", "manage_datasources"]);
+    let correct = json!([
+      "read_agents",
+      "manage_datasources",
+      "manage_kbs",
+      "ingest",
+      "retrieve"
+    ]);
+    let mut overbroad = correct.clone();
+    overbroad
+      .as_array_mut()
+      .unwrap()
+      .extend([json!("chat"), json!("manage_agents")]);
+    for (capabilities, write) in [
+      (Value::Null, Some("POST /api/v1/tenants/1/api-keys ")),
+      (legacy, Some(update)),
+      (overbroad, Some(update)),
+      (correct, None),
+    ] {
+      let fresh = capabilities.is_null();
+      let mut service = json!({"tenant_id":1});
+      let listed = if fresh {
+        json!([])
+      } else {
+        service["api_key"] = json!("existing-key");
+        json!([{"id":7,"name":"PonyNotes workspaces","full_access":false,"knowledge_base_ids":[],
+          "capabilities":capabilities,"expires_at":"2030-01-01T00:00:00Z"}])
+      };
+      let mut responses = vec![(
+        "GET /api/v1/tenants/1/api-keys ".into(),
+        200,
+        json!({"data":listed}),
+      )];
+      if let Some(path) = write {
+        let data = if fresh {
+          json!({"token":"new-key"})
+        } else {
+          json!({"id":7})
+        };
+        responses.push((path.into(), 200, json!({"data":data})));
+      }
+      let (client, task, requests) = mock_recorded(responses);
+      let key = provision_service_key(&client, &login, &service)
+        .await
+        .unwrap();
+      assert_eq!(key, if fresh { "new-key" } else { "existing-key" });
+      if write.is_some() {
+        let mut expected = json!({"name":"PonyNotes workspaces","full_access":false,"knowledge_base_ids":[],
+          "capabilities":["retrieve","ingest","manage_kbs","manage_datasources","read_agents"]});
+        if !fresh {
+          expected["expires_at_unix"] = json!(1893456000);
+        }
+        assert_eq!(
+          requests.lock().unwrap().get(1).map(|(_, body)| body),
+          Some(&expected)
+        );
+      }
+      task.join().unwrap();
+    }
+  }
 }

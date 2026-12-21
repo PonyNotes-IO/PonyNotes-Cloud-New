@@ -1,19 +1,19 @@
 use super::{
-  conversation_account, independent_access, resolve_agent, resource_access, unavailable,
-  valid_references, workspace_agent_id, workspace_user, AgentLookup,
+  AgentLookup, conversation_account, independent_access, resolve_agent, resource_access,
+  unavailable, valid_references, workspace_agent_id, workspace_user,
 };
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
-use actix_web::{error, web, HttpResponse};
+use actix_web::{HttpResponse, error, web};
 use ponynotes_weknora::{
+  Client,
   agent_catalog::Selection,
   agent_library, attachments,
   conversations::Visibility,
   library,
   references::{Catalog, Reference},
-  Client,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
@@ -82,11 +82,14 @@ pub(in crate::api::agent) async fn list(
   let enabled = starters["enabled"]
     .as_bool()
     .unwrap_or(suggestions.is_null());
+  if !enabled {
+    return Ok(response(false, Vec::new()));
+  }
   let mode = starters["mode"].as_str().unwrap_or("hybrid");
   let limit = starters["count"].as_u64().unwrap_or(6).clamp(1, 8) as usize;
   let mut curated = Vec::new();
   let mut knowledge = Vec::new();
-  if enabled && mode != "knowledge" {
+  if mode != "knowledge" {
     curated.extend(
       starters["items"]
         .as_array()
@@ -97,7 +100,8 @@ pub(in crate::api::agent) async fn list(
     );
   }
   // @note alone already scopes the draft; do not suggest unrelated library content.
-  let implicit_scope = references.is_empty()
+  let scoped = !references.is_empty();
+  let implicit_scope = !scoped
     && config["retrieve_kb_only_when_mentioned"] != true
     && config["kb_selection_mode"] != "none";
   let explicit: Vec<_> = references
@@ -105,11 +109,7 @@ pub(in crate::api::agent) async fn list(
     .filter(|r| r.kind != "note")
     .collect();
   let explicit_scope = !explicit.is_empty();
-  if enabled
-    && mode != "curated"
-    && agent.source_tenant_id.is_none()
-    && (explicit_scope || implicit_scope)
-  {
+  if mode != "curated" && agent.source_tenant_id.is_none() && (explicit_scope || implicit_scope) {
     let session = library::Session::authenticate(&client, auth.uuid()?, uid, &auth.token)
       .await
       .map_err(unavailable)?;
@@ -177,16 +177,60 @@ pub(in crate::api::agent) async fn list(
       }
     }
   }
-  Ok(
-    HttpResponse::Ok()
-      .insert_header(("Cache-Control", "no-store"))
-      .json(json!({
-        "items": merge(curated, knowledge, limit)
-      })),
-  )
+  let mut items = merge(curated, knowledge, limit);
+  if items.is_empty() {
+    items.extend(default_questions(&agent, &preset, mode, scoped, limit));
+  }
+  Ok(response(true, items))
 }
 
-fn with_reference(
+fn response(enabled: bool, items: Vec<Value>) -> HttpResponse {
+  HttpResponse::Ok()
+    .insert_header(("Cache-Control", "no-store"))
+    .json(json!({"enabled":enabled,"items":items}))
+}
+
+fn default_questions(
+  agent: &Selection,
+  preset: &Value,
+  mode: &str,
+  scoped: bool,
+  limit: usize,
+) -> impl Iterator<Item = Value> {
+  let prompts: &[&str] = if scoped
+    || mode != "hybrid"
+    || agent.source_tenant_id.is_some()
+    || preset["is_builtin"] != true
+  {
+    &[]
+  } else {
+    match agent.id.as_str() {
+      "builtin-smart-reasoning" => &[
+        "帮我把一个复杂任务拆成可执行的步骤",
+        "帮我梳理思路，整理一份写作提纲",
+        "怎么比较两种方案的利弊？",
+        "帮我制定一份一周学习计划",
+        "帮我准备一份会议议程",
+        "怎么把零散的待办整理成优先级清单？",
+      ],
+      "builtin-quick-answer" => &[
+        "怎样从知识库里快速找到答案？",
+        "怎样把笔记整理成一份摘要？",
+        "怎么判断一份资料是否可靠？",
+        "怎样提炼一篇文章的关键观点？",
+        "FAQ 和普通文档有什么区别？",
+        "怎么把一个长问题问得更清楚？",
+      ],
+      _ => &[],
+    }
+  };
+  prompts
+    .iter()
+    .take(limit)
+    .map(|question| json!({"question":question,"source":"builtin_default"}))
+}
+
+pub(super) fn with_reference(
   question: &Value,
   sources: &BTreeMap<String, Value>,
   catalog: &Catalog,
@@ -216,7 +260,7 @@ fn with_reference(
   }))
 }
 
-fn merge(curated: Vec<Value>, knowledge: Vec<Value>, limit: usize) -> Vec<Value> {
+pub(super) fn merge(curated: Vec<Value>, knowledge: Vec<Value>, limit: usize) -> Vec<Value> {
   let mut curated = curated.into_iter();
   let mut knowledge = knowledge.into_iter();
   let mut items = Vec::with_capacity(limit);
@@ -278,6 +322,38 @@ mod tests {
     assert_eq!(
       texts(merge(Vec::new(), knowledge, 2)),
       ["one", "FAQ question"]
+    );
+  }
+
+  #[test]
+  fn default_starters_do_not_override_source_selection() {
+    let mut agent = Selection {
+      id: "builtin-smart-reasoning".into(),
+      source_tenant_id: None,
+    };
+    let preset = json!({"is_builtin":true});
+    let items: Vec<_> = default_questions(&agent, &preset, "hybrid", false, 2).collect();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["question"], "帮我把一个复杂任务拆成可执行的步骤");
+    assert!(items[0].get("reference").is_none());
+    assert_eq!(
+      default_questions(&agent, &preset, "hybrid", true, 6).count(),
+      0
+    );
+    for mode in ["knowledge", "curated"] {
+      assert_eq!(
+        default_questions(&agent, &preset, mode, false, 6).count(),
+        0
+      );
+    }
+    assert_eq!(
+      default_questions(&agent, &Value::Null, "hybrid", false, 6).count(),
+      0
+    );
+    agent.source_tenant_id = Some(42);
+    assert_eq!(
+      default_questions(&agent, &preset, "hybrid", false, 6).count(),
+      0
     );
   }
 

@@ -3293,7 +3293,7 @@ async fn native_database_create_recovery_concurrent_settings_and_workspace_sync(
       (
         "GET /api/v1/tenants/1/api-keys ".into(),
         200,
-        json!({"data":[{"id":1,"name":"PonyNotes workspaces","capabilities":["retrieve","ingest","manage_kbs","manage_datasources"]}]}),
+        json!({"data":[{"id":1,"name":"PonyNotes workspaces","capabilities":["retrieve","ingest","manage_kbs","manage_datasources","read_agents"]}]}),
       ),
       (
         "GET /api/v1/models ".into(),
