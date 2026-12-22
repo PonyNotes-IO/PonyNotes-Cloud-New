@@ -1,6 +1,7 @@
 use super::{check_collab_publish_name, check_view_id_publish_name_conflict};
 use crate::biz::collab::utils::collab_from_doc_state;
 use app_error::AppError;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use collab::core::collab::default_client_id;
 use collab_document::document::Document;
 use database_entity::dto::PublishCollabItem;
@@ -27,15 +28,57 @@ pub(super) async fn check_batch(
   }
 
   // Finish the whole batch before the first write, including uploads to an existing S3 key.
-  let (items, text) = tokio::task::spawn_blocking(move || {
+  let (mut items, text, images) = tokio::task::spawn_blocking(move || {
     let mut text = String::new();
+    let mut images = Vec::new();
+    let mut count = 0;
     for item in &items {
-      append_document(&mut text, item)?;
+      let refs = append_document(&mut text, item)?;
+      count += refs.len();
+      if count > MAX_IMAGES {
+        return Err(too_many_images());
+      }
+      images.push(refs);
     }
-    Ok::<_, AppError>((items, text))
+    Ok::<_, AppError>((items, text, images))
   })
   .await??;
   check_text(&text).await?;
+  // Pin the audited bytes, not a mutable remote URL or a client-supplied approval.
+  let mut remaining = 3 * 1024 * 1024;
+  for (item, refs) in items.iter_mut().zip(images) {
+    let metadata = item
+      .meta
+      .metadata
+      .as_object_mut()
+      .ok_or_else(invalid_document)?;
+    metadata.remove("audited_images");
+    if refs.is_empty() {
+      continue;
+    }
+    let mut sources = Vec::new();
+    let mut pictures = Vec::new();
+    let mut blocks = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (block, source) in refs {
+      let index = match sources.iter().position(|url| url == &source) {
+        Some(i) => i,
+        None => {
+          let bytes = download_image(&source, workspace, remaining).await?;
+          let mime = image_type(&bytes)?;
+          remaining -= bytes.len();
+          check_content(Content::Image(&bytes)).await?;
+          pictures.push(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+          sources.push(source);
+          pictures.len() - 1
+        },
+      };
+      blocks.entry(block).or_default().push(index);
+    }
+    metadata.insert(
+      "audited_images".into(),
+      serde_json::json!({"blocks":blocks,"pictures":pictures}),
+    );
+  }
   Ok(items)
 }
 
@@ -43,7 +86,17 @@ fn invalid_document() -> AppError {
   AppError::InvalidRequest("发布审核无法读取笔记正文，请检查内容后重试".into())
 }
 
-fn append_document(out: &mut String, item: &Item) -> Result<(), AppError> {
+fn append_delta(out: &mut String, delta: &Value) -> Result<(), AppError> {
+  // Join formatting runs before moderation, not the serialized JSON or link metadata.
+  for op in delta.as_array().ok_or_else(invalid_document)? {
+    out.push_str(op["insert"].as_str().ok_or_else(invalid_document)?);
+  }
+  out.push('\n');
+  Ok(())
+}
+
+fn append_document(out: &mut String, item: &Item) -> Result<Vec<(String, String)>, AppError> {
+  let mut images = Vec::new();
   let view = &item.meta.metadata["view"];
   if view["layout"] != 0 {
     return Err(AppError::InvalidRequest(
@@ -68,23 +121,61 @@ fn append_document(out: &mut String, item: &Item) -> Result<(), AppError> {
       return Err(invalid_document());
     }
     let block = data.blocks.get(id).ok_or_else(invalid_document)?;
-    if matches!(block.ty.as_str(), "image" | "video" | "audio" | "file") {
-      return Err(AppError::InvalidRequest(
-        "发布审核暂不支持图片、音视频或附件，请移除后重试".into(),
-      ));
+    match block.ty.as_str() {
+      "image" => {
+        let url = block
+          .data
+          .get("url")
+          .or_else(|| block.data.get("src"))
+          .and_then(Value::as_str)
+          .filter(|s| !s.trim().is_empty())
+          .ok_or_else(invalid_image)?;
+        images.push((id.clone(), url.to_owned()));
+      },
+      "multi_image" => {
+        let raw = block.data.get("images").ok_or_else(invalid_image)?;
+        let decoded;
+        let list = if let Some(s) = raw.as_str() {
+          decoded = serde_json::from_str::<Value>(s).map_err(|_| invalid_image())?;
+          &decoded
+        } else {
+          raw
+        };
+        for image in list
+          .as_array()
+          .filter(|a| !a.is_empty())
+          .ok_or_else(invalid_image)?
+        {
+          let url = image["url"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(invalid_image)?;
+          images.push((id.clone(), url.to_owned()));
+          if let Some(name) = image["name"].as_str() {
+            out.push_str(name);
+            out.push('\n');
+          }
+        }
+      },
+      "video" | "audio" | "file" => {
+        return Err(AppError::InvalidRequest(
+          "发布审核暂不支持音视频或附件，请移除后重试".into(),
+        ))
+      },
+      _ => (),
     }
-    // Rich-text formatting can split a word across adjacent inserts.
-    let key = block
-      .external_id
-      .as_ref()
-      .filter(|s| !s.is_empty())
-      .unwrap_or(id);
-    if let Some(delta) = data.meta.text_map.as_ref().and_then(|map| map.get(key)) {
-      let ops: Vec<Value> = serde_json::from_str(delta).map_err(|_| invalid_document())?;
-      for op in ops {
-        out.push_str(op["insert"].as_str().ok_or_else(invalid_document)?);
-      }
-      out.push('\n');
+    if images.len() > MAX_IMAGES {
+      return Err(too_many_images());
+    }
+    // Match the editor: an existing text entry overrides the block's inline delta.
+    let external = block.external_id.as_ref().filter(|id| !id.is_empty());
+    let inline = block.data.get("delta");
+    let key = external.or_else(|| inline.is_none().then_some(id));
+    if let Some(delta) = key.and_then(|key| data.meta.text_map.as_ref()?.get(key)) {
+      let ops = serde_json::from_str(delta).map_err(|_| invalid_document())?;
+      append_delta(out, &ops)?;
+    } else if let Some(delta) = inline {
+      append_delta(out, delta)?;
     }
     for key in ["name", "icon"] {
       if let Some(value) = block.data.get(key).and_then(Value::as_str) {
@@ -101,10 +192,91 @@ fn append_document(out: &mut String, item: &Item) -> Result<(), AppError> {
       stack.extend(children.iter().rev().map(|child| (child, depth + 1)));
     }
   }
-  if out[body_start..].trim().is_empty() {
+  if images.is_empty() && out[body_start..].trim().is_empty() {
     return Err(invalid_document());
   }
-  Ok(())
+  Ok(images)
+}
+
+const MAX_IMAGES: usize = 12;
+
+fn invalid_image() -> AppError {
+  AppError::InvalidRequest("无法读取发布图片，请确认图片已上传且为 PNG、JPEG 或 WebP 格式".into())
+}
+
+fn too_many_images() -> AppError {
+  AppError::InvalidRequest("每次发布最多支持 12 张图片，图片总大小不能超过 3 MiB".into())
+}
+
+fn image_type(bytes: &[u8]) -> Result<&'static str, AppError> {
+  if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    Ok("image/png")
+  } else if bytes.starts_with(b"\xff\xd8\xff") {
+    Ok("image/jpeg")
+  } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+    Ok("image/webp")
+  } else {
+    Err(invalid_image())
+  }
+}
+
+async fn download_image(source: &str, workspace: &Uuid, limit: usize) -> Result<Vec<u8>, AppError> {
+  use reqwest::Url;
+  let site = std::env::var("APPFLOWY_BASE_URL")
+    .ok()
+    .and_then(|s| Url::parse(&s).ok());
+  let url = Url::options()
+    .base_url(site.as_ref())
+    .parse(source)
+    .map_err(|_| invalid_image())?;
+  let own = site.as_ref().is_some_and(|s| s.origin() == url.origin());
+  if !url.username().is_empty()
+    || url.password().is_some()
+    || url.port().is_some()
+    || !(url.scheme() == "https" || (own && url.scheme() == "http"))
+  {
+    return Err(invalid_image());
+  }
+  if own || url.path().starts_with("/api/file_storage/") {
+    let prefix = format!("/api/file_storage/{workspace}/");
+    let path = url.path().strip_prefix(&prefix).ok_or_else(invalid_image)?;
+    if !own || !(path.starts_with("v1/blob/") || path.starts_with("blob/")) || url.query().is_some()
+    {
+      return Err(invalid_image());
+    }
+  }
+  let host = url.host_str().ok_or_else(invalid_image)?;
+  let addresses: Vec<_> =
+    tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(443)))
+      .await
+      .map_err(|_| invalid_image())?
+      .collect();
+  if addresses.is_empty()
+    || addresses
+      .iter()
+      .any(|a| !crate::api::util::public_ip(a.ip()))
+  {
+    return Err(invalid_image());
+  }
+  let client = Client::builder()
+    .no_proxy()
+    .redirect(Policy::none())
+    .resolve_to_addrs(host, &addresses)
+    .timeout(Duration::from_secs(8))
+    .build()
+    .map_err(|_| unavailable())?;
+  let mut response = client.get(url).send().await.map_err(|_| invalid_image())?;
+  if response.status() != StatusCode::OK {
+    return Err(invalid_image());
+  }
+  let mut bytes = Vec::new();
+  while let Some(chunk) = response.chunk().await.map_err(|_| invalid_image())? {
+    if bytes.len() + chunk.len() > limit {
+      return Err(too_many_images());
+    }
+    bytes.extend_from_slice(&chunk);
+  }
+  Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -119,6 +291,7 @@ fn rejected(labels: &[String]) -> AppError {
   let mut reasons = Vec::new();
   for label in labels {
     let reason = match label.as_str() {
+      "image" => "图片未通过安全审核，请更换后重试",
       "political_content" => "可能包含政治敏感内容",
       "violence" => "可能包含暴力或恐怖内容",
       "sexual_content" => "可能包含色情或性暗示内容",
@@ -148,6 +321,15 @@ fn unavailable() -> AppError {
 }
 
 pub(super) async fn check_text(text: &str) -> Result<(), AppError> {
+  check_content(Content::Text(text)).await
+}
+
+enum Content<'a> {
+  Text(&'a str),
+  Image(&'a [u8]),
+}
+
+async fn check_content(content: Content<'_>) -> Result<(), AppError> {
   static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder()
       .redirect(Policy::none())
@@ -159,25 +341,31 @@ pub(super) async fn check_text(text: &str) -> Result<(), AppError> {
   let url = std::env::var("PONYNOTES_PUBLISH_AUDIT_URL").map_err(|_| unavailable())?;
   let token = std::env::var("PONYNOTES_PUBLISH_AUDIT_TOKEN").map_err(|_| unavailable())?;
   let client = CLIENT.as_ref().map_err(|_| unavailable())?;
-  request_verdict(client, &url, &token, text).await
+  request_verdict(client, &url, &token, content).await
 }
 
 async fn request_verdict(
   client: &Client,
   url: &str,
   token: &str,
-  text: &str,
+  content: Content<'_>,
 ) -> Result<(), AppError> {
-  if token.trim().is_empty() || text.trim().is_empty() {
+  if token.trim().is_empty() {
     return Err(unavailable());
   }
-  let response = client
-    .post(url)
-    .header("X-Publish-Audit-Token", token)
-    .json(&serde_json::json!({ "text": text }))
-    .send()
-    .await
-    .map_err(|_| unavailable())?;
+  let request = client.post(url).header("X-Publish-Audit-Token", token);
+  let response = match content {
+    Content::Text(text) if !text.trim().is_empty() => {
+      request.json(&serde_json::json!({ "text": text }))
+    },
+    Content::Image(bytes) => request
+      .header("Content-Type", "application/octet-stream")
+      .body(bytes.to_owned()),
+    _ => return Err(unavailable()),
+  }
+  .send()
+  .await
+  .map_err(|_| unavailable())?;
   if response.status() != StatusCode::OK {
     return Err(unavailable());
   }
@@ -201,15 +389,23 @@ mod tests {
   use std::net::TcpListener;
 
   fn note(kind: &str, text: &str) -> Item {
+    snapshot(
+      kind,
+      json!({}),
+      json!({
+        "body":json!([{"insert":"正文", "attributes":{"bold":true}}, {"insert":text}]).to_string()
+      }),
+    )
+  }
+
+  fn snapshot(kind: &str, attributes: Value, texts: Value) -> Item {
     let id = Uuid::new_v4();
     let data = serde_json::from_value(json!({
       "page_id":"root", "blocks": {
         "root":{"id":"root", "ty":"page", "parent":"", "children":"children", "data":{}},
-        "p":{"id":"p", "ty":kind, "parent":"root", "children":"nested", "data":{},
+        "p":{"id":"p", "ty":kind, "parent":"root", "children":"nested", "data":attributes,
              "external_id":"body", "external_type":"text"}
-      }, "meta":{"children_map":{"children":["p"],"nested":[]}, "text_map":{
-        "body":json!([{"insert":"正文", "attributes":{"bold":true}}, {"insert":text}]).to_string()
-      }}
+      }, "meta":{"children_map":{"children":["p"],"nested":[]}, "text_map":texts}
     }))
     .unwrap();
     let doc = Document::create(&id.to_string(), data, default_client_id()).unwrap();
@@ -233,6 +429,38 @@ mod tests {
   }
 
   #[test]
+  fn reads_inline_news_blocks_and_prefers_edited_external_text() {
+    let attrs = json!({"delta":[
+      {"insert":"新闻", "attributes":{"bold":true}},
+      {"insert":"来源", "attributes":{"href":"https://example.org"}}
+    ]});
+    let mut text = String::new();
+    append_document(
+      &mut text,
+      &snapshot("bulleted_list", attrs.clone(), json!({})),
+    )
+    .unwrap();
+    assert_eq!(text, "note-url\n真实标题\n新闻来源\n");
+    text.clear();
+    let edited = json!({"body":json!([{"insert":"新版正文"}]).to_string()});
+    append_document(&mut text, &snapshot("heading", attrs, edited)).unwrap();
+    assert_eq!(text, "note-url\n真实标题\n新版正文\n");
+  }
+
+  #[test]
+  fn invalid_or_empty_inline_content_never_passes_as_title_only() {
+    for delta in [
+      json!([]),
+      json!([{"insert":"  "}]),
+      json!([{"insert":"开头"},{"insert":{"image":"x"}}]),
+      json!("invalid"),
+    ] {
+      let item = snapshot("paragraph", json!({"delta":delta}), json!({}));
+      assert!(append_document(&mut String::new(), &item).is_err());
+    }
+  }
+
+  #[test]
   fn refuses_unreviewable_content_instead_of_only_checking_title() {
     let mut broken = note("paragraph", "内容");
     broken.data.clear();
@@ -243,6 +471,29 @@ mod tests {
       &note("paragraph", &"a".repeat(MAX_TEXT_BYTES))
     )
     .is_err());
+  }
+
+  #[test]
+  fn images_are_required_even_with_no_text() {
+    let url = "https://example.org/p.png";
+    for attrs in [json!({"url":url}), json!({"src":url})] {
+      let image = snapshot("image", attrs, json!({}));
+      assert_eq!(
+        append_document(&mut String::new(), &image).unwrap(),
+        [("p".to_string(), url.to_string())]
+      );
+    }
+    let group = json!([{"url":url,"name":"图一"},{"url":url}]);
+    for images in [group.clone(), json!(group.to_string())] {
+      let mut text = String::new();
+      let item = snapshot("multi_image", json!({"images":images}), json!({}));
+      assert_eq!(append_document(&mut text, &item).unwrap().len(), 2);
+      assert!(text.contains("图一"));
+    }
+    for kind in ["multi_image", "audio", "video", "file"] {
+      assert!(append_document(&mut String::new(), &note(kind, "有正文")).is_err());
+    }
+    assert!(image_type(b"<svg/>").is_err());
   }
 
   #[actix_web::test]
@@ -279,7 +530,7 @@ mod tests {
     let handle = server.handle();
     actix_web::rt::spawn(server);
     let client = Client::builder().no_proxy().build().unwrap();
-    request_verdict(&client, &url, "test-only", "pass")
+    request_verdict(&client, &url, "test-only", Content::Text("pass"))
       .await
       .unwrap();
     for decision in [
@@ -291,7 +542,7 @@ mod tests {
       "offline",
       "invalid",
     ] {
-      let error = request_verdict(&client, &url, "test-only", decision)
+      let error = request_verdict(&client, &url, "test-only", Content::Text(decision))
         .await
         .unwrap_err();
       let expected = match decision {
@@ -307,7 +558,9 @@ mod tests {
       assert!(matches!(error, AppError::InvalidRequest(message) if message == expected));
     }
     for token in ["", "wrong"] {
-      assert!(request_verdict(&client, &url, token, "pass").await.is_err());
+      assert!(request_verdict(&client, &url, token, Content::Text("pass"))
+        .await
+        .is_err());
     }
     handle.stop(false).await;
   }
