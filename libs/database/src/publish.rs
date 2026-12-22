@@ -301,12 +301,30 @@ pub async fn insert_or_replace_publish_collabs(
   .await?;
 
   if res.rows_affected() != item_count as u64 {
-    tracing::warn!(
-      "Failed to insert or replace publish collab meta batch, workspace_id: {}, publisher_uuid: {}, rows_affected: {}, item_count: {}",
-      workspace_id, publisher_uuid, res.rows_affected(), item_count
-    );
+    return Err(AppError::Internal(anyhow::anyhow!(
+      "Incomplete publication batch"
+    )));
   }
 
+  // The admin console must see the decision for this snapshot, not a previous revision.
+  sqlx::query(
+    r#"INSERT INTO af_publish_audit
+         (workspace_id, view_id, publish_name, published_by, audit_status, risk_level,
+          label, action, provider, audited_at, operator, created_at, updated_at)
+       SELECT workspace_id, view_id, publish_name, published_by, 'pass', 'none',
+              'normal', 'none', 'aliyun', now(), 'cloud', now(), now()
+       FROM af_published_collab WHERE workspace_id = $1 AND view_id = ANY($2)
+       ON CONFLICT (workspace_id, view_id) DO UPDATE SET
+         publish_name = excluded.publish_name, published_by = excluded.published_by,
+         audit_status = excluded.audit_status, risk_level = excluded.risk_level,
+         label = excluded.label, action = excluded.action, provider = excluded.provider,
+         reason = NULL, raw_response = NULL, content_excerpt = NULL,
+         audited_at = now(), operator = excluded.operator, updated_at = now()"#,
+  )
+  .bind(workspace_id)
+  .bind(&view_ids)
+  .execute(txn.as_mut())
+  .await?;
   txn.commit().await?;
   Ok(())
 }

@@ -41,6 +41,8 @@ use crate::{
 
 use appflowy_collaborate::ws2::WorkspaceCollabInstanceCache;
 
+mod audit;
+
 async fn check_workspace_owner_or_publisher(
   pg_pool: &PgPool,
   user_uuid: &Uuid,
@@ -317,16 +319,7 @@ impl PublishedCollabStore for PublishedCollabPostgresStore {
     workspace_id: &Uuid,
     user_uuid: &Uuid,
   ) -> Result<(), AppError> {
-    for publish_item in &publish_items {
-      check_collab_publish_name(publish_item.meta.publish_name.as_str())?;
-      check_view_id_publish_name_conflict(
-        &self.pg_pool,
-        workspace_id,
-        &publish_item.meta.view_id,
-        publish_item.meta.publish_name.as_str(),
-      )
-      .await?;
-    }
+    let publish_items = audit::check_batch(&self.pg_pool, workspace_id, publish_items).await?;
     let publish_items_batch_size = publish_items.len() as i64;
     let result =
       insert_or_replace_publish_collabs(&self.pg_pool, workspace_id, user_uuid, publish_items)
@@ -447,18 +440,10 @@ impl PublishedCollabStore for PublishedCollabS3StoreWithPostgresFallback {
     workspace_id: &Uuid,
     user_uuid: &Uuid,
   ) -> Result<(), AppError> {
+    let publish_items = audit::check_batch(&self.pg_pool, workspace_id, publish_items).await?;
     let publish_items_batch_size = publish_items.len() as i64;
     let mut handles: Vec<tokio::task::JoinHandle<()>> = vec![];
     for publish_item in &publish_items {
-      check_collab_publish_name(publish_item.meta.publish_name.as_str())?;
-      check_view_id_publish_name_conflict(
-        &self.pg_pool,
-        workspace_id,
-        &publish_item.meta.view_id,
-        publish_item.meta.publish_name.as_str(),
-      )
-      .await?;
-
       let object_key = get_collab_s3_key(workspace_id, &publish_item.meta.view_id);
       let data = publish_item.data.clone();
       let bucket_client = self.bucket_client.clone();
@@ -628,6 +613,13 @@ async fn patch_collabs(
     }
   }
   check_workspace_owner_or_publisher(pg_pool, user_uuid, workspace_id, &view_ids).await?;
+  let names = patches
+    .iter()
+    .filter_map(|patch| patch.publish_name.as_deref())
+    .collect::<Vec<_>>();
+  if !names.is_empty() {
+    audit::check_text(&names.join("\n")).await?;
+  }
 
   let mut txn = pg_pool.begin().await?;
   update_published_collabs(&mut txn, workspace_id, patches).await?;
