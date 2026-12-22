@@ -2,6 +2,12 @@
 
 服务器目录：`/opt/ponynotes`。Cloud、Worker、Java 后端和依赖均由 Docker Compose 管理，数据保存在命名卷，仅 Nginx 的 80 端口对外发布。
 
+## 笔记发布审核
+
+- 在 Compose 的 `.env` 中为 Cloud 和 Java 后台配置同一个独立随机密钥 `PONYNOTES_PUBLISH_AUDIT_TOKEN`，阿里云 `ALIYUN_CONTENT_AUDIT_AK`、`ALIYUN_CONTENT_AUDIT_SK` 只注入 Java 后台。不要把密钥打进客户端或提交到仓库。
+- 先更新 Java 后台及 `/s/` 转发，再部署 Cloud 并应用数据库迁移，最后更新客户端。Cloud 的 `PONYNOTES_PUBLISH_AUDIT_URL` 指向内网 `http://web-backend:8080/internal/publish-audit`，不要把此接口反代到公网。
+- 使用客户端发布一篇中文文档，确认审核通过后可在浏览器直接查看 `/s/{workspaceId}/{viewId}`，后台显示通过。未通过或审核服务不可用时不写入新快照。旧 `/share` 仍唤起 App。
+
 ## 日常更新 Cloud API：本地构建并上传镜像
 
 在工作区根目录运行（Docker Desktop 使用 Linux 容器，Python 需安装 Paramiko）：

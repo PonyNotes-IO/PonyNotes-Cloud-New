@@ -102,6 +102,9 @@ services:
     <<: *service
     image: ponynotes/cloud:20261028
     env_file: ./config/cloud.env
+    environment:
+      PONYNOTES_PUBLISH_AUDIT_URL: http://web-backend:8080/internal/publish-audit
+      PONYNOTES_PUBLISH_AUDIT_TOKEN: ${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
     depends_on:
       gotrue:
         condition: service_healthy
@@ -128,6 +131,9 @@ services:
   web_backend:
     <<: *service
     image: eclipse-temurin:17-jre-jammy
+    networks:
+      default:
+        aliases: [web-backend]
     working_dir: /app
     command: [java, -Xms128m, -Xmx768m, -Dfile.encoding=UTF-8, -jar, /app/app.jar, --spring.profiles.active=server]
     environment:
@@ -142,6 +148,9 @@ services:
       SPRING_REDIS_DATABASE: "1"
       SPRING_DEVTOOLS_RESTART_ENABLED: "false"
       PONYNOTES_CLOUD_URL: http://appflowy_cloud:8000
+      PONYNOTES_PUBLISH_AUDIT_TOKEN: ${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
+      ALIYUN_CONTENT_AUDIT_AK: ${ALIYUN_CONTENT_AUDIT_AK:-}
+      ALIYUN_CONTENT_AUDIT_SK: ${ALIYUN_CONTENT_AUDIT_SK:-}
       RUOYI_PROFILE: /app/uploads
       TOKEN_SECRET: ${WEB_TOKEN_SECRET:?}
       FRONTEND_DOMAIN: http://47.94.42.183
