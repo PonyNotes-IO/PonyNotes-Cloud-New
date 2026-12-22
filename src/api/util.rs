@@ -10,6 +10,7 @@ use chrono::Utc;
 use collab_rt_entity::user::RealtimeUser;
 use collab_rt_protocol::validate_encode_collab;
 use database_entity::dto::CollabParams;
+use std::net::IpAddr;
 use std::str::FromStr;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
@@ -217,6 +218,28 @@ pub(crate) fn ai_model_from_header(req: &HttpRequest) -> &str {
     .get("ai-model")
     .and_then(|header| header.to_str().ok())
     .unwrap_or("Default")
+}
+
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
+  match ip {
+    IpAddr::V4(v) => {
+      let [a, b, c, _] = v.octets();
+      !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)))
+        || (a == 198 && (b == 18 || b == 19 || b == 51))
+        || (a == 203 && b == 0 && c == 113))
+    },
+    IpAddr::V6(v) => {
+      let [a, b, ..] = v.segments();
+      (0x2000..0x4000).contains(&a) && a != 0x2002 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+    },
+  }
 }
 
 #[cfg(test)]
