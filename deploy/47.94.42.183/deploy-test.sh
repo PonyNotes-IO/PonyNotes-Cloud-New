@@ -63,6 +63,11 @@ if ! "$cloud_only"; then
   bash build-gotrue.sh
 fi
 bash build-cloud.sh
+browser=false
+if grep -Eq '^PONYNOTES_PUBLISH_BROWSER_TOKEN=.+$' .env; then
+  browser=true
+  docker build -t "ponynotes/publish-browser:$release" source/services/publish-browser
+fi
 if ! "$cloud_only"; then
   echo '[2/4] Build Web-Desktop Java backend'
   docker run --rm -v "$root/web-source:/workspace" -v ponynotes_maven_cache:/root/.m2 -w /workspace \
@@ -74,10 +79,10 @@ echo '[3/4] Back up PostgreSQL and apply Cloud migrations'
 docker compose exec -T postgres pg_dump -U postgres -d ponynotes -Fc > "$backup/postgres.dump"
 python3 migrate-cloud.py
 
-python3 - "$release" "$cloud_only" <<'PY'
+python3 - "$release" "$cloud_only" "$browser" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
-release, cloud_only = sys.argv[1:]
+release, cloud_only, browser = sys.argv[1:]
 override = Path('compose.override.yaml')
 data = json.loads(subprocess.check_output(['docker', 'compose', '-f', str(override),
     'config', '--format', 'json', '--no-interpolate'], text=True)) if override.exists() else {}
@@ -86,6 +91,15 @@ for name in ['appflowy_cloud', 'appflowy_worker']:
     services.setdefault(name, {})['image'] = 'ponynotes/cloud:' + release
 if cloud_only != 'true':
     services.setdefault('gotrue', {})['image'] = 'ponynotes/gotrue:' + release
+if browser == 'true':
+    spec = json.loads(subprocess.check_output(['docker', 'compose', '-f', 'source/services/publish-browser/compose.yaml',
+        '--profile', 'publish-audit', 'config', '--format', 'json', '--no-interpolate'], text=True))['services']['publish-browser']
+    spec.pop('build')
+    spec.pop('profiles')
+    spec['security_opt'].append('seccomp=./source/services/publish-browser/seccomp.json')
+    spec['image'] = 'ponynotes/publish-browser:' + release
+    services['publish-browser'] = spec
+    services['appflowy_cloud'].setdefault('environment', {})['PONYNOTES_PUBLISH_BROWSER_TOKEN'] = '${PONYNOTES_PUBLISH_BROWSER_TOKEN}'
 Path('compose.override.yaml.next').write_text('# Managed by deploy-test.py\n' + json.dumps(data, indent=2) + '\n')
 PY
 mv compose.override.yaml.next compose.override.yaml
@@ -98,6 +112,9 @@ fi
 echo '[4/4] Update services and check real authentication/API requests'
 if ! "$cloud_only"; then
   docker compose up -d --no-deps --pull never --wait --wait-timeout 120 gotrue
+fi
+if "$browser"; then
+  docker compose up -d --no-deps --pull never --wait --wait-timeout 120 publish-browser
 fi
 docker compose up -d --no-deps --pull never --wait --wait-timeout 300 appflowy_cloud
 if "$cloud_only"; then

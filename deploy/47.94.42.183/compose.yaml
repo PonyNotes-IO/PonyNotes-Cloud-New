@@ -98,12 +98,18 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  publish-browser:
+    extends:
+      file: ../../services/publish-browser/compose.yaml
+      service: publish-browser
+    security_opt: [seccomp=../../services/publish-browser/seccomp.json]
   appflowy_cloud:
     <<: *service
     image: ponynotes/cloud:20261028
     env_file: ./config/cloud.env
     environment:
       PONYNOTES_PUBLISH_AUDIT_URL: http://web-backend:8080/internal/publish-audit
+      PONYNOTES_PUBLISH_BROWSER_TOKEN: ${PONYNOTES_PUBLISH_BROWSER_TOKEN:-}
       APPFLOWY_BASE_URL: ${APPFLOWY_BASE_URL:-http://47.94.42.183}
       PONYNOTES_PUBLISH_AUDIT_TOKEN: ${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
     depends_on:
