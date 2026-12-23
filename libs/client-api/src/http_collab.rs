@@ -23,10 +23,10 @@ use futures::Stream;
 use futures_util::stream;
 use prost::Message;
 use rayon::prelude::*;
-use reqwest::{Body, Method};
-use serde::Serialize;
+use reqwest::{Body, Method, StatusCode};
+use serde::{Deserialize, Serialize};
 use shared_entity::dto::workspace_dto::{CollabResponse, CollabTypeParam, EmbeddedCollabQuery};
-use shared_entity::response::AppResponseError;
+use shared_entity::response::{AppResponse, AppResponseError, ErrorCode};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Cursor;
@@ -486,10 +486,59 @@ impl Client {
     let resp = self
       .http_client_with_auth(Method::POST, &url)
       .await?
+      .query(&[("async", true)])
+      .timeout(Duration::from_secs(115))
       .body(Body::wrap_stream(publish_collab_stream))
       .send()
       .await?;
-    process_response_error(resp).await
+    let response = AppResponse::<PublishJob>::from_response(resp).await?;
+    let Some(job_id) = publish_job_id(response)? else {
+      // Older servers ignore the query and complete publication synchronously.
+      return Ok(());
+    };
+
+    let job_url = format!("{url}/jobs/{job_id}");
+    tokio::time::timeout(Duration::from_secs(35 * 60), async {
+      let mut delay = Duration::from_secs(1);
+      loop {
+        tokio::time::sleep(delay).await;
+        if publish_job_complete(self.publish_job_status(&job_url).await)? {
+          return Ok(());
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+      }
+    })
+    .await
+    .map_err(|_| {
+      AppResponseError::new(
+        ErrorCode::RequestTimeout,
+        "发布审核等待超时，请稍后查看发布状态",
+      )
+    })?
+  }
+
+  async fn publish_job_status(&self, url: &str) -> Result<PublishJobStatus, AppResponseError> {
+    let resp = self
+      .http_client_with_auth(Method::GET, url)
+      .await?
+      .timeout(Duration::from_secs(20))
+      .send()
+      .await?;
+    let status = resp.status();
+    if status.is_server_error()
+      || matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+      )
+    {
+      return Ok(PublishJobStatus::Pending);
+    }
+    // A connection can drop after the headers arrive. Retry the GET, never the upload.
+    match AppResponse::<PublishJobStatus>::from_response(resp).await {
+      Ok(response) => response.into_data(),
+      Err(err) if err.is::<reqwest::Error>() => Ok(PublishJobStatus::Pending),
+      Err(err) => Err(err.into()),
+    }
   }
 
   pub async fn check_if_row_document_collab_exists(
@@ -614,6 +663,52 @@ impl Client {
   }
 }
 
+#[derive(Deserialize)]
+struct PublishJob {
+  job_id: Uuid,
+}
+
+fn publish_job_id(response: AppResponse<PublishJob>) -> Result<Option<Uuid>, AppResponseError> {
+  if response.is_ok() {
+    Ok(response.data.map(|job| job.job_id))
+  } else {
+    Err(AppResponseError::new(response.code, response.message))
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum PublishJobStatus {
+  Pending,
+  Pass,
+  Failed { message: Option<String> },
+}
+
+fn publish_job_complete(
+  status: Result<PublishJobStatus, AppResponseError>,
+) -> Result<bool, AppResponseError> {
+  match status {
+    Ok(PublishJobStatus::Pending) => Ok(false),
+    Ok(PublishJobStatus::Pass) => Ok(true),
+    Ok(PublishJobStatus::Failed { message }) => {
+      let reason = match message {
+        Some(message) if message.contains("发布审核") => message,
+        Some(message) if !message.trim().is_empty() => format!("发布审核失败：{message}"),
+        _ => "发布审核失败，请稍后重试".into(),
+      };
+      Err(AppResponseError::new(ErrorCode::InvalidRequest, reason))
+    },
+    Err(err) => match err.code {
+      ErrorCode::NetworkError
+      | ErrorCode::RequestTimeout
+      | ErrorCode::ServiceTemporaryUnavailable
+      | ErrorCode::RetryLater
+      | ErrorCode::TooManyRequests => Ok(false),
+      _ => Err(err),
+    },
+  }
+}
+
 struct RetryGetCollabCondition;
 impl Condition<AppResponseError> for RetryGetCollabCondition {
   fn should_retry(&mut self, error: &AppResponseError) -> bool {
@@ -715,5 +810,54 @@ impl Action for GetCollabAction {
         .await?;
       process_response_data::<CollabResponse>(resp).await
     })
+  }
+}
+
+#[cfg(test)]
+mod publish_tests {
+  use super::*;
+
+  #[test]
+  fn publish_accepts_legacy_success_but_not_missing_or_invalid_job_ids() {
+    let parse = |json| publish_job_id(serde_json::from_str(json).unwrap());
+    assert_eq!(parse(r#"{"code":0}"#).unwrap(), None);
+    assert_eq!(parse(r#"{"code":0,"data":null}"#).unwrap(), None);
+    let id = Uuid::from_u128(42);
+    let response = format!(r#"{{"code":0,"data":{{"job_id":"{id}"}}}}"#);
+    assert_eq!(parse(&response).unwrap(), Some(id));
+    assert!(serde_json::from_str::<AppResponse<PublishJob>>(r#"{"code":0,"data":{}}"#).is_err());
+    let rejected = parse(r#"{"code":1008,"message":"发布审核未通过"}"#).unwrap_err();
+    assert_eq!(rejected.message, "发布审核未通过");
+  }
+
+  #[test]
+  fn only_pass_completes_review_and_rejection_keeps_each_filename() {
+    let check = |json| publish_job_complete(Ok(serde_json::from_str(json).unwrap()));
+    assert!(!check(r#"{"status":"pending"}"#).unwrap());
+    assert!(check(r#"{"status":"pass"}"#).unwrap());
+    let error = check(
+      r#"{"status":"failed","message":"发布审核未通过：视频：片段.mp4\n音频：访谈.wav"}"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+      error.message,
+      "发布审核未通过：视频：片段.mp4\n音频：访谈.wav"
+    );
+    let named = check(r#"{"status":"failed","message":"视频审核未通过：片段.mp4"}"#).unwrap_err();
+    assert_eq!(named.message, "发布审核失败：视频审核未通过：片段.mp4");
+    let failure = check(r#"{"status":"failed"}"#).unwrap_err();
+    assert!(failure.message.starts_with("发布审核"));
+    assert!(serde_json::from_str::<PublishJobStatus>(r#"{"status":"unknown"}"#).is_err());
+  }
+
+  #[test]
+  fn transient_errors_retry_but_permission_errors_stop_polling() {
+    let check = |code| publish_job_complete(Err(AppResponseError::new(code, "")));
+    assert!(!check(ErrorCode::NetworkError).unwrap());
+    assert!(!check(ErrorCode::RequestTimeout).unwrap());
+    assert_eq!(
+      check(ErrorCode::UserUnAuthorized).unwrap_err().code,
+      ErrorCode::UserUnAuthorized
+    );
   }
 }
