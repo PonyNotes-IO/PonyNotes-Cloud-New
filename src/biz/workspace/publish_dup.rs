@@ -1108,12 +1108,18 @@ impl PublishCollabDuplicator {
     let result = select_published_metadata_for_view_id(&self.pg_pool, view_id).await?;
     match result {
       Some((workspace_id, js_val)) => {
+        if js_val.get("audited_database").is_some() {
+          return Err(AppError::InvalidRequest("此数据库仅支持在网页中查看".into()));
+        }
         let metadata = serde_json::from_value(js_val)?;
         let object_key = format!("published-collab/{}/{}", workspace_id, view_id);
         match self.bucket_client.get_blob(&object_key).await {
           Ok(resp) => Ok(Some((metadata, resp.to_blob()))),
           Err(_) => match select_published_data_for_view_id(&self.pg_pool, view_id).await? {
             Some((js_val, blob)) => {
+              if js_val.get("audited_database").is_some() {
+                return Err(AppError::InvalidRequest("此数据库仅支持在网页中查看".into()));
+              }
               let metadata = serde_json::from_value(js_val)?;
               Ok(Some((metadata, blob)))
             },

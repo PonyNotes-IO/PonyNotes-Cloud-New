@@ -436,6 +436,7 @@ async fn delete_blob_handler(
     .enforce_action(&uid, &workspace_id, Action::Write)
     .await?;
 
+  ensure_not_published(&state, &path).await?;
   // 优先从七牛云删除，失败则尝试MinIO（兼容历史数据）
   if let Some(qiniu_storage) = &state.qiniu_bucket_storage {
     match qiniu_storage.delete_blob(path.clone()).await {
@@ -477,6 +478,7 @@ async fn delete_blob_v1_handler(
     .enforce_action(&uid, &workspace_id, Action::Write)
     .await?;
 
+  ensure_not_published(&state, &path).await?;
   if let Some(qiniu_storage) = &state.qiniu_bucket_storage {
     match qiniu_storage.delete_blob(path.clone()).await {
       Ok(_) => {},
@@ -489,6 +491,22 @@ async fn delete_blob_v1_handler(
   }
 
   Ok(AppResponse::Ok().into())
+}
+
+async fn ensure_not_published(state: &AppState, path: &impl BlobKey) -> Result<(), AppError> {
+  let in_use = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS(SELECT 1 FROM af_publish_asset a JOIN af_published_collab p USING (workspace_id,view_id)
+     WHERE a.workspace_id=$1 AND a.source->>'key'=$2 AND p.unpublished_at IS NULL
+       AND (p.metadata #> '{audited_assets,files}') ? a.id::text)",
+  )
+  .bind(path.workspace_id())
+  .bind(path.object_key())
+  .fetch_one(&state.pg_pool)
+  .await?;
+  if in_use {
+    return Err(AppError::InvalidRequest("公开笔记正在使用此文件，请先更新或撤回发布".into()));
+  }
+  Ok(())
 }
 
 async fn get_blob_by_object_key(

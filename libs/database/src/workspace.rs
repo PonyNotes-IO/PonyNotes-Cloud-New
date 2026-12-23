@@ -1870,8 +1870,8 @@ pub async fn update_import_task_metadata(
 }
 
 #[inline]
-pub async fn select_publish_name_exists(
-  pg_pool: &PgPool,
+pub async fn select_publish_name_exists<'a, E: Executor<'a, Database = Postgres>>(
+  executor: E,
   workspace_uuid: &Uuid,
   publish_name: &str,
 ) -> Result<bool, AppError> {
@@ -1886,9 +1886,9 @@ pub async fn select_publish_name_exists(
       )
     "#,
     workspace_uuid,
-    publish_name
+    publish_name,
   )
-  .fetch_one(pg_pool)
+  .fetch_one(executor)
   .await?;
 
   Ok(exists.unwrap_or(false))

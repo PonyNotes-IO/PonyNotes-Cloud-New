@@ -1,4 +1,6 @@
-use crate::api::util::{client_version_from_headers, realtime_user_for_web_request, PayloadReader};
+mod publish_jobs;
+
+use crate::api::util::{client_version_from_headers, realtime_user_for_web_request};
 use crate::api::util::{compress_type_from_header_value, device_id_from_headers};
 use crate::api::ws::RealtimeServerAddr;
 use crate::biz;
@@ -27,7 +29,7 @@ use crate::biz::workspace::page_view::{
   create_orphaned_view, create_page, create_space, delete_all_pages_from_trash, delete_trash,
   favorite_page, get_page_view_collab, move_page, move_page_cross_space, move_page_to_trash,
   publish_page, reorder_favorite_page, restore_all_pages_from_trash, restore_page_from_trash,
-  unpublish_page, update_page, update_page_collab_data, update_page_extra, update_page_icon,
+  update_page, update_page_collab_data, update_page_extra, update_page_icon,
   update_page_name, update_space,
 };
 use crate::biz::workspace::publish::get_workspace_default_publish_view_info_meta;
@@ -75,7 +77,6 @@ use collab_rt_entity::user::RealtimeUser;
 use collab_rt_entity::RealtimeMessage;
 use collab_rt_protocol::collab_from_encode_collab;
 use database::pg_row::AFReceivedPublishedCollab;
-use database_entity::dto::PublishCollabItem;
 use database_entity::dto::PublishInfo;
 use database_entity::dto::*;
 use indexer::scheduler::{UnindexedCollabTask, UnindexedData};
@@ -452,6 +453,10 @@ pub fn workspace_scope() -> Scope {
                 .route(web::post().to(post_publish_collabs_handler))
                 .route(web::delete().to(delete_published_collabs_handler))
                 .route(web::patch().to(patch_published_collabs_handler)),
+        )
+        .service(
+            web::resource("/{workspace_id}/publish/jobs/{job_id}")
+                .route(web::get().to(publish_jobs::get_status)),
         )
         .service(
             web::resource("/{workspace_id}/folder").route(web::get().to(get_workspace_folder_handler)),
@@ -2093,60 +2098,48 @@ async fn publish_page_handler(
   path: web::Path<(Uuid, Uuid)>,
   payload: Json<PublishPageParams>,
   state: Data<AppState>,
-) -> Result<Json<AppResponse<()>>> {
+) -> publish_jobs::Reply {
   let (workspace_id, view_id) = path.into_inner();
-  let uid = state
-    .user_cache
-    .get_user_uid(&user_uuid)
-    .await
-    .map_err(AppResponseError::from)?;
-  state
-    .workspace_access_control
-    .enforce_role_weak(&uid, &workspace_id, AFRole::Member)
-    .await?;
+  let uid = publish_jobs::member_uid(&state, &workspace_id, &user_uuid).await?;
   let PublishPageParams {
     publish_name,
     visible_database_view_ids,
     comments_enabled,
     duplicate_enabled,
   } = payload.into_inner();
-  publish_page(
-    &state,
-    uid,
-    *user_uuid,
-    workspace_id,
-    view_id,
-    visible_database_view_ids,
-    publish_name,
-    comments_enabled.unwrap_or(true),
-    duplicate_enabled.unwrap_or(true),
+  let permit = publish_jobs::permit()?;
+  publish_jobs::run(
+    state.pg_pool.clone(), workspace_id, *user_uuid, &[view_id], false,
+    move |job_id| async move {
+      let _permit = permit;
+      publish_page(
+        &state,
+        uid,
+        *user_uuid,
+        workspace_id,
+        view_id,
+        job_id,
+        visible_database_view_ids,
+        publish_name,
+        comments_enabled.unwrap_or(true),
+        duplicate_enabled.unwrap_or(true),
+      )
+      .await
+    },
   )
-  .await?;
-  Ok(Json(AppResponse::Ok()))
+  .await
 }
 
 async fn unpublish_page_handler(
   user_uuid: UserUuid,
   path: web::Path<(Uuid, Uuid)>,
   state: Data<AppState>,
-) -> Result<Json<AppResponse<()>>> {
+) -> actix_web::Result<Json<AppResponse<()>>> {
   let (workspace_uuid, view_uuid) = path.into_inner();
-  let uid = state
-    .user_cache
-    .get_user_uid(&user_uuid)
-    .await
-    .map_err(AppResponseError::from)?;
   state
-    .workspace_access_control
-    .enforce_role_weak(&uid, &workspace_uuid, AFRole::Member)
+    .published_collab_store
+    .unpublish_collabs(&workspace_uuid, &[view_uuid], &user_uuid)
     .await?;
-  unpublish_page(
-    state.published_collab_store.as_ref(),
-    workspace_uuid,
-    *user_uuid,
-    view_uuid,
-  )
-  .await?;
   Ok(Json(AppResponse::Ok()))
 }
 
@@ -2522,10 +2515,14 @@ async fn get_v1_published_collab_handler(
   state: Data<AppState>,
 ) -> Result<Json<AppResponse<serde_json::Value>>> {
   let (workspace_namespace, publish_name) = path_param.into_inner();
-  let metadata = state
+  let mut metadata = state
     .published_collab_store
     .get_collab_metadata(&workspace_namespace, &publish_name)
     .await?;
+  if let Some(metadata) = metadata.as_object_mut() {
+    // Serve approved media on demand rather than returning every file as base64.
+    metadata.remove("audited_assets");
+  }
   Ok(Json(AppResponse::Ok().with_data(metadata)))
 }
 
@@ -2534,6 +2531,13 @@ async fn get_published_collab_blob_handler(
   state: Data<AppState>,
 ) -> Result<Vec<u8>> {
   let (publish_namespace, publish_name) = path_param.into_inner();
+  let metadata = state
+    .published_collab_store
+    .get_collab_metadata(&publish_namespace, &publish_name)
+    .await?;
+  if metadata.get("audited_database").is_some() {
+    return Err(AppError::InvalidRequest("此数据库仅支持在网页中查看".into()).into());
+  }
   let collab_data = state
     .published_collab_store
     .get_collab_blob_by_publish_namespace(&publish_namespace, &publish_name)
@@ -2968,92 +2972,39 @@ async fn delete_published_collab_reaction_handler(
   Ok(Json(AppResponse::Ok()))
 }
 
-// FIXME: This endpoint currently has a different behaviour from the publish page endpoint,
-// as it doesn't accept parameters. We will need to deprecate this endpoint and use a new
-// one that accepts parameters.
+#[derive(Deserialize)]
+struct PublishQuery {
+  #[serde(default, rename = "async")]
+  background: bool,
+}
+
 #[instrument(level = "trace", skip_all)]
 async fn post_publish_collabs_handler(
   workspace_id: web::Path<Uuid>,
   user_uuid: UserUuid,
+  query: web::Query<PublishQuery>,
   payload: Payload,
   state: Data<AppState>,
-) -> Result<Json<AppResponse<()>>> {
+) -> publish_jobs::Reply {
   let workspace_id = workspace_id.into_inner();
-
-  let mut accumulator = Vec::<PublishCollabItem<serde_json::Value, Vec<u8>>>::new();
-  let mut payload_reader: PayloadReader = PayloadReader::new(payload);
-
-  loop {
-    let meta: PublishCollabMetadata<serde_json::Value> = {
-      let meta_len = payload_reader.read_u32_little_endian().await?;
-      if meta_len > 4 * 1024 * 1024 {
-        // 4MiB Limit for metadata
-        return Err(AppError::InvalidRequest(String::from("metadata too large")).into());
-      }
-      if meta_len == 0 {
-        break;
-      }
-
-      let mut meta_buffer = vec![0; meta_len as usize];
-      payload_reader.read_exact(&mut meta_buffer).await?;
-      serde_json::from_slice(&meta_buffer)?
-    };
-
-    let data = {
-      let data_len = payload_reader.read_u32_little_endian().await?;
-      if data_len > 32 * 1024 * 1024 {
-        // 32MiB Limit for data
-        return Err(AppError::InvalidRequest(String::from("data too large")).into());
-      }
-      let mut data_buffer = vec![0; data_len as usize];
-      payload_reader.read_exact(&mut data_buffer).await?;
-      data_buffer
-    };
-
-    // Set comments_enabled and duplicate_enabled to true by default, as this is the default
-    // behaviour for the older web version.
-    accumulator.push(PublishCollabItem {
-      meta,
-      data,
-      comments_enabled: true,
-      duplicate_enabled: true,
-    });
-  }
-
-  if accumulator.is_empty() {
-    return Err(
-      AppError::InvalidRequest(String::from("did not receive any data to publish")).into(),
-    );
-  }
-
-  // 云空间容量检查
-  let uid = state.user_cache.get_user_uid(&user_uuid).await?;
-  let total_data_size: i64 = accumulator.iter().map(|item| item.data.len() as i64).sum();
+  let uid = publish_jobs::member_uid(&state, &workspace_id, &user_uuid).await?;
+  let permit = publish_jobs::permit()?;
+  let items = publish_jobs::read_batch(payload).await?;
+  let total_data_size = items.iter().map(|item| item.data.len() as i64).sum();
   check_user_storage_limit(&state.pg_pool, uid, total_data_size).await?;
 
-  // 收集即将发布的 view_id 列表（用于后续清理旧接收记录）
-  let published_view_ids: Vec<Uuid> = accumulator
-    .iter()
-    .map(|item| item.meta.view_id)
-    .collect();
-
-  state
-    .published_collab_store
-    .publish_collabs(accumulator, &workspace_id, &user_uuid)
-    .await?;
-
-  // 重新发布时，删除所有用户已接收的旧副本记录
-  // 这样其他用户下次通过链接打开时会生成新的只读副本
-  for view_id in &published_view_ids {
-    let _ = sqlx::query!(
-      r#"DELETE FROM af_received_published_collab WHERE published_view_id = $1"#,
-      view_id,
-    )
-    .execute(&state.pg_pool)
-    .await;
-  }
-
-  Ok(Json(AppResponse::Ok()))
+  let view_ids: Vec<_> = items.iter().map(|item| item.meta.view_id).collect();
+  publish_jobs::run(
+    state.pg_pool.clone(), workspace_id, *user_uuid, &view_ids, query.background,
+    move |job_id| async move {
+      let _permit = permit;
+      state
+        .published_collab_store
+        .publish_collabs(&state, items, &workspace_id, (uid, &user_uuid), job_id)
+        .await
+    },
+  )
+  .await
 }
 
 async fn patch_published_collabs_handler(
@@ -3061,11 +3012,12 @@ async fn patch_published_collabs_handler(
   user_uuid: UserUuid,
   state: Data<AppState>,
   patches: Json<Vec<PatchPublishedCollab>>,
-) -> Result<Json<AppResponse<()>>> {
+) -> actix_web::Result<Json<AppResponse<()>>> {
   let workspace_id = workspace_id.into_inner();
   if patches.is_empty() {
     return Err(AppError::InvalidRequest("No patches provided".to_string()).into());
   }
+  publish_jobs::member_uid(&state, &workspace_id, &user_uuid).await?;
   state
     .published_collab_store
     .patch_collabs(&workspace_id, &user_uuid, &patches)
@@ -3078,7 +3030,7 @@ async fn delete_published_collabs_handler(
   user_uuid: UserUuid,
   state: Data<AppState>,
   view_ids: Json<Vec<Uuid>>,
-) -> Result<Json<AppResponse<()>>> {
+) -> actix_web::Result<Json<AppResponse<()>>> {
   let workspace_id = workspace_id.into_inner();
   let view_ids = view_ids.into_inner();
   if view_ids.is_empty() {

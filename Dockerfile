@@ -83,7 +83,7 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
     sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list 2>/dev/null || true
 RUN for i in 1 2 3; do \
       apt-get update -y && \
-      apt-get install -y --no-install-recommends --fix-missing openssl ca-certificates curl && \
+      apt-get install -y --no-install-recommends --fix-missing openssl ca-certificates curl ffmpeg && \
       break || \
       (echo "Retry $i failed, cleaning and retrying..." && rm -rf /var/lib/apt/lists/* && sleep 2); \
     done \

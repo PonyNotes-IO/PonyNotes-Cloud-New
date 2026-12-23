@@ -1,4 +1,3 @@
-use super::publish::PublishedCollabStore;
 use crate::api::metrics::AppFlowyWebMetrics;
 use crate::biz::chat::ops::create_chat;
 use crate::biz::collab::database::{
@@ -11,8 +10,7 @@ use crate::biz::collab::folder_view::{
 };
 use crate::biz::collab::ops::get_latest_workspace_database;
 use crate::biz::collab::utils::{
-  batch_get_latest_collab_encoded, collab_to_doc_state, get_latest_collab,
-  get_latest_collab_database_body, DUMMY_UID,
+  batch_get_latest_collab_encoded, collab_to_doc_state, get_latest_collab, DUMMY_UID,
 };
 use crate::state::AppState;
 use anyhow::anyhow;
@@ -40,7 +38,7 @@ use collab_database::views::{
   LayoutSetting, LayoutSettings,
 };
 use collab_database::workspace_database::WorkspaceDatabase;
-use collab_database::{database::DatabaseBody, rows::RowId};
+use collab_database::database::DatabaseBody;
 use collab_document::document::{Document, DocumentBody};
 use collab_document::document_data::default_document_data;
 use collab_entity::{CollabType, EncodedCollab};
@@ -2565,6 +2563,7 @@ pub async fn publish_page(
   user_uuid: Uuid,
   workspace_id: Uuid,
   view_id: Uuid,
+  job_id: Uuid,
   visible_database_view_ids: Option<Vec<Uuid>>,
   publish_name: Option<impl ToString>,
   comments_enabled: bool,
@@ -2624,6 +2623,7 @@ pub async fn publish_page(
   state
     .published_collab_store
     .publish_collabs(
+      state,
       vec![PublishCollabItem {
         meta: PublishCollabMetadata {
           view_id,
@@ -2637,7 +2637,8 @@ pub async fn publish_page(
         duplicate_enabled,
       }],
       &workspace_id,
-      &user_uuid,
+      (uid, &user_uuid),
+      job_id,
     )
     .await?;
   Ok(())
@@ -2661,7 +2662,7 @@ async fn generate_publish_data_for_document(
   Ok(collab.doc_state.to_vec())
 }
 
-async fn generate_publish_data_for_database(
+pub(super) async fn generate_publish_data_for_database(
   pg_pool: &PgPool,
   collab_storage: &Arc<dyn CollabStore>,
   uid: i64,
@@ -2686,20 +2687,36 @@ async fn generate_publish_data_for_database(
       .database_id
   };
   let db_oid = Uuid::parse_str(&db_oid)?;
-  let (db_collab, db_body) =
-    get_latest_collab_database_body(collab_storage, workspace_id, db_oid).await?;
-  let inline_view_id = {
+  let selected = visible_database_view_ids
+    .filter(|ids| !ids.is_empty())
+    .unwrap_or_else(|| vec![view_id]);
+  let db_collab = get_latest_collab(
+    collab_storage,
+    GetCollabOrigin::User { uid },
+    workspace_id,
+    db_oid,
+    CollabType::Database,
+    default_client_id(),
+  )
+  .await?;
+  let row_ids = {
+    let db_body = DatabaseBody::from_collab(
+      &db_collab,
+      Arc::new(NoPersistenceDatabaseCollabService::new(default_client_id())),
+      None,
+    )
+    .ok_or_else(|| AppError::InvalidRequest("无法读取要发布的数据库".into()))?;
     let txn = db_collab.transact();
-    db_body.get_inline_view_id(&txn)
-  };
-  let row_ids: Vec<_> = {
-    let txn = db_collab.transact();
-    db_body
-      .views
-      .get_row_orders(&txn, &inline_view_id)
-      .iter()
-      .flat_map(|ro| Uuid::parse_str(&ro.id))
-      .collect()
+    let mut ids = HashSet::new();
+    for id in &selected {
+      let view = db_body.views.get_view(&txn, &id.to_string()).ok_or_else(|| {
+        AppError::InvalidRequest("要发布的数据库视图已删除，请重新选择".into())
+      })?;
+      for order in view.row_orders {
+        ids.insert(Uuid::parse_str(&order.id)?);
+      }
+    }
+    ids.into_iter().collect::<Vec<_>>()
   };
   let encoded_rows = batch_get_latest_collab_encoded(
     collab_storage,
@@ -2714,47 +2731,13 @@ async fn generate_publish_data_for_database(
     .map(|(oid, encoded_collab)| (oid, encoded_collab.doc_state.to_vec()))
     .collect();
 
-  let row_document_ids: Vec<_> = row_ids
-    .iter()
-    .filter_map(|row_id| {
-      db_body
-        .block
-        .get_row_document_id(&RowId::from(row_id.to_owned()))
-        .and_then(|doc_id| Uuid::parse_str(&doc_id).ok())
-    })
-    .collect();
-  let encoded_row_documents = batch_get_latest_collab_encoded(
-    collab_storage,
-    GetCollabOrigin::User { uid },
-    workspace_id,
-    &row_document_ids,
-    CollabType::Document,
-  )
-  .await?;
-  let row_document_data: HashMap<_, _> = encoded_row_documents
-    .into_iter()
-    .map(|(oid, encoded_collab)| (oid, encoded_collab.doc_state.to_vec()))
-    .collect();
-
   let data = PublishDatabaseData {
     database_collab: collab_to_doc_state(db_collab, CollabType::Database).await?,
     database_row_collabs: row_data,
-    database_row_document_collabs: row_document_data,
-    visible_database_view_ids: visible_database_view_ids.unwrap_or(vec![view_id]),
-    database_relations: HashMap::from([(db_oid, view_id)]),
+    visible_database_view_ids: selected,
+    ..Default::default()
   };
   Ok(serde_json::ser::to_vec(&data)?)
-}
-
-pub async fn unpublish_page(
-  publish_collab_store: &dyn PublishedCollabStore,
-  workspace_id: Uuid,
-  user_uuid: Uuid,
-  view_id: Uuid,
-) -> Result<(), AppError> {
-  publish_collab_store
-    .unpublish_collabs(&workspace_id, &[view_id], &user_uuid)
-    .await
 }
 
 pub async fn get_page_view_collab(

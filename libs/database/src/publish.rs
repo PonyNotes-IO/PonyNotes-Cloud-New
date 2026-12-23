@@ -1,38 +1,82 @@
 use app_error::AppError;
 use chrono::{DateTime, Utc};
 use database_entity::dto::{
-  PatchPublishedCollab, PublishCollabItem, PublishCollabKey, PublishInfo, WorkspaceNamespace,
+  PatchPublishedCollab, PublishCollabItem, PublishInfo, WorkspaceNamespace,
 };
-use sqlx::{Executor, PgPool, Postgres, QueryBuilder};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use crate::pg_row::AFPublishViewWithPublishInfo;
 
-pub async fn select_user_is_collab_publisher_for_all_views(
-  pg_pool: &PgPool,
-  user_uuid: &Uuid,
-  workspace_uuid: &Uuid,
-  view_ids: &[Uuid],
-) -> Result<bool, AppError> {
-  let count = sqlx::query_scalar!(
-    r#"
-      SELECT COUNT(*)
-      FROM af_published_collab
-      WHERE workspace_id = $1
-        AND view_id = ANY($2)
-        AND published_by = (SELECT uid FROM af_user WHERE uuid = $3)
-    "#,
-    workspace_uuid,
-    view_ids,
-    user_uuid,
-  )
-  .fetch_one(pg_pool)
-  .await?;
+pub const PUBLICATION_WITHDRAWN: &str = "发布审核已取消：笔记已撤销发布";
 
-  match count {
-    Some(c) => Ok(c == view_ids.len() as i64),
-    None => Ok(false),
+// Serialize namespace changes, not uploads or moderation. Every writer takes this before touching jobs or snapshots.
+pub async fn lock_publication(
+  txn: &mut Transaction<'_, Postgres>,
+  workspace_id: &Uuid,
+) -> Result<(), AppError> {
+  sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('publication:' || $1::uuid::text, 0))")
+    .bind(workspace_id)
+    .execute(txn.as_mut())
+    .await?;
+  Ok(())
+}
+
+pub async fn cancel_pending_publications(
+  txn: &mut Transaction<'_, Postgres>,
+  workspace_id: &Uuid,
+  view_ids: &[Uuid],
+  message: &str,
+) -> Result<(), AppError> {
+  sqlx::query(
+    "UPDATE af_publish_job SET status = 'failed', message = $3
+     WHERE workspace_id = $1 AND status = 'pending' AND view_ids && $2",
+  )
+  .bind(workspace_id)
+  .bind(view_ids)
+  .bind(message)
+  .execute(txn.as_mut())
+  .await?;
+  Ok(())
+}
+
+pub async fn authorize_publication_change(
+  txn: &mut Transaction<'_, Postgres>,
+  workspace_id: &Uuid,
+  user_uuid: &Uuid,
+  view_ids: &[Uuid],
+  withdrawing: bool,
+) -> Result<(), AppError> {
+  let authorized: bool = sqlx::query_scalar(
+    "WITH member AS (
+       SELECT m.uid, m.role_id FROM af_workspace_member m JOIN af_user u ON u.uid = m.uid
+       WHERE m.workspace_id = $1 AND u.uuid = $2 AND m.role_id IN (1, 2) FOR SHARE OF m
+     )
+     SELECT EXISTS (
+       SELECT 1 FROM member m WHERE m.role_id = 1 OR NOT EXISTS (
+         SELECT 1 FROM unnest($3::uuid[]) AS target(view_id)
+         LEFT JOIN af_published_collab p ON p.workspace_id = $1 AND p.view_id = target.view_id
+         WHERE CASE WHEN p.view_id IS NOT NULL THEN p.published_by <> m.uid
+           ELSE NOT $4 OR EXISTS (
+             SELECT 1 FROM af_publish_job j WHERE j.workspace_id = $1 AND j.status = 'pending'
+               AND j.deadline > clock_timestamp() AND j.requester <> $2
+               AND target.view_id = ANY(j.view_ids)
+           ) END
+       )
+     )",
+  )
+  .bind(workspace_id)
+  .bind(user_uuid)
+  .bind(view_ids)
+  .bind(withdrawing)
+  .fetch_one(txn.as_mut())
+  .await?;
+  if !authorized {
+    return Err(AppError::UserUnAuthorized(
+      "User is not the owner of the workspace or the publisher of the document".into(),
+    ));
   }
+  Ok(())
 }
 
 #[inline]
@@ -247,8 +291,10 @@ pub async fn insert_or_replace_publish_collabs(
   pg_pool: &PgPool,
   workspace_id: &Uuid,
   publisher_uuid: &Uuid,
+  job_id: Uuid,
   publish_items: Vec<PublishCollabItem<serde_json::Value, Vec<u8>>>,
-) -> Result<(), AppError> {
+  s3: bool,
+) -> Result<Vec<(Uuid, Option<String>)>, AppError> {
   let item_count = publish_items.len();
   let mut view_ids: Vec<Uuid> = Vec::with_capacity(item_count);
   let mut publish_names: Vec<String> = Vec::with_capacity(item_count);
@@ -266,6 +312,59 @@ pub async fn insert_or_replace_publish_collabs(
   });
 
   let mut txn = pg_pool.begin().await?;
+  lock_publication(&mut txn, workspace_id).await?;
+  // Claim and complete the receipt in the same transaction as the snapshot.
+  let claimed = sqlx::query(
+    "UPDATE af_publish_job SET status = 'pass'
+     WHERE job_id = $1 AND workspace_id = $2 AND requester = $3 AND status = 'pending'
+       AND deadline > clock_timestamp()",
+  )
+  .bind(job_id)
+  .bind(workspace_id)
+  .bind(publisher_uuid)
+  .execute(txn.as_mut())
+  .await?;
+  if claimed.rows_affected() != 1 {
+    return Err(AppError::InvalidRequest("发布审核已取消或超时，请查看发布状态".into()));
+  }
+  // An asynchronous audit can outlive the publisher's workspace membership.
+  let authorized = sqlx::query_scalar::<_, i32>(
+    "SELECT 1 FROM af_workspace_member m JOIN af_user u ON u.uid=m.uid
+     WHERE m.workspace_id=$1 AND u.uuid=$2 AND m.role_id IN (1,2) FOR SHARE OF m",
+  )
+  .bind(workspace_id)
+  .bind(publisher_uuid)
+  .fetch_optional(txn.as_mut())
+  .await?;
+  if authorized.is_none() {
+    return Err(AppError::NotEnoughPermissions);
+  }
+  let name_conflict: Option<String> = sqlx::query_scalar(
+    "SELECT p.publish_name FROM af_published_collab p
+     JOIN unnest($2::uuid[], $3::text[]) AS candidate(view_id, publish_name) USING (publish_name)
+     WHERE p.workspace_id = $1 AND p.unpublished_at IS NULL AND p.view_id <> candidate.view_id LIMIT 1",
+  )
+  .bind(workspace_id)
+  .bind(&view_ids)
+  .bind(&publish_names)
+  .fetch_optional(txn.as_mut())
+  .await?;
+  if let Some(publish_name) = name_conflict {
+    return Err(AppError::PublishNameAlreadyExists { workspace_id: *workspace_id, publish_name });
+  }
+  let retired = if s3 {
+    sqlx::query_as(
+      "SELECT view_id, metadata->>'audited_s3_snapshot' FROM af_published_collab
+       WHERE workspace_id = $1 AND (view_id = ANY($2) OR publish_name = ANY($3))",
+    )
+    .bind(workspace_id)
+    .bind(&view_ids)
+    .bind(&publish_names)
+    .fetch_all(txn.as_mut())
+    .await?
+  } else {
+    Vec::new()
+  };
   delete_published_collabs(&mut txn, workspace_id, &publish_names).await?;
 
   let res = sqlx::query!(
@@ -325,8 +424,9 @@ pub async fn insert_or_replace_publish_collabs(
   .bind(&view_ids)
   .execute(txn.as_mut())
   .await?;
+  delete_received_published_collabs(&mut txn, &view_ids).await?;
   txn.commit().await?;
-  Ok(())
+  Ok(retired)
 }
 
 #[inline]
@@ -356,58 +456,34 @@ pub async fn select_publish_collab_meta<'a, E: Executor<'a, Database = Postgres>
 pub async fn set_published_collabs_as_unpublished(
   pg_pool: &PgPool,
   workspace_id: &Uuid,
+  user_uuid: &Uuid,
   view_ids: &[Uuid],
-) -> Result<(), AppError> {
-  // 先删除所有接收者的记录，再删除发布记录
-  delete_received_published_collabs_by_view_ids(pg_pool, view_ids).await?;
-
-  // 使用非宏查询避免 SQLX 离线缓存问题
-  let res = sqlx::query(
-    r#"
-      DELETE FROM af_published_collab
-      WHERE workspace_id = $1
-        AND view_id = ANY($2)
-    "#,
+) -> Result<Vec<(Uuid, Option<String>)>, AppError> {
+  let mut txn = pg_pool.begin().await?;
+  lock_publication(&mut txn, workspace_id).await?;
+  authorize_publication_change(&mut txn, workspace_id, user_uuid, view_ids, true).await?;
+  cancel_pending_publications(&mut txn, workspace_id, view_ids, PUBLICATION_WITHDRAWN).await?;
+  delete_received_published_collabs(&mut txn, view_ids).await?;
+  let removed = sqlx::query_as(
+    "DELETE FROM af_published_collab WHERE workspace_id = $1 AND view_id = ANY($2)
+     RETURNING view_id, metadata->>'audited_s3_snapshot'",
   )
   .bind(workspace_id)
   .bind(view_ids)
-  .execute(pg_pool)
+  .fetch_all(txn.as_mut())
   .await?;
-
-  if res.rows_affected() != view_ids.len() as u64 {
-    tracing::error!(
-      "Failed to delete published collabs, workspace_id: {}, view_ids: {:?}, rows_affected: {}",
-      workspace_id,
-      view_ids,
-      res.rows_affected()
-    );
-  }
-
-  Ok(())
+  txn.commit().await?;
+  Ok(removed)
 }
 
-/// 根据 view_ids 删除所有接收该发布文档的用户记录
-pub async fn delete_received_published_collabs_by_view_ids(
-  pg_pool: &PgPool,
+async fn delete_received_published_collabs(
+  txn: &mut Transaction<'_, Postgres>,
   view_ids: &[Uuid],
 ) -> Result<(), AppError> {
-  // 使用非宏查询避免 SQLX 离线缓存问题
-  let res = sqlx::query(
-    r#"
-      DELETE FROM af_received_published_collab
-      WHERE published_view_id = ANY($1)
-    "#,
-  )
+  sqlx::query("DELETE FROM af_received_published_collab WHERE published_view_id = ANY($1)")
   .bind(view_ids)
-  .execute(pg_pool)
+  .execute(txn.as_mut())
   .await?;
-
-  tracing::info!(
-    "Deleted {} received published collab records for view_ids: {:?}",
-    res.rows_affected(),
-    view_ids
-  );
-
   Ok(())
 }
 
@@ -509,25 +585,20 @@ pub async fn select_published_data_for_view_id(
 }
 
 #[inline]
-pub async fn select_published_collab_workspace_view_id<'a, E: Executor<'a, Database = Postgres>>(
-  executor: E,
+pub async fn select_published_collab_s3_snapshot(
+  pool: &PgPool,
   publish_namespace: &str,
   publish_name: &str,
-) -> Result<PublishCollabKey, AppError> {
-  let key = sqlx::query_as!(
-    PublishCollabKey,
-    r#"
-      SELECT workspace_id, view_id
-      FROM af_published_collab
-      WHERE workspace_id = (SELECT workspace_id FROM af_workspace_namespace WHERE namespace = $1)
-      AND publish_name = $2
-    "#,
-    publish_namespace,
-    publish_name,
+) -> Result<(Uuid, Uuid, Option<String>), AppError> {
+  Ok(sqlx::query_as(
+    "SELECT workspace_id, view_id, metadata->>'audited_s3_snapshot' FROM af_published_collab
+     WHERE workspace_id = (SELECT workspace_id FROM af_workspace_namespace WHERE namespace = $1)
+       AND publish_name = $2 AND unpublished_at IS NULL",
   )
-  .fetch_one(executor)
-  .await?;
-  Ok(key)
+  .bind(publish_namespace)
+  .bind(publish_name)
+  .fetch_one(pool)
+  .await?)
 }
 
 #[inline]

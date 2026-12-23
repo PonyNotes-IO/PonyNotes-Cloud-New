@@ -27,6 +27,11 @@ pub async fn start_resource_cleanup_task(pg_pool: PgPool) {
 
 #[instrument(skip_all)]
 pub async fn run_resource_cleanup_task(pg_pool: &PgPool) -> Result<(), AppError> {
+    // Retain receipts for diagnosis and all assets referenced by restorable snapshots.
+    sqlx::query("DELETE FROM af_publish_asset a WHERE a.created_at < now() - interval '30 days'
+        AND NOT EXISTS (SELECT 1 FROM af_published_collab p WHERE p.workspace_id=a.workspace_id
+        AND p.view_id=a.view_id AND (p.metadata #> '{audited_assets,files}') ? a.id::text)")
+        .execute(pg_pool).await?;
     sqlx::query("DELETE FROM af_document_version WHERE expires_at <= NOW()")
         .execute(pg_pool).await?;
     sqlx::query("DELETE FROM af_document_snapshot_activity WHERE expires_at <= NOW()")

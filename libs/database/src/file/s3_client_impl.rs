@@ -25,6 +25,22 @@ use tracing::{debug, error, trace};
 pub type S3BucketStorage = BucketStorage<AwsS3BucketClientImpl>;
 
 impl S3BucketStorage {
+  /// Keep the body streaming and check the audited version on the GET itself.
+  pub async fn read_object(
+    &self,
+    key: &str,
+    range: Option<String>,
+    etag: Option<String>,
+  ) -> Result<aws_sdk_s3::operation::get_object::GetObjectOutput, AppError> {
+    self.client.client.get_object().bucket(&self.client.bucket).key(key)
+      .set_range(range).set_if_match(etag).send().await.map_err(|err| {
+        if err.as_service_error().is_some_and(GetObjectError::is_no_such_key) {
+          AppError::RecordNotFound("object not found".into())
+        } else {
+          AppError::S3ResponseError("object read failed".into())
+        }
+      })
+  }
   pub fn from_bucket_impl(client: AwsS3BucketClientImpl, pg_pool: sqlx::PgPool) -> Self {
     Self::new(client, pg_pool)
   }

@@ -72,7 +72,7 @@ pub trait BlobKey: Send + Sync {
 }
 
 pub struct BucketStorage<C> {
-  client: C,
+  pub(super) client: C,
   pg_pool: PgPool,
 }
 

@@ -26,42 +26,24 @@ use uuid::Uuid;
 use database::{
   file::{s3_client_impl::AwsS3BucketClientImpl, BucketClient, ResponseBlob},
   publish::{
-    insert_or_replace_publish_collabs, select_publish_collab_meta, select_published_collab_blob,
-    select_published_collab_info, select_published_collab_workspace_view_id,
+    authorize_publication_change, cancel_pending_publications, insert_or_replace_publish_collabs,
+    lock_publication, select_publish_collab_meta, select_published_collab_blob,
+    select_published_collab_info, select_published_collab_s3_snapshot,
     select_published_data_for_view_id, select_published_metadata_for_view_id,
-    select_user_is_collab_publisher_for_all_views, select_workspace_publish_namespace_exists,
-    set_published_collabs_as_unpublished, update_non_orginal_workspace_publish_namespace,
+    select_workspace_publish_namespace_exists, set_published_collabs_as_unpublished,
+    update_non_orginal_workspace_publish_namespace,
   },
-  workspace::select_user_is_workspace_owner,
 };
 
 use crate::{
   api::metrics::PublishedCollabMetrics, biz::collab::folder_view::to_dto_folder_view_miminal,
+  state::AppState,
 };
 
 use appflowy_collaborate::ws2::WorkspaceCollabInstanceCache;
 
 mod audit;
-
-async fn check_workspace_owner_or_publisher(
-  pg_pool: &PgPool,
-  user_uuid: &Uuid,
-  workspace_id: &Uuid,
-  view_id: &[Uuid],
-) -> Result<(), AppError> {
-  let is_owner = select_user_is_workspace_owner(pg_pool, user_uuid, workspace_id).await?;
-  if !is_owner {
-    let is_publisher =
-      select_user_is_collab_publisher_for_all_views(pg_pool, user_uuid, workspace_id, view_id)
-        .await?;
-    if !is_publisher {
-      return Err(AppError::UserUnAuthorized(
-        "User is not the owner of the workspace or the publisher of the document".to_string(),
-      ));
-    }
-  }
-  Ok(())
-}
+pub(crate) use audit::media::{asset_scope, MediaStorage};
 
 fn check_collab_publish_name(publish_name: &str) -> Result<(), AppError> {
   const MAX_PUBLISH_NAME_LENGTH: usize = 128;
@@ -84,8 +66,11 @@ fn check_collab_publish_name(publish_name: &str) -> Result<(), AppError> {
   Ok(())
 }
 
-fn get_collab_s3_key(workspace_id: &Uuid, view_id: &Uuid) -> String {
-  format!("published-collab/{}/{}", workspace_id, view_id)
+fn get_collab_s3_key(workspace_id: &Uuid, view_id: &Uuid, snapshot: Option<&str>) -> String {
+  match snapshot {
+    Some(snapshot) => format!("published-collab/{workspace_id}/{view_id}/{snapshot}"),
+    None => format!("published-collab/{workspace_id}/{view_id}"),
+  }
 }
 
 pub async fn set_workspace_namespace(
@@ -256,9 +241,11 @@ async fn check_workspace_namespace(new_namespace: &str) -> Result<(), AppError> 
 pub trait PublishedCollabStore: Sync + Send + 'static {
   async fn publish_collabs(
     &self,
+    state: &AppState,
     published_items: Vec<PublishCollabItem<serde_json::Value, Vec<u8>>>,
     workspace_id: &Uuid,
-    user_uuid: &Uuid,
+    publisher: (i64, &Uuid),
+    job_id: Uuid,
   ) -> Result<(), AppError>;
 
   async fn get_collab_with_view_metadata_by_view_id(
@@ -301,13 +288,14 @@ pub trait PublishedCollabStore: Sync + Send + 'static {
 }
 
 pub struct PublishedCollabPostgresStore {
+  media: MediaStorage,
   metrics: Arc<PublishedCollabMetrics>,
   pg_pool: PgPool,
 }
 
 impl PublishedCollabPostgresStore {
-  pub fn new(metrics: Arc<PublishedCollabMetrics>, pg_pool: PgPool) -> Self {
-    Self { metrics, pg_pool }
+  pub(crate) fn new(metrics: Arc<PublishedCollabMetrics>, pg_pool: PgPool, media: MediaStorage) -> Self {
+    Self { metrics, pg_pool, media }
   }
 }
 
@@ -315,15 +303,20 @@ impl PublishedCollabPostgresStore {
 impl PublishedCollabStore for PublishedCollabPostgresStore {
   async fn publish_collabs(
     &self,
+    state: &AppState,
     publish_items: Vec<PublishCollabItem<serde_json::Value, Vec<u8>>>,
     workspace_id: &Uuid,
-    user_uuid: &Uuid,
+    (uid, user_uuid): (i64, &Uuid),
+    job_id: Uuid,
   ) -> Result<(), AppError> {
-    let publish_items = audit::check_batch(&self.pg_pool, workspace_id, publish_items).await?;
+    let publish_items =
+      audit::check_batch(state, &self.media, workspace_id, uid, publish_items, job_id).await?;
     let publish_items_batch_size = publish_items.len() as i64;
-    let result =
-      insert_or_replace_publish_collabs(&self.pg_pool, workspace_id, user_uuid, publish_items)
-        .await;
+    let result = insert_or_replace_publish_collabs(
+      &self.pg_pool, workspace_id, user_uuid, job_id, publish_items, false,
+    )
+    .await
+    .map(|_| ());
     if result.is_err() {
       self
         .metrics
@@ -396,9 +389,7 @@ impl PublishedCollabStore for PublishedCollabPostgresStore {
     view_ids: &[Uuid],
     user_uuid: &Uuid,
   ) -> Result<(), AppError> {
-    check_workspace_owner_or_publisher(&self.pg_pool, user_uuid, workspace_id, view_ids).await?;
-    // 同时删除 af_published_collab 和 af_received_published_collab 中的记录
-    set_published_collabs_as_unpublished(&self.pg_pool, workspace_id, view_ids).await?;
+    set_published_collabs_as_unpublished(&self.pg_pool, workspace_id, user_uuid, view_ids).await?;
     Ok(())
   }
 
@@ -413,22 +404,37 @@ impl PublishedCollabStore for PublishedCollabPostgresStore {
 }
 
 pub struct PublishedCollabS3StoreWithPostgresFallback {
+  media: MediaStorage,
   metrics: Arc<PublishedCollabMetrics>,
   pg_pool: PgPool,
   bucket_client: AwsS3BucketClientImpl,
 }
 
 impl PublishedCollabS3StoreWithPostgresFallback {
-  pub fn new(
+  pub(crate) fn new(
     metrics: Arc<PublishedCollabMetrics>,
     pg_pool: PgPool,
     bucket_client: AwsS3BucketClientImpl,
+    media: MediaStorage,
   ) -> Self {
     Self {
+      media,
       metrics,
       pg_pool,
       bucket_client,
     }
+  }
+
+  fn retire_objects(&self, keys: Vec<String>) {
+    if keys.is_empty() {
+      return;
+    }
+    let client = self.bucket_client.clone();
+    tokio::spawn(async move {
+      if let Err(err) = client.delete_blobs(keys).await {
+        tracing::warn!(%err, "Failed to remove retired published snapshots");
+      }
+    });
   }
 }
 
@@ -436,46 +442,49 @@ impl PublishedCollabS3StoreWithPostgresFallback {
 impl PublishedCollabStore for PublishedCollabS3StoreWithPostgresFallback {
   async fn publish_collabs(
     &self,
+    state: &AppState,
     publish_items: Vec<PublishCollabItem<serde_json::Value, Vec<u8>>>,
     workspace_id: &Uuid,
-    user_uuid: &Uuid,
+    (uid, user_uuid): (i64, &Uuid),
+    job_id: Uuid,
   ) -> Result<(), AppError> {
-    let publish_items = audit::check_batch(&self.pg_pool, workspace_id, publish_items).await?;
+    let mut publish_items =
+      audit::check_batch(state, &self.media, workspace_id, uid, publish_items, job_id).await?;
     let publish_items_batch_size = publish_items.len() as i64;
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = vec![];
-    for publish_item in &publish_items {
-      let object_key = get_collab_s3_key(workspace_id, &publish_item.meta.view_id);
-      let data = publish_item.data.clone();
-      let bucket_client = self.bucket_client.clone();
-      let metrics = self.metrics.clone();
-      let handle = tokio::spawn(async move {
-        let body = ByteStream::from(data);
-        let result = bucket_client.put_blob(&object_key, body, None).await;
-        if let Err(err) = result {
-          debug!("Failed to publish collab to S3: {}", err);
-        } else {
-          metrics.incr_success_write_count(1);
-        }
-      });
-      handles.push(handle);
+    // An older worker must never overwrite the object referenced by a newer snapshot.
+    let revision = job_id.to_string();
+    let mut staged = Vec::with_capacity(publish_items.len());
+    for item in &mut publish_items {
+      item.meta.metadata["audited_s3_snapshot"] = serde_json::json!(&revision);
+      staged.push(get_collab_s3_key(workspace_id, &item.meta.view_id, Some(&revision)));
     }
-    for handle in handles {
-      handle.await?;
-    }
+    futures_util::future::join_all(publish_items.iter().zip(&staged).map(|(item, key)| async move {
+      let body = ByteStream::from(item.data.clone());
+      if let Err(err) = self.bucket_client.put_blob(key, body, None).await {
+        debug!("Failed to publish collab to S3: {}", err);
+      } else {
+        self.metrics.incr_success_write_count(1);
+      }
+    }))
+    .await;
 
-    let result =
-      insert_or_replace_publish_collabs(&self.pg_pool, workspace_id, user_uuid, publish_items)
-        .await;
-    if result.is_err() {
-      self
-        .metrics
-        .incr_failure_write_count(publish_items_batch_size);
-    } else {
-      self
-        .metrics
-        .incr_fallback_write_count(publish_items_batch_size);
+    match insert_or_replace_publish_collabs(
+      &self.pg_pool, workspace_id, user_uuid, job_id, publish_items, true,
+    )
+    .await {
+      Ok(retired) => {
+        self.metrics.incr_fallback_write_count(publish_items_batch_size);
+        self.retire_objects(retired.into_iter().map(|(view_id, snapshot)| {
+          get_collab_s3_key(workspace_id, &view_id, snapshot.as_deref())
+        }).collect());
+        Ok(())
+      },
+      Err(err) => {
+        self.metrics.incr_failure_write_count(publish_items_batch_size);
+        self.retire_objects(staged);
+        Err(err)
+      },
     }
-    result
   }
 
   async fn get_collab_metadata(
@@ -495,8 +504,8 @@ impl PublishedCollabStore for PublishedCollabS3StoreWithPostgresFallback {
     let result = select_published_metadata_for_view_id(&self.pg_pool, view_id).await?;
     match result {
       Some((workspace_id, js_val)) => {
+        let object_key = get_collab_s3_key(&workspace_id, view_id, js_val["audited_s3_snapshot"].as_str());
         let metadata = serde_json::from_value(js_val)?;
-        let object_key = get_collab_s3_key(&workspace_id, view_id);
         match self.bucket_client.get_blob(&object_key).await {
           Ok(resp) => {
             self.metrics.incr_success_read_count(1);
@@ -542,10 +551,9 @@ impl PublishedCollabStore for PublishedCollabS3StoreWithPostgresFallback {
     publish_namespace: &str,
     publish_name: &str,
   ) -> Result<Vec<u8>, AppError> {
-    let collab_key =
-      select_published_collab_workspace_view_id(&self.pg_pool, publish_namespace, publish_name)
-        .await?;
-    let object_key = get_collab_s3_key(&collab_key.workspace_id, &collab_key.view_id);
+    let (workspace_id, view_id, snapshot) =
+      select_published_collab_s3_snapshot(&self.pg_pool, publish_namespace, publish_name).await?;
+    let object_key = get_collab_s3_key(&workspace_id, &view_id, snapshot.as_deref());
     let resp = self.bucket_client.get_blob(&object_key).await;
     match resp {
       Ok(resp) => {
@@ -575,14 +583,10 @@ impl PublishedCollabStore for PublishedCollabS3StoreWithPostgresFallback {
     view_ids: &[Uuid],
     user_uuid: &Uuid,
   ) -> Result<(), AppError> {
-    check_workspace_owner_or_publisher(&self.pg_pool, user_uuid, workspace_id, view_ids).await?;
-    let object_keys = view_ids
-      .iter()
-      .map(|view_id| get_collab_s3_key(workspace_id, view_id))
-      .collect::<Vec<String>>();
-    self.bucket_client.delete_blobs(object_keys).await?;
-    // 同时删除 af_published_collab 和 af_received_published_collab 中的记录
-    set_published_collabs_as_unpublished(&self.pg_pool, workspace_id, view_ids).await?;
+    let removed = set_published_collabs_as_unpublished(&self.pg_pool, workspace_id, user_uuid, view_ids).await?;
+    self.retire_objects(removed.into_iter().map(|(view_id, snapshot)| {
+      get_collab_s3_key(workspace_id, &view_id, snapshot.as_deref())
+    }).collect());
     Ok(())
   }
 
@@ -609,10 +613,8 @@ async fn patch_collabs(
   for patch in patches {
     if let Some(new_publish_name) = patch.publish_name.as_deref() {
       check_collab_publish_name(new_publish_name)?;
-      check_publish_name_already_exists(pg_pool, workspace_id, new_publish_name).await?;
     }
   }
-  check_workspace_owner_or_publisher(pg_pool, user_uuid, workspace_id, &view_ids).await?;
   let names = patches
     .iter()
     .filter_map(|patch| patch.publish_name.as_deref())
@@ -622,24 +624,19 @@ async fn patch_collabs(
   }
 
   let mut txn = pg_pool.begin().await?;
-  update_published_collabs(&mut txn, workspace_id, patches).await?;
-  txn.commit().await?;
-  Ok(())
-}
-
-/// Checks if the `publish_name` already exists for the workspace
-async fn check_publish_name_already_exists(
-  pg_pool: &PgPool,
-  workspace_id: &Uuid,
-  publish_name: &str,
-) -> Result<(), AppError> {
-  let publish_name_exists = select_publish_name_exists(pg_pool, workspace_id, publish_name).await?;
-  if publish_name_exists {
-    return Err(AppError::PublishNameAlreadyExists {
-      workspace_id: *workspace_id,
-      publish_name: publish_name.to_string(),
-    });
+  lock_publication(&mut txn, workspace_id).await?;
+  authorize_publication_change(&mut txn, workspace_id, user_uuid, &view_ids, false).await?;
+  for name in names {
+    if select_publish_name_exists(txn.as_mut(), workspace_id, name).await? {
+      return Err(AppError::PublishNameAlreadyExists {
+        workspace_id: *workspace_id,
+        publish_name: name.to_owned(),
+      });
+    }
   }
+  update_published_collabs(&mut txn, workspace_id, patches).await?;
+  cancel_pending_publications(&mut txn, workspace_id, &view_ids, "发布审核已取消：发布设置已修改").await?;
+  txn.commit().await?;
   Ok(())
 }
 

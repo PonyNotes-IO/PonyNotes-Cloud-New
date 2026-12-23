@@ -192,6 +192,13 @@ pub async fn run_actix_server(
       .service(chat_scope())
       .service(ws_scope())
       .service(file_storage_scope())
+      .service(crate::biz::workspace::publish::asset_scope(
+        state.pg_pool.clone(),
+        crate::biz::workspace::publish::MediaStorage {
+          primary: state.qiniu_bucket_storage.clone(),
+          legacy: state.bucket_storage.clone(),
+        },
+      ))
       .service(baidu_scope())
       .service(metrics_scope())
       .service(search_scope())
@@ -240,27 +247,6 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
     s3_client.clone(),
     pg_pool.clone(),
   ));
-
-  // Published Collab Storage
-  info!("Setting up Published Collab storage...");
-  let published_collab_store: Arc<dyn PublishedCollabStore> =
-    match config.published_collab.storage_backend {
-      PublishedCollabStorageBackend::Postgres => {
-        info!("Using Postgres as the Published Collab storage backend ...");
-        Arc::new(PublishedCollabPostgresStore::new(
-          metrics.published_collab_metrics.clone(),
-          pg_pool.clone(),
-        ))
-      },
-      PublishedCollabStorageBackend::S3WithPostgresBackup => {
-        info!("Using S3 as the Published Collab storage backend with Postgres as the backup ...");
-        Arc::new(PublishedCollabS3StoreWithPostgresFallback::new(
-          metrics.published_collab_metrics.clone(),
-          pg_pool.clone(),
-          s3_client.clone(),
-        ))
-      },
-    };
 
   // Gotrue
   info!("Connecting to GoTrue...");
@@ -464,6 +450,22 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
     info!("ℹ️ [七牛云S3存储] 未启用，文档文件将存储到MinIO");
     None
   };
+
+  let media = crate::biz::workspace::publish::MediaStorage {
+    primary: qiniu_bucket_storage.clone(),
+    legacy: bucket_storage.clone(),
+  };
+  let published_collab_store: Arc<dyn PublishedCollabStore> =
+    match config.published_collab.storage_backend {
+      PublishedCollabStorageBackend::Postgres => Arc::new(PublishedCollabPostgresStore::new(
+        metrics.published_collab_metrics.clone(), pg_pool.clone(), media,
+      )),
+      PublishedCollabStorageBackend::S3WithPostgresBackup => Arc::new(
+        PublishedCollabS3StoreWithPostgresFallback::new(
+          metrics.published_collab_metrics.clone(), pg_pool.clone(), s3_client.clone(), media,
+        ),
+      ),
+    };
 
   // 启动资源清理定时任务（每24小时）。全部为数据库逻辑删除，不触碰对象存储。
   info!("Setting up resource cleanup task...");
