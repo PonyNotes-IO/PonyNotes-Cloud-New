@@ -260,12 +260,13 @@ mod tests {
        CREATE TABLE af_workspace_member(workspace_id uuid, uid bigint, role_id int);
        CREATE TABLE af_published_collab(workspace_id uuid, view_id uuid, publish_name text,
          published_by bigint, metadata jsonb, blob bytea, comments_enabled boolean,
-         duplicate_enabled boolean, unpublished_at timestamptz,
+         duplicate_enabled boolean, unpublished_at timestamptz, created_at timestamptz DEFAULT now(),
          PRIMARY KEY (workspace_id, view_id), UNIQUE (workspace_id, publish_name));
        CREATE TABLE af_received_published_collab(published_view_id uuid);",
       include_str!("../../../migrations/20261222000000_publish_audit.sql"),
       include_str!("../../../migrations/20261222000001_publish_jobs.sql"),
       include_str!("../../../migrations/20261222001001_publish_job_views.sql"),
+      include_str!("../../../migrations/20261223000000_publish_history.sql"),
     ))
     .execute(pool)
     .await
@@ -353,6 +354,14 @@ mod tests {
       "failed"
     );
     fail(&pool, next, "视频审核未通过").await.unwrap();
+    let attempt: (String, String) = sqlx::query_as(
+      "SELECT status, message FROM af_publish_attempt WHERE job_id = $1",
+    )
+    .bind(next)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attempt, ("failed".into(), "视频审核未通过".into()));
     assert_eq!(
       lookup(&pool, workspace, user, next)
         .await
@@ -429,6 +438,14 @@ mod tests {
     );
     withdrawn.unwrap();
     assert_eq!(blob(&pool, view).await, None);
+    let operators: Vec<Uuid> = sqlx::query_scalar(
+      "SELECT operator_uuid FROM af_publish_revocation WHERE view_id = $1",
+    )
+    .bind(view)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operators, vec![user]);
     insert_or_replace_publish_collabs(
       &pool,
       &workspace,

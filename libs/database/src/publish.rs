@@ -465,11 +465,21 @@ pub async fn set_published_collabs_as_unpublished(
   cancel_pending_publications(&mut txn, workspace_id, view_ids, PUBLICATION_WITHDRAWN).await?;
   delete_received_published_collabs(&mut txn, view_ids).await?;
   let removed = sqlx::query_as(
-    "DELETE FROM af_published_collab WHERE workspace_id = $1 AND view_id = ANY($2)
-     RETURNING view_id, metadata->>'audited_s3_snapshot'",
+    "WITH removed AS (
+       DELETE FROM af_published_collab WHERE workspace_id = $1 AND view_id = ANY($2)
+       RETURNING workspace_id, view_id, published_by, created_at, unpublished_at,
+         coalesce(nullif(btrim(metadata #>> '{view,name}'), ''), publish_name) AS title,
+         octet_length(blob) AS bytes, metadata->>'audited_s3_snapshot' AS snapshot
+     ), logged AS (
+       INSERT INTO af_publish_revocation(workspace_id, view_id, publish_name, published_by,
+                                         operator_uuid, published_at, revoked_at, blob_bytes)
+       SELECT workspace_id, view_id, title, published_by, $3, created_at, clock_timestamp(), bytes
+       FROM removed WHERE unpublished_at IS NULL
+     ) SELECT view_id, snapshot FROM removed",
   )
   .bind(workspace_id)
   .bind(view_ids)
+  .bind(user_uuid)
   .fetch_all(txn.as_mut())
   .await?;
   txn.commit().await?;
