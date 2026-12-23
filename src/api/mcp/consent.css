@@ -1,0 +1,9 @@
+:root { font: 16px/1.55 system-ui, sans-serif; color: #202422; background: #f5f6f5; }
+main { box-sizing: border-box; max-width: 29rem; margin: 8vh auto; padding: 2rem; background: white; border-radius: 12px; }
+h1 { font-size: 1.55rem; }
+label { display: block; margin: 1rem 0; }
+input, button { box-sizing: border-box; font: inherit; padding: .55rem .8rem; border: 1px solid #aeb6b1; border-radius: 5px; }
+input { display: block; width: 100%; margin-top: .35rem; }
+button { cursor: pointer; background: white; margin: .4rem .25rem .15rem 0; }
+#approve, #signin { background: #225640; color: white; }
+[hidden] { display: none !important; }

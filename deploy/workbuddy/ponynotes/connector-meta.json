@@ -1,0 +1,30 @@
+{
+  "name": "小马笔记",
+  "name_zh": "小马笔记",
+  "name_en": "PonyNotes",
+  "description": "Search and read the notes you can access in your PonyNotes workspaces.",
+  "description_zh": "搜索小马笔记工作区里的笔记，阅读正文并返回原文链接。",
+  "description_en": "Search and read the notes you can access in your PonyNotes workspaces.",
+  "source": "ponynotes",
+  "version": "1.1.0",
+  "type": "mcp",
+  "auth_mode": "server-side",
+  "minWorkbuddyVersion": "4.24.0",
+  "examples_zh": [
+    "列出我的小马笔记工作区",
+    "查找项目周报，阅读最近一篇并附上原文链接"
+  ],
+  "examples_en": [
+    "List my PonyNotes workspaces.",
+    "Find my project reports, read the most recent match and include its link."
+  ],
+  "server_auth": {
+    "auth_type": "mcp_oauth",
+    "data": {
+      "mcp_oauth": {
+        "server_url": "https://api.xiaomabiji.com/api/mcp",
+        "scopes": "notes.read"
+      }
+    }
+  }
+}

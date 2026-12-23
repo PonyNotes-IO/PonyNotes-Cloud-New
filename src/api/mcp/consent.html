@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>授权 WorkBuddy 访问小马笔记</title><link rel="stylesheet" href="/api/mcp/oauth/consent.css">
+<script defer src="/api/mcp/oauth/consent.js"></script></head>
+<body><main><h1>连接小马笔记</h1>
+<p id="scope">WorkBuddy 可以查看你有权访问的工作区、搜索笔记和阅读正文。</p>
+<form id="login"><label>小马笔记邮箱或手机号<input id="account" autocomplete="username" required placeholder="手机号请包含国家区号"></label>
+<label id="password-label">密码<input id="password" type="password" autocomplete="current-password" required></label>
+<label id="otp-label" hidden>短信验证码<input id="otp" inputmode="numeric" autocomplete="one-time-code"></label>
+<button id="send" type="button" hidden>发送短信验证码</button><button id="signin">登录小马笔记</button>
+<button type="button" id="switch">使用短信验证码</button></form>
+<section id="decision" hidden><p id="identity"></p><button id="approve">允许只读访问</button>
+<button id="deny">拒绝</button><button id="revoke" hidden>撤销 WorkBuddy 授权</button></section>
+<p id="status" role="status" aria-live="polite"></p></main></body></html>

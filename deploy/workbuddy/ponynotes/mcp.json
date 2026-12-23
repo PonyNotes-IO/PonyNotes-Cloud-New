@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ponynotes": {
+      "type": "streamableHttp",
+      "url": "https://api.xiaomabiji.com/api/mcp",
+      "timeout": 30000
+    }
+  }
+}
