@@ -155,6 +155,7 @@ services:
     image: appflowyinc/appflowy_cloud:latest
     environment:
       - PONYNOTES_PUBLISH_AUDIT_URL=${PONYNOTES_PUBLISH_AUDIT_URL:-}
+      - APPFLOWY_BASE_URL=${APPFLOWY_BASE_URL}
       - PONYNOTES_PUBLISH_AUDIT_TOKEN=${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
       - RUST_LOG=${RUST_LOG:-info}
       - APPFLOWY_ENVIRONMENT=${APPFLOWY_ENVIRONMENT:-local}
