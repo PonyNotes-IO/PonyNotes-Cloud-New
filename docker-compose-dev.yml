@@ -147,6 +147,12 @@ services:
     ports:
       - 9999:9999
 
+  publish-browser:
+    extends:
+      file: ./services/publish-browser/compose.yaml
+      service: publish-browser
+    security_opt: [seccomp=./services/publish-browser/seccomp.json]
+
   appflowy_cloud:
     restart: on-failure
     build:
@@ -157,6 +163,7 @@ services:
       - PONYNOTES_PUBLISH_AUDIT_URL=${PONYNOTES_PUBLISH_AUDIT_URL:-}
       - APPFLOWY_BASE_URL=${APPFLOWY_BASE_URL}
       - PONYNOTES_PUBLISH_AUDIT_TOKEN=${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
+      - PONYNOTES_PUBLISH_BROWSER_TOKEN=${PONYNOTES_PUBLISH_BROWSER_TOKEN:-}
       - RUST_LOG=${RUST_LOG:-info}
       - APPFLOWY_ENVIRONMENT=${APPFLOWY_ENVIRONMENT:-local}
       - APPFLOWY_DATABASE_URL=${APPFLOWY_DATABASE_URL:-postgres://postgres:password@postgres:5432/postgres}
@@ -236,6 +243,9 @@ services:
     ports:
       - 8000:8000
     depends_on:
+      publish-browser:
+        condition: service_started
+        required: false
       postgres:
         condition: service_healthy
       gotrue:

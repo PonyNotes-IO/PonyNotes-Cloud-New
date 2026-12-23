@@ -16,6 +16,18 @@
 - [ ] Cloud 配置内网 `PONYNOTES_PUBLISH_AUDIT_URL`，Cloud 与 Java 使用同一独立 `PONYNOTES_PUBLISH_AUDIT_TOKEN`。Java 配置阿里云审核凭据，开通图像、语音、视频和文档审核，视频策略开启画面和语音检测。
 - [ ] 等待在途审核结束，再按正式服实际 Compose 参数校验配置并重建 Cloud 容器。仅 `restart` 不会加载变更的环境变量。确认健康检查通过，且新上传的测试对象确实写入目标七牛桶，不只看开关或启动日志。
 
+### 发布外链审核
+
+先更新 Java 审核服务，再更新 Cloud。笔记正文（含粘贴的网址）、外链网页文字、截图和截图 OCR 仅命中普通广告或广告合规标签时允许发布；高风险、人工复审、未知标签、混合违规和审核失败仍拦截。上传附件沿用原策略。可信域名仅免审目标网页，不免审笔记内容。
+
+浏览器由本站运行。为 Cloud 和 `publish-browser` 配置相同的独立随机密钥 `PONYNOTES_PUBLISH_BROWSER_TOKEN`（可用 `openssl rand -hex 32` 生成），不要复用 Java 审核密钥。使用部署目录的 Compose 环境配置，不要修改发版用的根目录 `.env`。在 Cloud 仓库执行 `docker compose --profile publish-audit up -d --build --wait publish-browser appflowy_cloud`，开发环境加 `-f docker-compose-dev.yml`。测试服在 `/opt/ponynotes/.env` 配置该变量后使用 `deploy-test.py` 更新，首次启用不要只更新 Cloud 镜像。
+
+仅 Cloud 经内网调用 `http://publish-browser:8080/render`，不映射宿主端口、不接入公网反代。Linux 主机须支持 Docker 内嵌 DNS、网络命名空间防火墙和 Chromium 用户命名空间沙箱；随附的 [Playwright seccomp 配置](https://github.com/microsoft/playwright/blob/v1.56.1/utils/docker/seccomp_profile.json) 用于启动沙箱。启动失败请查容器日志，不要禁用沙箱。每实例同时处理一个页面，繁忙或失联时本次发布失败。定期重建镜像更新 Chromium。网页可见文字、分屏截图仍交由现有阿里云审核。截图取件复用本站 `/api/publish-assets/audit/`，Redis 临时保存，取审完成删除，异常时 120 秒过期。
+
+在后台 MySQL 执行 `PonyNotes-Web-Desktop/sql/publishLinkDomains.sql`，在「系统 → 参数设置」搜索 `publish.links.`。`trusted` 分组仅免审完整主机名，`blocked` 分组同时拦截子域且优先。用空格或逗号分隔，清空一组填 `-`。保存后下次发布生效，不改变已发布版本。可信站点上的用户内容和后续跳转可能违规，不要加入短链或公共托管域名。免审链接仍经过离站提示，网页嵌入只显示普通链接。
+
+每批最多 100 个不同的 HTTP(S) 公网域名链接，仅默认端口，其中最多 10 个需浏览器审核。每页最多 8 屏、96 KB 文字，分段送审。目标站点要求登录、安全验证、返回 404 或导航超时等情况只保留普通链接，离站时提示风险。管理员在「文档 → 共享链接」筛选「外链未验证」查看受限域名，必要时撤回。可信域名主动免审不计入访问失败。黑名单、明确违规、空白或超限、浏览器或审核服务故障仍阻止发布。只审发布时可见内容，不保证覆盖登录后、交互后或日后替换的内容。
+
 ## 3. 放量前验收
 
 | 场景 | 通过条件 |

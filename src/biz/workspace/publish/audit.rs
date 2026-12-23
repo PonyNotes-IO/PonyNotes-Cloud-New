@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod database;
 mod formats;
+mod links;
 pub(crate) mod media;
 
 const MAX_TEXT_BYTES: usize = 32_000;
@@ -26,6 +27,7 @@ type Item = PublishCollabItem<Value, Vec<u8>>;
 
 #[derive(Default)]
 struct DocumentAssets {
+  links: links::Links,
   images: Vec<(String, String)>,
   files: Vec<FileBlock>,
   databases: Vec<(String, Uuid)>,
@@ -51,6 +53,32 @@ pub(super) async fn check_batch(
     check_collab_publish_name(&meta.publish_name)?;
     check_view_id_publish_name_conflict(pool, workspace, &meta.view_id, &meta.publish_name).await?;
   }
+
+  // Failed submissions have no public snapshot. Only keep a bounded title for the console.
+  let titles: Vec<_> = items
+    .iter()
+    .map(|item| {
+      item.meta.metadata["view"]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&item.meta.publish_name)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect::<String>()
+    })
+    .collect();
+  let views: Vec<_> = items.iter().map(|item| item.meta.view_id).collect();
+  sqlx::query(
+    "UPDATE af_publish_attempt a SET title = t.title
+     FROM unnest($2::uuid[], $3::text[]) AS t(view_id, title)
+     WHERE a.job_id = $1 AND a.view_id = t.view_id",
+  )
+  .bind(job_id)
+  .bind(&views)
+  .bind(&titles)
+  .execute(pool)
+  .await?;
 
   // Stop polling the provider when another Cloud worker withdraws the note.
   let review = tokio::time::timeout(
@@ -89,13 +117,14 @@ async fn audit_items(
   items: Vec<Item>,
 ) -> Result<Vec<Item>, AppError> {
   let pool = &state.pg_pool;
-  let (mut items, mut text, assets) = tokio::task::spawn_blocking(move || {
+  let (mut items, mut text, mut assets) = tokio::task::spawn_blocking(move || {
     let mut text = String::new();
     let mut assets = Vec::new();
     let mut items = items;
     for item in &mut items {
+      let start = text.len();
       append_title(&mut text, item)?;
-      let (refs, database) = match item.meta.metadata["view"]["layout"].as_i64() {
+      let (mut refs, database) = match item.meta.metadata["view"]["layout"].as_i64() {
         Some(0) => (append_document(&mut text, item)?, None),
         Some(1..=3) => (
           DocumentAssets::default(),
@@ -108,6 +137,7 @@ async fn audit_items(
         },
       };
       enforce_text_limit(&text)?;
+      refs.links.scan(&text[start..])?;
       if let Some(database) = database {
         let view = &item.meta.metadata["view"];
         item.meta.metadata = serde_json::json!({
@@ -131,22 +161,39 @@ async fn audit_items(
           .metadata
           .as_object_mut()
           .ok_or_else(invalid_document)?;
-        metadata.retain(|key, _| !key.starts_with("audited_"));
+        metadata.retain(|key, _| !key.starts_with("audited_") && key != "adminRevoke");
       }
       assets.push(refs);
     }
     Ok::<_, AppError>((items, text, assets))
   })
   .await??;
-  for (item, refs) in items.iter_mut().zip(&assets) {
+  for (item, refs) in items.iter_mut().zip(&mut assets) {
     if !refs.databases.is_empty() {
+      let start = text.len();
       item.meta.metadata["audited_databases"] =
         database::load_inline(state, *workspace, uid, &refs.databases, &mut text).await?;
+      refs.links.scan(&text[start..])?;
       item.duplicate_enabled = false;
     }
   }
   check_text(&text).await?;
+  let mut targets = links::Links::default();
+  for refs in &assets {
+    for url in &refs.links.0 {
+      targets.add(url)?;
+    }
+  }
+  let (skipped, restricted) = targets.review(state).await?;
   for (item, refs) in items.iter_mut().zip(assets) {
+    let mut hosts = refs.links.skipped_hosts(&restricted);
+    if !hosts.is_empty() {
+      item.meta.metadata["audited_restricted_hosts"] = json!(hosts);
+    }
+    hosts.extend(refs.links.skipped_hosts(&skipped));
+    if !hosts.is_empty() {
+      item.meta.metadata["audited_unverified_hosts"] = json!(hosts);
+    }
     let view = item.meta.view_id;
     let mut budget = formats::Budget::default();
     let mut files = Vec::new();
@@ -343,10 +390,15 @@ fn invalid_document() -> AppError {
   AppError::InvalidRequest("发布审核无法读取笔记正文，请检查内容后重试".into())
 }
 
-fn append_delta(out: &mut String, delta: &Value) -> Result<(), AppError> {
-  // Join formatting runs before moderation, not the serialized JSON or link metadata.
+fn append_delta(out: &mut String, delta: &Value, links: &mut links::Links) -> Result<(), AppError> {
   for op in delta.as_array().ok_or_else(invalid_document)? {
-    out.push_str(op["insert"].as_str().ok_or_else(invalid_document)?);
+    let insert = op["insert"].as_str().ok_or_else(invalid_document)?;
+    if let Some(href) = op["attributes"].get("href") {
+      links.add(href.as_str().ok_or_else(invalid_document)?)?;
+    } else if op.get("attributes").is_none() {
+      links.markdown(insert)?;
+    }
+    out.push_str(insert);
   }
   out.push('\n');
   Ok(())
@@ -401,6 +453,12 @@ fn append_document(out: &mut String, item: &Item) -> Result<DocumentAssets, AppE
           }
         }
       },
+      "link_preview" | "link_embed" | "bookmark" | "embed" | "iframe" => {
+        let url = block.data.get("url").or_else(|| block.data.get("src"))
+          .and_then(Value::as_str).ok_or_else(invalid_document)?;
+        assets.links.add(url)?;
+        has_structure = true;
+      },
       "simple_table" | "table" => has_structure = true,
       "grid" | "board" | "calendar" => {
         let view_id = block.data.get("view_id").and_then(Value::as_str)
@@ -447,9 +505,19 @@ fn append_document(out: &mut String, item: &Item) -> Result<DocumentAssets, AppE
     let key = external.or_else(|| inline.is_none().then_some(id));
     if let Some(delta) = key.and_then(|key| data.meta.text_map.as_ref()?.get(key)) {
       let ops = serde_json::from_str(delta).map_err(|_| invalid_document())?;
-      append_delta(out, &ops)?;
-    } else if let Some(delta) = inline {
-      append_delta(out, delta)?;
+      append_delta(out, &ops, &mut assets.links)?;
+    } else if let Some(delta) = inline.or_else(|| block.data.get("text")) {
+      if let Some(raw) = delta.as_str().filter(|_| inline.is_none()) {
+        if let Ok(ops @ Value::Array(_)) = serde_json::from_str(raw) {
+          append_delta(out, &ops, &mut assets.links)?;
+        } else {
+          assets.links.markdown(raw)?;
+          out.push_str(raw);
+          out.push('\n');
+        }
+      } else {
+        append_delta(out, delta, &mut assets.links)?;
+      }
     }
     for key in ["name", "icon"] {
       if let Some(value) = block.data.get(key).and_then(Value::as_str) {
@@ -502,6 +570,7 @@ fn named(name: &str, error: AppError) -> AppError {
 #[serde(rename_all = "camelCase")]
 struct Verdict {
   decision: String,
+  domains: Option<links::DomainPolicy>,
   #[serde(default)]
   labels: Vec<String>,
   task_id: Option<String>,
@@ -704,16 +773,30 @@ mod tests {
       {"insert":"来源", "attributes":{"href":"https://example.org"}}
     ]});
     let mut text = String::new();
-    append_document(
+    let refs = append_document(
       &mut text,
       &snapshot("bulleted_list", attrs.clone(), json!({})),
     )
     .unwrap();
+    assert!(refs.links.0.contains("https://example.org/"));
     assert_eq!(text, "新闻来源\n");
     text.clear();
     let edited = json!({"body":json!([{"insert":"新版正文"}]).to_string()});
-    append_document(&mut text, &snapshot("heading", attrs, edited)).unwrap();
+    let refs = append_document(&mut text, &snapshot("heading", attrs, edited)).unwrap();
+    assert!(refs.links.0.is_empty());
     assert_eq!(text, "新版正文\n");
+  }
+
+  #[test]
+  fn captures_embed_and_external_rich_text_targets() {
+    let item = snapshot(
+      "link_preview",
+      json!({"url":"https://example.org/#/embed", "preview_type":"embed"}),
+      json!({"body":json!([{"insert":"来源","attributes":{"href":"https://example.org/news"}}]).to_string()}),
+    );
+    let refs = append_document(&mut String::new(), &item).unwrap();
+    assert!(refs.links.0.contains("https://example.org/#/embed"));
+    assert!(refs.links.0.contains("https://example.org/news"));
   }
 
   #[test]

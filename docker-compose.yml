@@ -119,6 +119,12 @@ services:
       - GOTRUE_SAML_ENABLED=${GOTRUE_SAML_ENABLED}
       - GOTRUE_SAML_PRIVATE_KEY=${GOTRUE_SAML_PRIVATE_KEY}
 
+  publish-browser:
+    extends:
+      file: ./services/publish-browser/compose.yaml
+      service: publish-browser
+    security_opt: [seccomp=./services/publish-browser/seccomp.json]
+
   appflowy_cloud:
     restart: on-failure
     dns:
@@ -128,6 +134,7 @@ services:
       - RUST_LOG=${RUST_LOG:-info}
       - PONYNOTES_PUBLISH_AUDIT_URL=${PONYNOTES_PUBLISH_AUDIT_URL:-}
       - PONYNOTES_PUBLISH_AUDIT_TOKEN=${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
+      - PONYNOTES_PUBLISH_BROWSER_TOKEN=${PONYNOTES_PUBLISH_BROWSER_TOKEN:-}
       - APPFLOWY_ENVIRONMENT=production
       - APPFLOWY_DATABASE_URL=${APPFLOWY_DATABASE_URL}
       - PONYNOTES_MCP_CLIENT_ID=${PONYNOTES_MCP_CLIENT_ID:-}
@@ -179,6 +186,9 @@ services:
       - QINIU_USE_HTTPS=${QINIU_USE_HTTPS:-true}
     image: appflowyinc/appflowy_cloud:${APPFLOWY_CLOUD_VERSION:-latest}
     depends_on:
+      publish-browser:
+        condition: service_started
+        required: false
       gotrue:
         condition: service_healthy
 

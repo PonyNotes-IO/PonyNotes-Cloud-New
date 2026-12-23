@@ -364,6 +364,11 @@ async fn audit(
   .fetch_optional(&state.0)
   .await
   .map_err(AppError::from)?;
+  if row.is_none() && ext == "jpg" {
+    if let Some(app) = req.app_data::<web::Data<crate::state::AppState>>() {
+      return super::links::screenshot(app, token).await;
+    }
+  }
   serve(&state.1, req, row).await
 }
 
