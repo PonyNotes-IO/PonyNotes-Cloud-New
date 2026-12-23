@@ -104,6 +104,7 @@ services:
     env_file: ./config/cloud.env
     environment:
       PONYNOTES_PUBLISH_AUDIT_URL: http://web-backend:8080/internal/publish-audit
+      APPFLOWY_BASE_URL: ${APPFLOWY_BASE_URL:-http://47.94.42.183}
       PONYNOTES_PUBLISH_AUDIT_TOKEN: ${PONYNOTES_PUBLISH_AUDIT_TOKEN:-}
     depends_on:
       gotrue:
