@@ -21,5 +21,5 @@ async fn summarize_row_test() {
   };
 
   let resp = test_client.api_client.summarize_row(params).await.unwrap();
-  assert!(!resp.text.is_empty());
+  assert!(!matches!(resp.text.trim(), "" | "No content"));
 }

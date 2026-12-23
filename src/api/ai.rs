@@ -341,7 +341,23 @@ async fn stream_complete_v2_handler(
     ),
   }
 }
-#[instrument(level = "debug", skip(state, payload), err)]
+
+fn row_ai_error(error: AIError) -> AppError {
+  // Upstream errors can contain the request, provider address or response body.
+  match error {
+    AIError::RequestTimeout(_) => AppError::RequestTimeout("数据库 AI 请求超时".into()),
+    AIError::ServiceUnavailable(_) => {
+      AppError::AIServiceUnavailable("无法连接数据库 AI 服务，请检查服务配置和运行状态".into())
+    },
+    _ => AppError::AIServiceUnavailable("数据库 AI 请求失败，请检查模型服务".into()),
+  }
+}
+
+fn valid_row_text(text: &str) -> bool {
+  !matches!(text.trim(), "" | "No content")
+}
+
+#[instrument(level = "debug", skip_all, err)]
 async fn summarize_row_handler(
   state: Data<AppState>,
   payload: Json<SummarizeRowParams>,
@@ -353,35 +369,30 @@ async fn summarize_row_handler(
       return Err(AppError::InvalidRequest("Identity data is not supported".to_string()).into());
     },
     SummarizeRowData::Content(content) => {
-      if content.is_empty() {
-        return Ok(
-          AppResponse::Ok()
-            .with_data(SummarizeRowResponse {
-              text: "No content".to_string(),
-            })
-            .into(),
-        );
+      if content.values().all(|value| match value {
+        Value::String(text) => text.trim().is_empty(),
+        _ => value.is_null(),
+      }) {
+        return Err(AppError::InvalidRequest("没有可摘要的行内容".into()).into());
       }
 
       state.metrics.ai_metrics.record_total_summary_row_count(1);
       let ai_model = ai_model_from_header(&req);
-      let result = state.ai_client.summarize_row(&content, ai_model).await;
-      let resp = match result {
-        Ok(resp) => SummarizeRowResponse { text: resp.text },
-        Err(err) => {
-          error!("Failed to summarize row: {:?}", err);
-          SummarizeRowResponse {
-            text: "No content".to_string(),
-          }
-        },
-      };
+      let resp = state
+        .ai_client
+        .summarize_row(&content, ai_model)
+        .await
+        .map_err(row_ai_error)?;
+      if !valid_row_text(&resp.text) {
+        return Err(AppError::AIServiceUnavailable("数据库 AI 未返回有效摘要".into()).into());
+      }
 
       Ok(AppResponse::Ok().with_data(resp).into())
     },
   }
 }
 
-#[instrument(level = "debug", skip(state, payload), err)]
+#[instrument(level = "debug", skip_all, err)]
 async fn translate_row_handler(
   state: web::Data<AppState>,
   payload: web::Json<TranslateRowParams>,
@@ -389,18 +400,28 @@ async fn translate_row_handler(
 ) -> actix_web::Result<Json<AppResponse<TranslateRowResponse>>> {
   let params = payload.into_inner();
   let ai_model = ai_model_from_header(&req);
-  state.metrics.ai_metrics.record_total_translate_row_count(1);
-  match state.ai_client.translate_row(params.data, ai_model).await {
-    Ok(resp) => Ok(AppResponse::Ok().with_data(resp).into()),
-    Err(err) => {
-      error!("Failed to translate row: {:?}", err);
-      Ok(
-        AppResponse::Ok()
-          .with_data(TranslateRowResponse::default())
-          .into(),
-      )
-    },
+  if params
+    .data
+    .cells
+    .iter()
+    .all(|cell| cell.content.trim().is_empty())
+  {
+    return Err(AppError::InvalidRequest("没有可翻译的行内容".into()).into());
   }
+  state.metrics.ai_metrics.record_total_translate_row_count(1);
+  let resp = state
+    .ai_client
+    .translate_row(params.data, ai_model)
+    .await
+    .map_err(row_ai_error)?;
+  if !resp
+    .items
+    .iter()
+    .any(|item| item.values().any(|text| valid_row_text(text)))
+  {
+    return Err(AppError::AIServiceUnavailable("数据库 AI 未返回有效译文".into()).into());
+  }
+  Ok(AppResponse::Ok().with_data(resp).into())
 }
 
 #[derive(Deserialize, Debug)]
@@ -1214,4 +1235,27 @@ async fn upload_file_handler(
         "files": files_processed,
       }))
   )
+}
+
+#[cfg(test)]
+mod database_row_tests {
+  use super::*;
+
+  #[test]
+  fn empty_or_placeholder_output_cannot_replace_a_cell() {
+    assert!(!valid_row_text(" \t"));
+    assert!(!valid_row_text(" No content\n"));
+    assert!(valid_row_text("No content was removed."));
+  }
+
+  #[test]
+  fn ai_failure_preserves_the_error_category_not_the_upstream_body() {
+    let failure = row_ai_error(AIError::ServiceUnavailable("private row data".into()));
+    assert!(matches!(&failure, AppError::AIServiceUnavailable(_)));
+    assert!(!failure.to_string().contains("private row data"));
+    assert!(matches!(
+      row_ai_error(AIError::RequestTimeout(String::new())),
+      AppError::RequestTimeout(_)
+    ));
+  }
 }
