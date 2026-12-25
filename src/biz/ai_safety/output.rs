@@ -301,8 +301,26 @@ impl Output {
   }
 }
 
+// Older clients decode each HTTP chunk separately. JSON escapes keep SSE valid
+// even when a proxy splits a buffered answer in the middle of a UTF-8 scalar.
+fn wire_bytes(frame: String) -> Bytes {
+  use std::fmt::Write;
+  if frame.is_ascii() {
+    return Bytes::from(frame);
+  }
+  let mut ascii = String::with_capacity(frame.len());
+  for unit in frame.encode_utf16() {
+    if unit < 128 {
+      ascii.push(unit as u8 as char);
+    } else {
+      write!(&mut ascii, "\\u{unit:04x}").expect("writing to String cannot fail");
+    }
+  }
+  Bytes::from(ascii)
+}
+
 pub(crate) fn sse(value: &Value) -> Bytes {
-  Bytes::from(format!("data: {value}\n\n"))
+  wire_bytes(format!("data: {value}\n\n"))
 }
 // Some existing desktop clients skip any event with finish_reason=stop, including its content.
 pub(crate) fn frames(mut v: Value) -> Bytes {
@@ -314,7 +332,7 @@ pub(crate) fn frames(mut v: Value) -> Bytes {
   if let Some(usage) = v.as_object_mut().and_then(|o| o.remove("usage")) {
     end["usage"] = usage;
   }
-  Bytes::from(format!("data: {v}\n\ndata: {end}\n\n"))
+  wire_bytes(format!("data: {v}\n\ndata: {end}\n\n"))
 }
 
 pub(crate) fn terminal(reason: Reject, agent: bool) -> Bytes {
@@ -324,5 +342,5 @@ pub(crate) fn terminal(reason: Reject, agent: bool) -> Bytes {
   } else {
     error
   };
-  Bytes::from(format!("data: {v}\n\ndata: [DONE]\n\n"))
+  wire_bytes(format!("data: {v}\n\ndata: [DONE]\n\n"))
 }

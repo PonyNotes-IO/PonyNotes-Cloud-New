@@ -686,11 +686,17 @@ impl ChatClient {
           // Normalize only complete lines: HTTP chunks can split a UTF-8 character or usage JSON.
           if let Some(end) = pending.iter().rposition(|byte| *byte == b'\n') {
             let bytes = Bytes::from(pending.drain(..=end).collect::<Vec<_>>());
+            if std::str::from_utf8(&bytes).is_err() {
+              return Some((Err(anyhow!("Invalid UTF-8 in provider SSE")), (source, pending)));
+            }
             let converted = convert(&bytes);
             if !converted.is_empty() {
               return Some((Ok(converted), (source, pending)));
             }
           }
+        }
+        if !pending.is_empty() {
+          return Some((Err(anyhow!("Incomplete provider SSE line")), (source, Vec::new())));
         }
         None
       },
@@ -726,50 +732,42 @@ impl ChatClient {
       if let Some(data_str) = line.strip_prefix("data:") {
         let data_str = data_str.trim();
 
-        // 尝试解析JSON
-        if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(data_str) {
-          // 获取type字段
-          if let Some(event_type) = json_value.get("type").and_then(|v| v.as_str()) {
-            match event_type {
-              // 处理实际内容增量
-              "response.output_text.delta" => {
-                if let Some(delta) = json_value.get("delta").and_then(|v| v.as_str()) {
-                  // 转换为OpenAI格式
-                  let openai_json = json!({
-                    "choices": [{
-                      "delta": {
-                        "content": delta
-                      }
-                    }]
-                  });
-                  output.push_str(&format!("data: {}\n\n", openai_json));
-                }
-              },
-              // 处理响应完成
-              "response.done" | "response.completed" => {
-                if json_value.pointer("/response/status").and_then(Value::as_str).is_some_and(|s|s!="completed") {
-                  output.push_str("data: {\"error\":true}\n\n");
-                  continue;
-                }
-                if let Some(usage) = json_value
-                  .pointer("/response/usage")
-                  .or_else(|| json_value.get("usage"))
-                {
-                  output.push_str(&format!(
-                    "data: {}\n\n",
-                    json!({"choices": [], "usage": usage})
-                  ));
-                }
-                output.push_str("data: [DONE]\n\n");
-                info!("✅ [豆包多模态] 响应完成");
-              },
-              "error" | "response.failed" | "response.incomplete" => output.push_str("data: {\"error\":true}\n\n"),
-              // 忽略其他事件类型（reasoning、created等）
-              _ => {
-                debug!("⏭️ [豆包多模态] 跳过事件类型: {}", event_type);
-              },
+        // Completion is signalled by response.completed/done. A later transport
+        // marker must not turn a missing or malformed delta into a paid reply.
+        if data_str == "[DONE]" {
+          continue;
+        }
+        let invalid = || Bytes::from_static(b"data: {\"error\":true}\n\n");
+        let Ok(event) = serde_json::from_str::<Value>(data_str) else {
+          return invalid();
+        };
+        if !event["error"].is_null() {
+          return invalid();
+        }
+        match event["type"].as_str() {
+          Some("response.output_text.delta") => {
+            let Some(delta) = event["delta"].as_str() else {
+              return invalid();
+            };
+            let chunk = json!({"choices":[{"delta":{"content":delta}}]});
+            output.push_str(&format!("data: {chunk}\n\n"));
+          },
+          Some("response.done" | "response.completed") => {
+            let response = &event["response"];
+            if !response["error"].is_null()
+              || (!response["status"].is_null() && response["status"] != "completed")
+            {
+              return invalid();
             }
-          }
+            if let Some(usage) = response.get("usage").or_else(|| event.get("usage")) {
+              let chunk = json!({"choices": [], "usage": usage});
+              output.push_str(&format!("data: {chunk}\n\n"));
+            }
+            output.push_str("data: [DONE]\n\n");
+          },
+          Some("error" | "response.failed" | "response.incomplete" | "response.cancelled")
+          | None => return invalid(),
+          Some(other) => debug!("Skipping provider event: {}", other),
         }
       }
     }
