@@ -1,11 +1,10 @@
 use crate::api::util::ai_model_from_header;
 use crate::biz::authentication::jwt::UserUuid;
-use crate::biz::subscription::ops::{fetch_current_subscription, get_user_resource_limit_status, record_usage};
+use crate::biz::subscription::ops::{fetch_current_subscription, get_user_resource_limit_status};
 use database::subscription::get_user_total_usage_bytes;
 use crate::biz::workspace::subscription_plan_limits::PlanLimits;
 use crate::state::AppState;
-use shared_entity::dto::subscription_dto::UsageRecordRequest;
-use shared_entity::dto::subscription_dto::UsageType;
+use super::ai_guard::{self, Charge};
 
 use actix_web::web::{Data, Json};
 use actix_web::{web, HttpRequest, HttpResponse, Scope};
@@ -35,7 +34,11 @@ use tracing::{error, info, instrument, trace, warn};
 
 pub fn ai_completion_scope() -> Scope {
   web::scope("/api/ai")
-    // 公开接口（无需认证，无需workspace_id）
+    .service(web::resource("/safety/policy")
+      .app_data(web::JsonConfig::default().limit(16384))
+      .route(web::get().to(crate::biz::ai_safety::read_policy))
+      .route(web::put().to(crate::biz::ai_safety::update_policy)))
+    // 公开模型列表及需认证的聊天和上传接口
     .service(web::resource("/chat/models").route(web::get().to(list_chat_models_handler)))
     .service(web::resource("/chat/session").route(web::post().to(public_chat_session_handler)))
     .service(web::resource("/file/upload").route(web::post().to(upload_file_handler)))
@@ -505,6 +508,7 @@ async fn stream_chat_handler(
   );
   
   // 1. 检查 AI 使用限额
+  let (caller_uid, _) = get_resource_owner_uid(&state, &user_uuid, Some(&workspace_id.to_string())).await?;
   if let Err(err) = check_ai_usage_limit(&state, &workspace_id).await {
     error!("AI usage limit exceeded for workspace {}: {:?}", workspace_id, err);
     return Ok(
@@ -546,6 +550,14 @@ async fn stream_chat_handler(
     );
   }
   
+  let mut guard = crate::biz::ai_safety::Guard::new(caller_uid, model, Some(&workspace_id.to_string()), false);
+  if let Err(reason) = async {
+    guard.configure(&state).await?;
+    guard.chat(&params).await
+  }.await {
+    return Ok(ai_guard::blocked(&guard, reason, "input"));
+  }
+
   // 4. 如果有图片，根据模型决定处理方式
   let mut params = params;
   if params.has_images && params.images.is_some() {
@@ -575,7 +587,6 @@ async fn stream_chat_handler(
                     );
                     match qiniu_client.upload_file(&object_key, image_bytes, "image/jpeg").await {
                       Ok(url) => {
-                        info!("Image {} uploaded to Qiniu Cloud: {}", idx, url);
                         image_urls.push(url);
                       },
                       Err(e) => {
@@ -605,37 +616,7 @@ async fn stream_chat_handler(
   }
   
   // 5. 调用 ChatClient 进行流式聊天
-  match state.chat_client.stream_chat(&params, model).await {
-    Ok(stream) => {
-      // 6. 异步增加 AI 使用量
-      let pg_pool = state.pg_pool.clone();
-      let ws_id = workspace_id;
-      tokio::spawn(async move {
-        if let Err(e) = increment_ai_usage(&pg_pool, &ws_id).await {
-          error!("Failed to increment AI usage: {:?}", e);
-        }
-      });
-      
-      // 7. 返回流式响应
-      Ok(
-        HttpResponse::Ok()
-          .content_type("text/event-stream")
-          .streaming(stream.map(|result| {
-            result.map_err(|e| actix_web::error::ErrorInternalServerError(e))
-          }))
-      )
-    },
-    Err(err) => {
-      error!("AI chat service error: {:?}", err);
-      Ok(
-        HttpResponse::InternalServerError()
-          .json(serde_json::json!({
-            "code": "AI_SERVICE_ERROR",
-            "message": format!("AI service error: {}", err),
-          }))
-      )
-    },
-  }
+  ai_guard::chat(state, Charge::Workspace(workspace_id), model, &params, guard).await
 }
 
 /// 获取可用的AI模型列表 (公开接口，无需认证，无需参数)
@@ -705,56 +686,38 @@ async fn check_ai_remaining_by_uid(
 }
 
 /// 根据workspace_id获取资源应消耗的目标用户uid
-/// 协作区场景：消耗workspace owner的资源配额
+/// A supplied workspace must be live and belong to the caller; never fall back to the caller's quota.
 async fn get_resource_owner_uid(
   state: &AppState,
   user_uuid: &UserUuid,
   workspace_id_str: Option<&str>,
-) -> Result<i64, AppError> {
-  if let Some(ws_id_str) = workspace_id_str {
-    // 解析workspace_id
-    if let Ok(ws_id) = Uuid::parse_str(ws_id_str) {
-      // 获取workspace信息，找到owner_uid
-      match database::workspace::select_workspace(&state.pg_pool, &ws_id).await {
-        Ok(workspace) => {
-          if let Some(owner_uid) = workspace.owner_uid {
-            info!(
-              "🔍 [资源归属] workspace_id: {}, owner_uid: {}, 协作区资源消耗归属workspace owner",
-              ws_id, owner_uid
-            );
-            return Ok(owner_uid);
-          }
-        },
-        Err(e) => {
-          warn!("⚠️ [资源归属] 查询workspace失败: {:?}, 回退为使用当前用户", e);
-        }
-      }
-    }
-  }
-  
-  // 回退: 使用当前请求用户
-  let uid = state.user_cache.get_user_uid(user_uuid).await?;
-  info!("🔍 [资源归属] 未提供workspace_id或查询失败，使用当前用户 uid: {}", uid);
-  Ok(uid)
+) -> actix_web::Result<(i64, i64)> {
+  let uid = state.user_cache.get_user_uid(user_uuid).await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+  Ok((uid, resource_owner_uid(state, uid, workspace_id_str).await?))
 }
 
-/// 记录AI聊天使用情况（按uid记录）
-async fn record_ai_chat_usage_by_uid(
+async fn resource_owner_uid(
   state: &AppState,
   uid: i64,
-) -> Result<(), AppError> {
-  record_usage(
-    &state.pg_pool,
-    uid,
-    UsageRecordRequest {
-      usage_type: UsageType::AiChat,
-      usage_count: 1,
-      usage_date: None, // 使用当前日期
-    },
+  workspace_id_str: Option<&str>,
+) -> actix_web::Result<i64> {
+  let Some(ws_id_str) = workspace_id_str else {
+    return Ok(uid);
+  };
+  let workspace_id = Uuid::parse_str(ws_id_str)
+    .map_err(|_| actix_web::error::ErrorBadRequest("Invalid workspace_id"))?;
+  sqlx::query_scalar::<_, i64>(
+    "SELECT w.owner_uid FROM af_workspace w JOIN af_workspace_member m USING (workspace_id) \
+     WHERE w.workspace_id = $1 AND m.uid = $2 AND w.deleted_at IS NULL \
+     AND COALESCE(w.is_initialized, true) = true AND w.owner_uid IS NOT NULL",
   )
-  .await?;
-  
-  Ok(())
+  .bind(workspace_id)
+  .bind(uid)
+  .fetch_optional(&state.pg_pool)
+  .await
+  .map_err(actix_web::error::ErrorInternalServerError)?
+  .ok_or_else(|| actix_web::error::ErrorForbidden("No access to workspace"))
 }
 
 /// 聊天会话接口 (需要JWT认证，根据订阅计划限制使用次数)
@@ -784,19 +747,11 @@ async fn public_chat_session_handler(
   );
   
   // 1. 确定资源消耗的目标用户（协作区场景：消耗workspace owner的配额）
-  let resource_owner_uid = match get_resource_owner_uid(
+  let (caller_uid, resource_owner_uid) = get_resource_owner_uid(
     &state,
     &user_uuid,
     params.workspace_id.as_deref(),
-  ).await {
-    Ok(uid) => uid,
-    Err(err) => {
-      error!("Failed to determine resource owner: {:?}", err);
-      // 回退为使用当前用户
-      state.user_cache.get_user_uid(&user_uuid).await
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e))?
-    }
-  };
+  ).await?;
   
   info!(
     "🔍 [AI会话] 资源消耗归属 - resource_owner_uid: {}, calling_user: {}", 
@@ -863,6 +818,14 @@ async fn public_chat_session_handler(
     );
   }
   
+  let mut guard = crate::biz::ai_safety::Guard::new(caller_uid, model, params.workspace_id.as_deref(), false);
+  if let Err(reason) = async {
+    guard.configure(&state).await?;
+    guard.chat(&params).await
+  }.await {
+    return Ok(ai_guard::blocked(&guard, reason, "input"));
+  }
+
   // 5. 如果有图片，根据模型决定处理方式
   //    - 通义千问(Qwen)：支持 base64 data URL，直接保留 base64 数据即可
   //    - 豆包(Doubao)：只支持 HTTP(S) URL，需要上传到对象存储
@@ -904,11 +867,9 @@ async fn public_chat_session_handler(
                       idx
                     );
                     
-                    info!("🔄 [AI会话] 开始上传图片 {} 到七牛云，key: {}", idx, object_key);
                     
                     match qiniu_client.upload_file(&object_key, image_bytes, "image/jpeg").await {
                       Ok(url) => {
-                        info!("✅ [AI会话] 图片 {} 上传成功！URL: {}", idx, url);
                         image_urls.push(url);
                       },
                       Err(e) => {
@@ -927,9 +888,6 @@ async fn public_chat_session_handler(
           
           if !image_urls.is_empty() {
             info!("✅ [AI会话] 图片处理完成，共 {} 张图片转换为URL", image_urls.len());
-            for (i, url) in image_urls.iter().enumerate() {
-              info!("   图片 {}: {}", i, url);
-            }
             params.images = Some(image_urls);
           } else {
             error!("❌ [AI会话] 图片处理后没有有效的图片数据");
@@ -948,37 +906,7 @@ async fn public_chat_session_handler(
   }
   
   // 6. 调用 ChatClient 进行流式聊天
-  match state.chat_client.stream_chat(&params, model).await {
-    Ok(stream) => {
-      // 7. 异步记录使用情况（记录在workspace owner名下，不阻塞响应）
-      let state_clone = state.clone();
-      let resource_owner_uid_clone = resource_owner_uid;
-      tokio::spawn(async move {
-        if let Err(e) = record_ai_chat_usage_by_uid(&state_clone, resource_owner_uid_clone).await {
-          error!("Failed to record AI chat usage for resource owner uid {}: {:?}", resource_owner_uid_clone, e);
-        }
-      });
-      
-      // 8. 返回流式响应
-      Ok(
-        HttpResponse::Ok()
-          .content_type("text/event-stream")
-          .streaming(stream.map(|result| {
-            result.map_err(|e| actix_web::error::ErrorInternalServerError(e))
-          }))
-      )
-    },
-    Err(err) => {
-      error!("AI chat service error: {:?}", err);
-      Ok(
-        HttpResponse::InternalServerError()
-          .json(serde_json::json!({
-            "code": "AI_SERVICE_ERROR",
-            "message": format!("AI service error: {}", err),
-          }))
-      )
-    },
-  }
+  ai_guard::chat(state, Charge::User(resource_owner_uid), model, &params, guard).await
 }
 
 /// 文件上传处理接口（需要JWT认证）

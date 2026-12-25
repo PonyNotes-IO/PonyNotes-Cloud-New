@@ -7,6 +7,9 @@ pub mod chat_client;
 #[cfg(feature = "dto")]
 pub mod dto;
 
+#[cfg(feature = "dto")]
+pub mod usage;
+
 pub mod error;
 
 // Re-exports

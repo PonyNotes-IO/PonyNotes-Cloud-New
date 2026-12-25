@@ -1,5 +1,6 @@
 pub mod access_request;
 pub mod ai;
+mod ai_guard;
 pub mod billing;
 pub mod chat;
 pub mod data_import;

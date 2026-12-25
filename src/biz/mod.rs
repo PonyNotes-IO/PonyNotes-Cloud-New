@@ -1,3 +1,4 @@
+pub(crate) mod ai_safety;
 pub mod access_request;
 pub mod authentication;
 pub mod chat;
