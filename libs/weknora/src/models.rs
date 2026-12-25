@@ -12,6 +12,7 @@ use sqlx::PgPool;
 const TYPES: &[&str] = &["KnowledgeQA", "Embedding", "Rerank", "VLLM", "ASR"];
 const BUILTIN_VISION: &str = "PonyNotes builtin vision";
 const BUILTIN_SPEECH: &str = "PonyNotes builtin speech";
+const BUILTIN_RERANK: &str = "PonyNotes builtin rerank";
 
 pub(crate) fn builtin_media(model: &Value) -> bool {
   (model["type"] == "VLLM" && model["description"] == BUILTIN_VISION)
@@ -149,8 +150,12 @@ pub(crate) fn public_model(model: &Value, wid: &str) -> Value {
       result[field] = value.clone();
     }
   }
-  result["is_builtin"] =
-    json!(model["is_builtin"] == true || builtin_embedding(model, wid) || builtin_media(model));
+  result["is_builtin"] = json!(
+    model["is_builtin"] == true
+      || builtin_embedding(model, wid)
+      || builtin_media(model)
+      || (model["type"] == "Rerank" && model["description"] == BUILTIN_RERANK)
+  );
   result["can_edit"] = json!(owned(model, wid) && model["is_builtin"] != true);
   let mut parameters = json!({});
   let fields: &[&str] = match model["type"].as_str() {
@@ -767,6 +772,13 @@ mod tests {
       .contains("private-key"));
     asr["description"] = json!("ordinary ASR");
     assert_eq!(public_model(&asr, "workspace")["is_builtin"], false);
+    let mut rerank = model("Rerank");
+    assert_eq!(public_model(&rerank, "workspace")["is_builtin"], false);
+    rerank["description"] = json!(BUILTIN_RERANK);
+    let public = public_model(&rerank, "workspace");
+    assert_eq!(public["is_builtin"], true);
+    assert_eq!(public["can_edit"], false);
+    assert!(!public.to_string().contains("private-key"));
   }
 
   #[test]
