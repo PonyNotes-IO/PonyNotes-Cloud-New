@@ -363,6 +363,17 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
   // 启动订阅过期检查定时任务（每小时）
   info!("Setting up subscription expiry check task...");
   let expiry_pg_pool = pg_pool.clone();
+  // Finish outstanding pilot holds even after rolling the feature back.
+  let billing_pool = pg_pool.clone();
+  tokio::spawn(async move {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+      interval.tick().await;
+      if let Err(e) = crate::biz::ai_billing::sweep(&billing_pool).await {
+        tracing::warn!(error=%e, "AI credit recovery failed");
+      }
+    }
+  });
   tokio::spawn(async move {
     start_subscription_expiry_task(expiry_pg_pool).await;
   });

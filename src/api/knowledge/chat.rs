@@ -39,7 +39,7 @@ pub(super) async fn completion(
   };
   if let Some(name) = alias.strip_prefix("agent:") {
     body["model"] = json!(name);
-    return agent::builtin_completion(&state, uid, Some(&workspace.to_string()), body).await;
+    return agent::builtin_completion(&state, uid, Some(&workspace.to_string()), body, "knowledge").await;
   }
   let id = alias
     .strip_prefix("custom:")

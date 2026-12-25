@@ -123,6 +123,7 @@ fn check_selection(data: &Value, question: &Question) -> actix_web::Result<()> {
 }
 
 pub(super) async fn send(
+  req: actix_web::HttpRequest,
   auth: Authorization,
   path: Document,
   state: web::Data<AppState>,
@@ -187,15 +188,72 @@ pub(super) async fn send(
       break;
     }
     remaining -= length;
-    context.push(message.clone());
+    context.push(json!({"role":message["role"],"content":message["content"]}));
   }
   context.reverse();
   context.push(json!({"role":"user","content":text}));
+  if req.headers().get("X-Pony-AI-Pilot").is_some_and(|value| value == "1")
+    && !access.shared
+    && crate::biz::ai_billing::pilot()
+  {
+    use crate::api::ai_billing::{decide, invoke, settle, Decision};
+    use crate::biz::ai_billing::Meter;
+    let payer = crate::api::ai::resource_owner_uid(&state, uid, Some(&workspace.to_string())).await?;
+    let chosen = super::super::builtin_model(&state, model)?;
+    let messages = json!(context);
+    match decide(&state, uid, payer, Some(workspace), question.request_id, "plain", chosen,
+      &messages, &json!([document,text])).await? {
+      Decision::Legacy => {}
+      Decision::Reject(response) => return Ok(response),
+      Decision::Run(turn) => {
+        let mut meter = Meter::default();
+        let response = match invoke(&state, &turn, chosen, messages, false).await {
+          Ok(response) => response,
+          Err(e) => {
+            let result = settle(&state.pg_pool, &turn, &meter, "request_failed").await;
+            if result["status"] == "RELEASED" {
+              return Ok(crate::api::ai_billing::released());
+            }
+            return Err(e);
+          },
+        };
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        meter.observe(&body);
+        let answer = body["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+        if meter.failed || answer.trim().is_empty() || !meter.finished {
+          let result = settle(&state.pg_pool, &turn, &meter, "invalid_answer").await;
+          if result["status"] == "RELEASED" {
+            return Ok(crate::api::ai_billing::released());
+          }
+          return Err(error::ErrorBadGateway("模型未返回有效回答，本次未扣积分"));
+        }
+        let time = chrono::Utc::now();
+        let receipt = turn.finish_in(&mut tx, &meter, "success").await.map_err(unavailable)?;
+        let pair = json!([
+          {"id":key,"role":"user","content":text,"created_at":time,"is_completed":true,"uid":uid},
+          {"id":Uuid::new_v4(),"role":"assistant","content":answer,
+           "created_at":time,"is_completed":true,"billing":receipt}
+        ]);
+        if let Err(e) = append(&mut tx, owner, workspace, document, uid, pair).await {
+          tx.rollback().await.map_err(unavailable)?;
+          let result = settle(&state.pg_pool, &turn, &meter, "save_failed").await;
+          if result["status"] == "RELEASED" {
+            return Ok(crate::api::ai_billing::released());
+          }
+          return Err(e);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        crate::api::ai_billing::count_usage(&state.pg_pool, uid, &meter);
+        return Ok(HttpResponse::NoContent().finish());
+      }
+    }
+  }
   let response = super::super::builtin_completion(
     &state,
     uid,
     Some(&workspace.to_string()),
     json!({"messages":context, "model":model, "stream":false}),
+    "plain",
   )
   .await?;
   if !response.status().is_success() {

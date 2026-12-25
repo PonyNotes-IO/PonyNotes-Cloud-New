@@ -35,6 +35,7 @@ use tracing::{error, info, instrument, trace, warn};
 
 pub fn ai_completion_scope() -> Scope {
   web::scope("/api/ai")
+    .service(super::ai_billing::scope())
     .service(crate::api::agent::agent_scope())
     // 公开接口（无需认证，无需workspace_id）
     .service(web::resource("/chat/models").route(web::get().to(list_chat_models_handler)))
@@ -509,8 +510,9 @@ async fn model_list_handler(
 }
 
 /// 流式AI聊天接口 (使用第三方AI提供商)
-#[instrument(level = "debug", skip(state, payload), err)]
+#[instrument(level = "debug", skip(req, state, payload), err)]
 async fn stream_chat_handler(
+  req: HttpRequest,
   user_uuid: UserUuid,
   workspace_id: web::Path<Uuid>,
   state: Data<AppState>,
@@ -529,15 +531,6 @@ async fn stream_chat_handler(
   // 1. 检查 AI 使用限额
   let resource_owner_uid =
     get_resource_owner_uid(&state, &user_uuid, Some(&workspace_id.to_string())).await?;
-  if check_ai_remaining_by_uid(&state, resource_owner_uid).await? < 1 {
-    return Ok(
-      HttpResponse::PaymentRequired()
-        .json(serde_json::json!({
-          "code": "AI_LIMIT_EXCEEDED",
-          "message": "工作空间主人的 AI 调用次数已用完。",
-        }))
-    );
-  }
   
   // 2. 确定使用的模型
   let model = if let Some(model_id) = &params.preferred_model {
@@ -556,6 +549,16 @@ async fn stream_chat_handler(
   };
   
   trace!("Using AI model: {:?}", model);
+  if let Some(response) = super::ai_billing::pilot_chat(
+    &req, &state, &user_uuid, resource_owner_uid, Some(workspace_id), &params, model,
+  ).await? {
+    return Ok(response);
+  }
+  if check_ai_remaining_by_uid(&state, resource_owner_uid).await? < 1 {
+    return Ok(HttpResponse::PaymentRequired().json(serde_json::json!({
+      "code": "AI_LIMIT_EXCEEDED", "message": "工作空间主人的 AI 调用次数已用完。"
+    })));
+  }
   
   // 3. 检查模型是否可用
   if !state.chat_client.is_model_available(model) {
@@ -631,6 +634,8 @@ async fn stream_chat_handler(
   match state.chat_client.stream_chat(&params, model).await {
     Ok(stream) => {
       record_ai_chat_usage_by_uid(&state, resource_owner_uid).await?;
+      let route = state.chat_client.billing_route(model, params.enable_thinking, Some(&params));
+      let stream = super::ai_billing::shadow(stream, state.pg_pool.clone(), resource_owner_uid, "chat_stream", route);
       let stream = account_chat_tokens(stream, state.pg_pool.clone(), resource_owner_uid);
       
       // 7. 返回流式响应
@@ -643,6 +648,11 @@ async fn stream_chat_handler(
       )
     },
     Err(err) => {
+      if crate::biz::ai_billing::collecting() {
+        super::ai_billing::record_sample(state.pg_pool.clone(), resource_owner_uid, "chat_stream",
+          state.chat_client.billing_route(model, params.enable_thinking, Some(&params)),
+          Default::default(), "request_failed");
+      }
       error!("AI chat service error: {:?}", err);
       Ok(
         HttpResponse::InternalServerError()
@@ -807,8 +817,9 @@ pub(super) async fn record_ai_chat_usage_by_uid(
 
 /// 聊天会话接口 (需要JWT认证，根据订阅计划限制使用次数)
 /// 协作区场景：当用户B在用户A的协作区使用AI时，消耗A的AI配额
-#[instrument(level = "debug", skip(state, payload, user_uuid), err)]
+#[instrument(level = "debug", skip(req, state, payload, user_uuid), err)]
 async fn public_chat_session_handler(
+  req: HttpRequest,
   user_uuid: UserUuid,
   state: Data<AppState>,
   payload: Json<ChatRequestParams>,
@@ -843,6 +854,12 @@ async fn public_chat_session_handler(
     resource_owner_uid, *user_uuid
   );
   
+  if let Some(response) = super::ai_billing::pilot_chat(
+    &req, &state, &user_uuid, resource_owner_uid,
+    params.workspace_id.as_deref().and_then(|s| s.parse().ok()), &params, AIModel::DeepSeek,
+  ).await? {
+    return Ok(response);
+  }
   // 2. 检查资源owner的剩余AI调用次数
   let remaining = match check_ai_remaining_by_uid(&state, resource_owner_uid).await {
     Ok(count) => count,
@@ -992,6 +1009,8 @@ async fn public_chat_session_handler(
     Ok(stream) => {
       record_ai_chat_usage_by_uid(&state, resource_owner_uid).await
         .map_err(actix_web::Error::from)?;
+      let route = state.chat_client.billing_route(model, params.enable_thinking, Some(&params));
+      let stream = super::ai_billing::shadow(stream, state.pg_pool.clone(), resource_owner_uid, "chat_session", route);
       let stream = account_chat_tokens(stream, state.pg_pool.clone(), resource_owner_uid);
       
       // 8. 返回流式响应
@@ -1004,6 +1023,11 @@ async fn public_chat_session_handler(
       )
     },
     Err(err) => {
+      if crate::biz::ai_billing::collecting() {
+        super::ai_billing::record_sample(state.pg_pool.clone(), resource_owner_uid, "chat_session",
+          state.chat_client.billing_route(model, params.enable_thinking, Some(&params)),
+          Default::default(), "request_failed");
+      }
       error!("AI chat service error: {:?}", err);
       Ok(
         HttpResponse::InternalServerError()

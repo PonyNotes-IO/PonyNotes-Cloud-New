@@ -531,6 +531,7 @@ async fn completions(
         .as_deref()
         .or(req.match_info().get("workspace_id")),
       body,
+      "agent",
     )
     .await;
   }
@@ -589,6 +590,7 @@ pub(crate) async fn builtin_completion(
   uid: i64,
   workspace_id: Option<&str>,
   mut body: Value,
+  scene: &'static str,
 ) -> actix_web::Result<HttpResponse> {
   let model = builtin_model(state, body["model"].as_str().unwrap_or_default())?;
   let owner = super::ai::resource_owner_uid(state, uid, workspace_id).await?;
@@ -599,19 +601,24 @@ pub(crate) async fn builtin_completion(
   }
   body["user"] = json!(uid.to_string());
   let streaming = body["stream"] == true;
-  let response = state
-    .chat_client
-    .agent_completion(model, body)
-    .await
-    .map_err(|_| error::ErrorBadGateway("内置模型服务连接失败，请稍后重试"))?;
+  let route = state.chat_client.billing_route(model,
+    body["reasoning_effort"].as_str().unwrap_or("off") != "off", None);
+  let failed = |outcome| {
+    super::ai_billing::record_sample(state.pg_pool.clone(), owner, scene, route.clone(),
+      Default::default(), outcome);
+    error::ErrorBadGateway("内置模型请求失败，请稍后重试")
+  };
+  let response = state.chat_client.agent_completion(model, body).await
+    .map_err(|_| failed("connection_failed"))?;
   if !response.status().is_success() {
-    return Err(error::ErrorBadGateway("内置模型请求失败，请稍后重试"));
+    return Err(failed("upstream_error"));
   }
   super::ai::record_ai_chat_usage_by_uid(state, owner).await?;
   if streaming {
     let stream = response
       .bytes_stream()
       .map(|result| result.map_err(anyhow::Error::from));
+    let stream = super::ai_billing::shadow(Box::pin(stream), state.pg_pool.clone(), owner, scene, route);
     return Ok(
       HttpResponse::Ok()
         .content_type("text/event-stream")
@@ -622,7 +629,13 @@ pub(crate) async fn builtin_completion(
         )),
     );
   }
-  let body = response.json::<Value>().await.map_err(upstream_error)?;
+  let body = response.json::<Value>().await.map_err(|_| failed("invalid_json"))?;
+  if crate::biz::ai_billing::collecting() {
+    let mut meter = crate::biz::ai_billing::Meter::default();
+    meter.observe(&body);
+    let outcome = if meter.failed { "error" } else if meter.usage.is_some() { "success" } else { "missing_usage" };
+    super::ai_billing::record_sample(state.pg_pool.clone(), owner, scene, route, meter, outcome);
+  }
   let stream = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(format!(
     "data: {body}\n\n"
   )))));

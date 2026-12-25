@@ -1393,11 +1393,14 @@ async fn read_history(
     sqlx::query_scalar::<_, Value>("SELECT artifacts FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3")
       .bind(owner).bind(workspace).bind(document).fetch_one(&state.pg_pool).await.map_err(unavailable)
   };
-  let (record, mut artifacts, ()) = tokio::try_join!(
+  let (mut record, mut artifacts, ()) = tokio::try_join!(
     stored_session(state, owner, workspace, document),
     load_artifacts,
     verify_identity,
   )?;
+  if !shared && owner == uid {
+    crate::api::ai_billing::refresh_pending(&state.pg_pool, uid, &mut record).await;
+  }
   let authorization_ms = started.elapsed().as_millis() as u64;
   let mut messages = Vec::new();
   let mut sources = BTreeMap::new();
@@ -1499,6 +1502,14 @@ async fn read_history(
     .map(str::to_owned);
   if view == HistoryView::Transcript {
     let mut data = transcript_body(messages, &record, changed);
+    data["visibility"] = json!(if shared { "shared" } else { "private" });
+    if shared {
+      for row in data["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(object) = row.as_object_mut() {
+          object.remove("billing");
+        }
+      }
+    }
     // The text-only client treats this flag as a mandatory dismissal.
     data["agent_selected"] = json!(agent_blocked);
     // Ordinary chat never replays retrieval. Only a revoked selection needs
@@ -1548,6 +1559,13 @@ async fn read_history(
     "agent history read"
   );
   plain::merge(&mut messages, &record);
+  if shared {
+    for message in &mut messages {
+      if let Some(object) = message.as_object_mut() {
+        object.remove("billing");
+      }
+    }
+  }
   Ok(json!({
     "messages":messages, "sources":sources, "scope_changed":changed, "mode":record["mode"],
     "agent_selected":plain::agent_selected(&record),
@@ -1566,6 +1584,12 @@ async fn read_history(
 // Only include visible text. Engine metadata, tools, attachments, prompts and
 // source details must never reach a history-only client.
 fn transcript_body(mut messages: Vec<Value>, record: &Value, changed: bool) -> Value {
+  // Only local plain responses may supply a receipt.
+  for message in &mut messages {
+    if let Some(object) = message.as_object_mut() {
+      object.remove("billing");
+    }
+  }
   if changed {
     messages.clear();
   }
@@ -1589,7 +1613,13 @@ fn transcript_body(mut messages: Vec<Value>, record: &Value, changed: bool) -> V
         _ => return None,
       };
       let text = text.split("\n\n<reference_context ").next()?.trim_end();
-      (!text.is_empty()).then(|| json!({"role":role,"content":text}))
+      (!text.is_empty()).then(|| {
+        let mut row = json!({"role":role,"content":text});
+        if role == "assistant" && message["billing"].is_object() {
+          row["billing"] = message["billing"].clone();
+        }
+        row
+      })
     })
     .collect();
   json!({"scope_changed":changed,"messages":rows})

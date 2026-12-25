@@ -225,6 +225,27 @@ impl ChatClient {
     Ok(())
   }
 
+  /// Route identity only. Never expose credentials or URLs in billing samples.
+  pub fn billing_route(&self, model: AIModel, thinking: bool, chat: Option<&ChatRequestParams>) -> (String, String) {
+    let (mut base, _, mut name) = self.agent_provider(model, thinking);
+    if let Some(p) = chat.filter(|p| p.enable_web_search) {
+      let images = p.has_images && p.images.as_ref().is_some_and(|v| !v.is_empty());
+      if model == AIModel::DeepSeek && !self.deepseek_web_search_bot_model.is_empty() {
+        name = &self.deepseek_web_search_bot_model;
+      } else if model == AIModel::Qwen3VlPlus || (model == AIModel::DeepSeek && !self.qwen_api_key.is_empty()) {
+        base = &self.qwen_api_base;
+        name = if images { &self.qwen3_vl_plus_model } else { &self.qwen_search_model };
+      }
+    }
+    let host = reqwest::Url::parse(base).ok()
+      .and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
+    (host, name.to_owned())
+  }
+
+  pub fn billing_messages(&self, params: &ChatRequestParams) -> Value {
+    Value::Array(self.build_messages_for_openai_compatible(params))
+  }
+
   fn agent_provider(&self, model: AIModel, thinking: bool) -> (&str, &str, &str) {
     match model {
       AIModel::DeepSeek => (
@@ -1494,6 +1515,9 @@ mod tests {
         .iter()
         .any(|entry| entry.to_string().contains("test-provider-key")));
       let input = json!({"model":model.to_str(),"messages":[{"role":"tool","tool_call_id":"call-1","content":"note"}],"tools":[{"type":"function","function":{"name":"read_note","parameters":{"type":"object"}}}],"reasoning_effort":"high","stream":true});
+      let route = client.billing_route(model, true, None);
+      let mut input = input;
+      input["max_tokens"] = json!(2048);
       assert!(client
         .agent_completion(model, input.clone())
         .await
@@ -1501,6 +1525,9 @@ mod tests {
         .status()
         .is_success());
       let body = server.join().unwrap();
+      assert_eq!(route.0, "127.0.0.1");
+      assert_eq!(route.1, body["model"]);
+      assert_eq!(body["max_tokens"], 2048);
       assert_eq!(body["messages"], input["messages"]);
       assert_eq!(body["tools"], input["tools"]);
       assert_eq!(

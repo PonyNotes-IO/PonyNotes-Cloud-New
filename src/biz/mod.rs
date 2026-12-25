@@ -1,4 +1,5 @@
 pub mod access_request;
+pub mod ai_billing;
 pub mod authentication;
 pub mod chat;
 pub mod collab;
