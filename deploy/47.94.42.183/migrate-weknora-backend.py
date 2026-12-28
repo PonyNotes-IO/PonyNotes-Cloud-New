@@ -1,4 +1,5 @@
-"""Run on the test server after building the Cloud/Worker image: --image IMAGE.
+"""Test server: --image IMAGE for native migration, or --enable-external-identity
+for a migrated tenant running Cloud and Worker with signed identity support.
 
 One-time deployment tool; synchronization and retrieval run entirely in Rust.
 """
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -80,14 +82,20 @@ def native_nginx(config):
 
 def weknora_admin(path, method='GET', payload=None, token=None):
     headers = {'Content-Type': 'application/json'}
+    # ShouldBindJSON accepts +json. Do not include signing material in the
+    # engine's JSON body logs (its redactor only covers generic secret names).
+    if path.endswith('/api-principal-config') and method == 'PUT':
+        headers['Content-Type'] = 'application/vnd.ponynotes.identity+json'
     if token:
         headers['Authorization'] = 'Bearer ' + token
     request = urllib.request.Request('http://127.0.0.1:18081/api/v1/' + path, method=method,
         data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=90) as response:
-            result = json.load(response)
-            assert result.get('success') is not False
+            body = response.read()
+            result = json.loads(body) if body else {}
+            if result.get('success') is False:
+                raise RuntimeError('Administrative operation rejected')
             return result
     except Exception:
         raise RuntimeError('WeKnora administrative request failed') from None
@@ -114,6 +122,146 @@ def probe_native():
             if error.code == 401:
                 continue
         raise RuntimeError('Image does not provide the authenticated native knowledge routes')
+
+
+SERVICES = ('appflowy_cloud', 'appflowy_worker')
+EXTERNAL = 'PONYNOTES_WEKNORA_EXTERNAL_FILE'
+IDENTITY = LEGACY / 'external-identity.json'
+TARGET = '/run/weknora-external.json'
+
+
+def mount_identity(config, external, credentials):
+    files = {str(credentials): '/run/weknora-admin.json'}
+    if external:
+        files[str(IDENTITY)] = TARGET
+    for name in SERVICES:
+        service = config['services'][name]
+        volumes = service.setdefault('volumes', [])
+        for source, target in files.items():
+            for entry in volumes:
+                if isinstance(entry, str):
+                    parts = entry.rsplit(':', 2)
+                    if len(parts) < 2 or parts[1] != target:
+                        continue
+                    matches = parts == [source, target, 'ro']
+                else:
+                    if entry.get('target') != target:
+                        continue
+                    matches = entry.get('source') == source and entry.get('read_only') is True
+                if not matches:
+                    raise RuntimeError('Conflicting WeKnora mount on ' + name)
+                break
+            else:
+                volumes.append(f'{source}:{target}:ro')
+        if external:
+            service.setdefault('environment', {})[EXTERNAL] = TARGET
+
+
+def verify_identity_mounts(credentials):
+    services = json.loads(run('docker', 'compose', 'config', '--format', 'json'))['services']
+    for name in SERVICES:
+        spec = services[name]
+        mounts = {v['target']: v for v in spec['volumes']}
+        for variable, source, target in [
+            (EXTERNAL, IDENTITY, TARGET),
+            ('PONYNOTES_WEKNORA_ADMIN_FILE', credentials, '/run/weknora-admin.json'),
+        ]:
+            volume = mounts.get(target, {})
+            if (spec['environment'].get(variable) != target or volume.get('source') != str(source)
+                    or not volume.get('read_only')):
+                raise RuntimeError('Invalid effective WeKnora configuration for ' + name)
+
+
+def service_credentials():
+    # A migrated installation can use a dedicated service account in the override.
+    services = json.loads(run('docker', 'compose', 'config', '--format', 'json'))['services']
+    mounts = [v for name in SERVICES for v in services[name].get('volumes', [])
+              if v['target'] == '/run/weknora-admin.json']
+    if not mounts or any(not v.get('read_only') or v['source'] != mounts[0]['source'] for v in mounts):
+        raise RuntimeError('Missing or inconsistent service account mounts')
+    source = Path(mounts[0]['source'])
+    if source not in (LEGACY / 'admin-credentials.json', LEGACY / 'cloud-service-credentials.json'):
+        raise RuntimeError('Unexpected service account path')
+    return source
+
+
+def enable_external_identity():
+    """One-time cutover of an existing native service tenant. Never re-import state."""
+    os.umask(0o077)
+    tenant = int(sql("SELECT state->'service'->>'tenant_id' FROM af_weknora_sync_state "
+                     "WHERE singleton AND state->>'native_library_version'='1';").strip())
+    credentials = service_credentials()
+    login = weknora_admin('auth/login', 'POST', json.loads(credentials.read_text()))
+    if login['active_tenant']['id'] != tenant:
+        raise RuntimeError('Unexpected service tenant')
+    token = login['token']
+    policy = f'tenants/{tenant}/api-principal-config'
+    keys = f'tenants/{tenant}/api-keys'
+    current = weknora_admin(policy, token=token)['data']
+    if IDENTITY.exists() or IDENTITY.is_symlink() or current['mode'] != 'tenant' or current['has_hmac_secret']:
+        raise RuntimeError('Identity already configured or policy requires manual review')
+    existing = weknora_admin(keys, token=token)['data'] or []
+    if len(existing) != 1 or existing[0]['name'] != 'PonyNotes workspaces':
+        raise RuntimeError('Review other service tenant API clients before enabling signed_token')
+    compose = ROOT / 'compose.yaml'
+    original = compose.read_text()
+    config = yaml.safe_load(original)
+    mount_identity(config, True, credentials)
+    backup = ROOT / 'backups' / ('weknora-identity-' + datetime.now().strftime('%Y%m%d-%H%M%S'))
+    backup.mkdir(mode=0o700)
+    shutil.copy2(compose, backup / compose.name)
+    print('BACKUP', backup, flush=True)
+    key_id = None
+    stopped = switching = False
+    up = ('docker', 'compose', 'up', '-d', '--no-deps', '--no-build', '--pull', 'never',
+          '--wait', '--wait-timeout', '180', *SERVICES)
+    try:
+        key = weknora_admin(keys, 'POST', {
+            'name': 'PonyNotes signed chat', 'full_access': False,
+            'knowledge_base_ids': [], 'capabilities': ['chat'],
+        }, token)['data']
+        key_id = int(key['id'])
+        if key['full_access'] or key['capabilities'] != ['chat'] or not key['token']:
+            raise RuntimeError('Unexpected chat key scope')
+        secret = secrets.token_urlsafe(48)
+        atomic(IDENTITY, json.dumps(dict(tenant_id=tenant, chat_api_key=key['token'], hmac_secret=secret)))
+        atomic(compose, yaml.safe_dump(config, sort_keys=False))
+        verify_identity_mounts(credentials)
+        stopped = True
+        run('docker', 'compose', 'stop', *SERVICES)
+        report_query = ("SELECT json_build_array(last_run->>'at', jsonb_array_length(last_run->'errors')) "
+                        "FROM af_weknora_sync_state WHERE singleton;")
+        before = json.loads(sql(report_query))[0]
+        switching = True
+        weknora_admin(policy, 'PUT', {'mode': 'signed_token', 'hmac_secret': secret}, token)
+        active = weknora_admin(policy, token=token)['data']
+        if active['mode'] != 'signed_token' or not active['has_hmac_secret']:
+            raise RuntimeError('Service tenant policy verification failed')
+        run(*up)
+        # The native Worker verifies the principal, key and signature before recording a run.
+        for _ in range(90):
+            stamp, errors = json.loads(sql(report_query))
+            if stamp and stamp != before:
+                if errors != 0:
+                    raise RuntimeError('Worker sync reported errors after identity switch')
+                print('PASS signed tenant, Cloud health and Worker sync', flush=True)
+                return
+            time.sleep(2)
+        raise RuntimeError('No fresh Worker verification')
+    except BaseException:
+        try:
+            if switching:
+                weknora_admin(policy, 'PUT', {'mode': 'tenant', 'hmac_secret': '',
+                              'require_direct_header': current.get('require_direct_header', False)}, token)
+        finally:
+            atomic(compose, original)
+            if stopped:
+                run(*up)
+        if key_id is not None:
+            weknora_admin(f'{keys}/{key_id}', 'DELETE', token=token)
+            IDENTITY.unlink(missing_ok=True)
+        print('Restored previous service configuration', flush=True)
+        raise
 
 
 def migrate(image):
@@ -192,11 +340,7 @@ def migrate(image):
             else:
                 networks['knowledge'] = None
                 service['networks'] = networks
-        worker = config['services']['appflowy_worker']
-        volumes = worker.setdefault('volumes', [])
-        mount = '/opt/ponynotes-weknora/admin-credentials.json:/run/weknora-admin.json:ro'
-        if mount not in volumes:
-            volumes.append(mount)
+        mount_identity(config, IDENTITY.is_file(), LEGACY / 'admin-credentials.json')
         atomic(ROOT / 'compose.yaml', yaml.safe_dump(config, sort_keys=False))
         network = json.loads(run('docker', 'network', 'inspect', 'ponynotes_default'))[0]
         gateway = network['IPAM']['Config'][0]['Gateway']
@@ -273,6 +417,15 @@ def migrate(image):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--image', required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--image')
+    action.add_argument('--enable-external-identity', action='store_true',
+                        help='Enable signed chat on an already migrated test instance')
     args = parser.parse_args()
-    migrate(args.image)
+    if args.enable_external_identity:
+        import fcntl
+        with (ROOT / '.deploy.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            enable_external_identity()
+    else:
+        migrate(args.image)
