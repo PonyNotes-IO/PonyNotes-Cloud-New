@@ -67,7 +67,7 @@ pub async fn reserve(
 ) -> Result<Reservation> {
   let mut tx = pool.begin().await?;
   let id = Uuid::new_v4();
-  let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&json!([
+  let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!([
     workspace,
     scene,
     price.provider,
