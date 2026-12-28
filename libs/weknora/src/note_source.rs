@@ -18,6 +18,13 @@ pub const WORKSPACE_SYNC_SNAPSHOT: &str = "ponynotes_feishu_snapshot";
 
 const STAGING_NAME: &str = "PonyNotes workspace sync (internal)";
 
+fn disabled_staging_indexing() -> Value {
+  json!({
+    "vector_enabled": false, "keyword_enabled": false,
+    "wiki_enabled": false, "graph_enabled": false,
+  })
+}
+
 pub(crate) fn supported(kind: &Value) -> bool {
   matches!(
     kind.as_str(),
@@ -135,37 +142,55 @@ impl WorkspaceNoteSources {
   }
 
   async fn staging_exists(&self) -> Result<bool> {
-    match self
+    let path = format!("knowledge-bases/{}", self.staging);
+    let base = match self
+      .client
+      .weknora(&self.key, &path, Method::GET, None)
+      .await
+    {
+      Ok(base) => base,
+      Err(err) if not_found(&err) => return Ok(false),
+      Err(err) => return Err(err),
+    };
+    let data = &base["data"];
+    let is_staging = |base: &Value| base["id"] == self.staging && base["name"] == STAGING_NAME;
+    ensure!(is_staging(data), "invalid sync staging identity");
+    let matches_indexing = |base: &Value, vector_and_keyword: bool| {
+      let indexing = &base["indexing_strategy"];
+      indexing["vector_enabled"] == vector_and_keyword
+        && indexing["keyword_enabled"] == vector_and_keyword
+        && indexing["wiki_enabled"] == false
+        && indexing["graph_enabled"] == false
+    };
+    if matches_indexing(data, false) {
+      // Older responses can omit the type. Only accept those for read-only checks.
+      ensure!(
+        data.get("type").is_none_or(|kind| kind == "document"),
+        "invalid sync staging type"
+      );
+      return Ok(true);
+    }
+    // Older engines replaced all-disabled indexing with the default on create.
+    // Repair that configuration in place so existing sources keep their IDs and contents.
+    ensure!(
+      data["type"] == "document" && matches_indexing(data, true),
+      "invalid sync staging configuration"
+    );
+    let repaired = self
       .client
       .weknora(
         &self.key,
-        &format!("knowledge-bases/{}", self.staging),
-        Method::GET,
-        None,
+        &path,
+        Method::PATCH,
+        Some(&json!({"indexing_strategy":disabled_staging_indexing()})),
       )
-      .await
-    {
-      Ok(base) => {
-        let data = &base["data"];
-        let indexing = &data["indexing_strategy"];
-        ensure!(
-          data["id"] == self.staging
-            && data["name"] == STAGING_NAME
-            && [
-              "vector_enabled",
-              "keyword_enabled",
-              "wiki_enabled",
-              "graph_enabled"
-            ]
-            .iter()
-            .all(|&flag| indexing[flag] == false),
-          "invalid sync staging configuration"
-        );
-        Ok(true)
-      },
-      Err(err) if not_found(&err) => Ok(false),
-      Err(err) => Err(err),
-    }
+      .await?;
+    let data = &repaired["data"];
+    ensure!(
+      is_staging(data) && data["type"] == "document" && matches_indexing(data, false),
+      "invalid sync staging configuration"
+    );
+    Ok(true)
   }
 
   pub async fn execute(&self, payload: &Value) -> Result<Value> {
@@ -207,8 +232,7 @@ impl WorkspaceNoteSources {
             Method::POST,
             Some(&json!({
               "id": self.staging, "name": STAGING_NAME, "type": "document",
-              "indexing_strategy": {"vector_enabled": false, "keyword_enabled": false,
-                "wiki_enabled": false, "graph_enabled": false},
+              "indexing_strategy": disabled_staging_indexing(),
             })),
           )
           .await;
