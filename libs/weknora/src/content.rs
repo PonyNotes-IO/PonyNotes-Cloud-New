@@ -14,6 +14,8 @@ const MAX_MARKDOWN: usize = 200_000;
 
 struct Target {
   workspace: String,
+  // The default library uses the workspace ID in PonyNotes and a separate ID in WeKnora.
+  client_base: String,
   base: String,
   key: String,
   private: bool,
@@ -39,6 +41,7 @@ async fn target_state(
   Ok((
     Target {
       workspace,
+      client_base: base,
       base: text(mapping, "id")?.to_owned(),
       key: text(&state["service"], "api_key")?.to_owned(),
       private: info["visibility"] == "private",
@@ -204,11 +207,29 @@ impl FolderUpload {
 }
 
 fn folder_import_result(result: Value, target: &Target) -> Result<Value> {
+  let mut folder = result["data"].clone();
+  map_folder_base(&mut folder, target)?;
+  Ok(folder)
+}
+
+fn map_folder_base(folder: &mut Value, target: &Target) -> Result<()> {
   ensure!(
-    result["data"]["knowledge_base_id"] == target.base,
+    folder["knowledge_base_id"] == target.base,
     "folder import base mismatch"
   );
-  Ok(result["data"].clone())
+  folder["knowledge_base_id"] = Value::String(target.client_base.clone());
+  Ok(())
+}
+
+fn folder_import_list(mut result: Value, target: &Target) -> Result<Value> {
+  let folders = result
+    .get_mut("data")
+    .and_then(Value::as_array_mut)
+    .ok_or_else(|| anyhow!("invalid folder import list"))?;
+  for folder in folders.iter_mut() {
+    map_folder_base(folder, target)?;
+  }
+  Ok(json!({"folders":folders}))
 }
 
 pub(crate) async fn folder_imports(
@@ -228,16 +249,7 @@ pub(crate) async fn folder_imports(
       let result = client
         .weknora(&target.key, &path, Method::GET, None)
         .await?;
-      let folders = result["data"]
-        .as_array()
-        .ok_or_else(|| anyhow!("invalid folder import list"))?;
-      ensure!(
-        folders
-          .iter()
-          .all(|folder| folder["knowledge_base_id"] == target.base),
-        "folder import base mismatch"
-      );
-      Ok(json!({"folders":folders}))
+      folder_import_list(result, &target)
     },
     "retry_folder_import" => {
       let folder = uuid(payload, "folder_id")?;
@@ -742,6 +754,7 @@ mod tests {
     let private = Uuid::new_v4();
     let mut target = Target {
       workspace: root.to_string(),
+      client_base: root.to_string(),
       base: "base".into(),
       key: String::new(),
       private: false,
@@ -778,6 +791,7 @@ mod tests {
     )]);
     let target = FolderUpload(Target {
       workspace: Uuid::new_v4().to_string(),
+      client_base: base.clone(),
       base,
       key: "test-key".into(),
       private: false,
