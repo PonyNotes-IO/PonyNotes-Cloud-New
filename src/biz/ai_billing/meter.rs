@@ -158,9 +158,7 @@ impl Meter {
     }
   }
   // A cumulative snapshot replaces the previous snapshot, never add SSE deltas.
-  // Only forward complete events, holding [DONE] until the wallet commits.
-  pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut events = Vec::new();
+  pub fn feed(&mut self, bytes: &[u8]) {
     for &byte in bytes {
       if self.done || self.failed {
         break;
@@ -184,12 +182,7 @@ impl Meter {
           break;
         }
         match serde_json::from_slice::<Value>(&data) {
-          Ok(value) => {
-            self.observe(&value);
-            if !self.failed {
-              events.push(format!("data: {value}\n\n").into_bytes())
-            }
-          },
+          Ok(value) => self.observe(&value),
           Err(_) => self.failed = true,
         }
       } else if let Some(line) = self.buffer.strip_prefix(b"data:") {
@@ -200,6 +193,5 @@ impl Meter {
       }
       self.buffer.clear();
     }
-    events
   }
 }

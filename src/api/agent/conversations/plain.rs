@@ -200,7 +200,12 @@ pub(super) async fn send(
     use crate::biz::ai_billing::Meter;
     let payer = crate::api::ai::resource_owner_uid(&state, uid, Some(&workspace.to_string())).await?;
     let chosen = super::super::builtin_model(&state, model)?;
-    let messages = json!(context);
+    let mut payload = json!({"messages":context});
+    let guard = match crate::api::ai_guard::check_agent(&state, uid, chosen, Some(&workspace.to_string()), &mut payload).await {
+      Ok(guard) => guard,
+      Err(response) => return Ok(response),
+    };
+    let messages = payload["messages"].take();
     match decide(&state, uid, payer, Some(workspace), question.request_id, "plain", chosen,
       &messages, &json!([document,text])).await? {
       Decision::Legacy => {}
@@ -219,6 +224,15 @@ pub(super) async fn send(
         };
         let body = response.json::<Value>().await.unwrap_or(Value::Null);
         meter.observe(&body);
+        let body = match crate::api::ai_guard::review_json(&guard, &body).await {
+          Ok(body) => body,
+          Err(reason) => {
+            let receipt = settle(&state.pg_pool, &turn, &meter, "review_failed").await;
+            let mut failure = reason.error();
+            failure["billing"] = receipt;
+            return Ok(HttpResponse::BadGateway().json(failure));
+          }
+        };
         let answer = body["choices"][0]["message"]["content"].as_str().unwrap_or_default();
         if meter.failed || answer.trim().is_empty() || !meter.finished {
           let result = settle(&state.pg_pool, &turn, &meter, "invalid_answer").await;

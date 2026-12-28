@@ -77,6 +77,7 @@ impl RequestMetrics {
 
   pub fn register(registry: &mut Registry) -> Self {
     let af_metrics = Self::init();
+    crate::biz::ai_safety::register(registry);
 
     let af_registry = registry.sub_registry_with_prefix("appflowy_cloud");
     af_registry.register(

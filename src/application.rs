@@ -542,7 +542,7 @@ pub async fn init_state(config: &Config) -> Result<AppState, Error> {
 
   info!("Application state initialized");
   let state = AppState {
-    sub2api: crate::api::agent::Sub2ApiGateway::from_env()?,
+    automation_signer: crate::api::agent::automation_auth::AutomationSigner::from_env()?,
     pg_pool,
     config: Arc::new(config.clone()),
     user_cache,

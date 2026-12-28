@@ -35,6 +35,10 @@ use tracing::{error, info, instrument, trace, warn};
 
 pub fn ai_completion_scope() -> Scope {
   web::scope("/api/ai")
+    .service(web::resource("/safety/policy")
+      .app_data(web::JsonConfig::default().limit(16384))
+      .route(web::get().to(crate::biz::ai_safety::read_policy))
+      .route(web::put().to(crate::biz::ai_safety::update_policy)))
     .service(super::ai_billing::scope())
     .service(crate::api::agent::agent_scope())
     // 公开接口（无需认证，无需workspace_id）
@@ -529,7 +533,7 @@ async fn stream_chat_handler(
   );
   
   // 1. 检查 AI 使用限额
-  let resource_owner_uid =
+  let (caller_uid, resource_owner_uid) =
     get_resource_owner_uid(&state, &user_uuid, Some(&workspace_id.to_string())).await?;
   
   // 2. 确定使用的模型
@@ -572,6 +576,11 @@ async fn stream_chat_handler(
     );
   }
   
+  let guard = match super::ai_guard::check_chat(&state, caller_uid, model, Some(&workspace_id.to_string()), &params).await {
+    Ok(guard) => guard,
+    Err(response) => return Ok(response),
+  };
+
   // 4. 如果有图片，根据模型决定处理方式
   let mut params = params;
   if params.has_images && params.images.is_some() {
@@ -631,38 +640,7 @@ async fn stream_chat_handler(
   }
   
   // 5. 调用 ChatClient 进行流式聊天
-  match state.chat_client.stream_chat(&params, model).await {
-    Ok(stream) => {
-      record_ai_chat_usage_by_uid(&state, resource_owner_uid).await?;
-      let route = state.chat_client.billing_route(model, params.enable_thinking, Some(&params));
-      let stream = super::ai_billing::shadow(stream, state.pg_pool.clone(), resource_owner_uid, "chat_stream", route);
-      let stream = account_chat_tokens(stream, state.pg_pool.clone(), resource_owner_uid);
-      
-      // 7. 返回流式响应
-      Ok(
-        HttpResponse::Ok()
-          .content_type("text/event-stream")
-          .streaming(stream.map(|result| {
-            result.map_err(|e| actix_web::error::ErrorInternalServerError(e))
-          }))
-      )
-    },
-    Err(err) => {
-      if crate::biz::ai_billing::collecting() {
-        super::ai_billing::record_sample(state.pg_pool.clone(), resource_owner_uid, "chat_stream",
-          state.chat_client.billing_route(model, params.enable_thinking, Some(&params)),
-          Default::default(), "request_failed");
-      }
-      error!("AI chat service error: {:?}", err);
-      Ok(
-        HttpResponse::InternalServerError()
-          .json(serde_json::json!({
-            "code": "AI_SERVICE_ERROR",
-            "message": format!("AI service error: {}", err),
-          }))
-      )
-    },
-  }
+  super::ai_guard::chat(state, resource_owner_uid, model, &params, guard, "chat_stream").await
 }
 
 /// 获取可用的AI模型列表 (公开接口，无需认证，无需参数)
@@ -741,10 +719,10 @@ async fn get_resource_owner_uid(
   state: &AppState,
   user_uuid: &UserUuid,
   workspace_id_str: Option<&str>,
-) -> actix_web::Result<i64> {
+) -> actix_web::Result<(i64, i64)> {
   let uid = state.user_cache.get_user_uid(user_uuid).await
     .map_err(actix_web::error::ErrorInternalServerError)?;
-  resource_owner_uid(state, uid, workspace_id_str).await
+  Ok((uid, resource_owner_uid(state, uid, workspace_id_str).await?))
 }
 
 pub(super) async fn resource_owner_uid(
@@ -770,39 +748,24 @@ pub(super) async fn resource_owner_uid(
   .ok_or_else(|| actix_web::error::ErrorForbidden("No access to workspace"))
 }
 
-pub(super) fn account_chat_tokens(
-  stream: Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>,
-  pool: sqlx::PgPool,
-  owner_uid: i64,
-) -> impl Stream<Item = Result<Bytes, AppError>> {
-  let mut usage = appflowy_ai_client::usage::ChatUsage::default();
-  stream.then(move |result| {
-    let tokens = result.as_ref().map(|bytes| usage.push(bytes)).unwrap_or(0);
-    let pool = pool.clone();
-    async move {
-      if tokens > 0 {
-        record_usage(
-          &pool,
-          owner_uid,
-          UsageRecordRequest {
-            usage_type: UsageType::AiTokens,
-            usage_count: tokens,
-            usage_date: None,
-          },
-        ).await?;
-      }
-      result.map_err(|error| AppError::AIServiceUnavailable(error.to_string()))
-    }
-  })
+pub(super) async fn record_chat_tokens(pool: &sqlx::PgPool, owner_uid: i64, tokens: i64) -> Result<(), AppError> {
+  if tokens > 0 {
+    record_usage(pool, owner_uid, UsageRecordRequest {
+      usage_type: UsageType::AiTokens,
+      usage_count: tokens,
+      usage_date: None,
+    }).await?;
+  }
+  Ok(())
 }
 
 /// 记录AI聊天使用情况（按uid记录）
 pub(super) async fn record_ai_chat_usage_by_uid(
-  state: &AppState,
+  pool: &sqlx::PgPool,
   uid: i64,
 ) -> Result<(), AppError> {
   record_usage(
-    &state.pg_pool,
+    pool,
     uid,
     UsageRecordRequest {
       usage_type: UsageType::AiChat,
@@ -843,7 +806,7 @@ async fn public_chat_session_handler(
   );
   
   // 1. 确定资源消耗的目标用户（协作区场景：消耗workspace owner的配额）
-  let resource_owner_uid = get_resource_owner_uid(
+  let (caller_uid, resource_owner_uid) = get_resource_owner_uid(
     &state,
     &user_uuid,
     params.workspace_id.as_deref(),
@@ -920,6 +883,11 @@ async fn public_chat_session_handler(
     );
   }
   
+  let guard = match super::ai_guard::check_chat(&state, caller_uid, model, params.workspace_id.as_deref(), &params).await {
+    Ok(guard) => guard,
+    Err(response) => return Ok(response),
+  };
+
   // 5. 如果有图片，根据模型决定处理方式
   //    - 通义千问(Qwen)：支持 base64 data URL，直接保留 base64 数据即可
   //    - 豆包(Doubao)：只支持 HTTP(S) URL，需要上传到对象存储
@@ -1005,39 +973,7 @@ async fn public_chat_session_handler(
   }
   
   // 6. 调用 ChatClient 进行流式聊天
-  match state.chat_client.stream_chat(&params, model).await {
-    Ok(stream) => {
-      record_ai_chat_usage_by_uid(&state, resource_owner_uid).await
-        .map_err(actix_web::Error::from)?;
-      let route = state.chat_client.billing_route(model, params.enable_thinking, Some(&params));
-      let stream = super::ai_billing::shadow(stream, state.pg_pool.clone(), resource_owner_uid, "chat_session", route);
-      let stream = account_chat_tokens(stream, state.pg_pool.clone(), resource_owner_uid);
-      
-      // 8. 返回流式响应
-      Ok(
-        HttpResponse::Ok()
-          .content_type("text/event-stream")
-          .streaming(stream.map(|result| {
-            result.map_err(|e| actix_web::error::ErrorInternalServerError(e))
-          }))
-      )
-    },
-    Err(err) => {
-      if crate::biz::ai_billing::collecting() {
-        super::ai_billing::record_sample(state.pg_pool.clone(), resource_owner_uid, "chat_session",
-          state.chat_client.billing_route(model, params.enable_thinking, Some(&params)),
-          Default::default(), "request_failed");
-      }
-      error!("AI chat service error: {:?}", err);
-      Ok(
-        HttpResponse::InternalServerError()
-          .json(serde_json::json!({
-            "code": "AI_SERVICE_ERROR",
-            "message": format!("AI service error: {}", err),
-          }))
-      )
-    },
-  }
+  super::ai_guard::chat(state, resource_owner_uid, model, &params, guard, "chat_session").await
 }
 
 /// 文件上传处理接口（需要JWT认证）

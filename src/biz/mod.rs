@@ -1,5 +1,6 @@
 pub mod access_request;
 pub mod ai_billing;
+pub(crate) mod ai_safety;
 pub mod authentication;
 pub mod chat;
 pub mod collab;

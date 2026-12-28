@@ -1,6 +1,7 @@
 pub mod access_request;
 pub mod ai;
 pub mod ai_billing;
+mod ai_guard;
 pub mod agent;
 pub mod billing;
 pub mod chat;

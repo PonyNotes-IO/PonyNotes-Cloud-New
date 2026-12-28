@@ -2,6 +2,7 @@
 use crate::{
   biz::{
     ai_billing::{self as wallet, money, Meter, Reservation, Turn},
+    ai_safety::{frames, Guard, Output},
     authentication::jwt::UserUuid,
   },
   state::AppState,
@@ -330,6 +331,18 @@ pub async fn pilot_chat(
     return Ok(None);
   }
   let actor = uid(state, user).await?;
+  let guard = match super::ai_guard::check_chat(
+    state,
+    actor,
+    model,
+    workspace.as_ref().map(Uuid::to_string).as_deref(),
+    p,
+  )
+  .await
+  {
+    Ok(guard) => guard,
+    Err(response) => return Ok(Some(response)),
+  };
   let messages = state.chat_client.billing_messages(p);
   let scene = if req.path().ends_with("/chat/session") {
     "chat_session"
@@ -353,7 +366,14 @@ pub async fn pilot_chat(
     let mut meter = Meter::default();
     let reason = tokio::time::timeout(
       Duration::from_secs(600),
-      pump(&pool, &turn, &tx, &mut meter, response.bytes_stream()),
+      pump(
+        &pool,
+        &turn,
+        &tx,
+        &mut meter,
+        &guard,
+        response.bytes_stream(),
+      ),
     )
     .await
     .unwrap_or("timeout");
@@ -376,7 +396,9 @@ pub async fn pilot_chat(
       reason
     };
     let result = settle(&pool, &turn, &meter, reason).await;
-    count_usage(&pool, turn.uid, &meter);
+    if matches!(reason, "success" | "stopped") {
+      count_usage(&pool, turn.uid, &meter);
+    }
     let frame = if reason == "success" {
       json!({"billing":result})
     } else {
@@ -426,11 +448,13 @@ async fn pump<S, E>(
   turn: &Turn,
   tx: &tokio::sync::mpsc::Sender<Bytes>,
   meter: &mut Meter,
+  guard: &Guard,
   mut stream: S,
 ) -> &'static str
 where
   S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
 {
+  let mut output = Output::default();
   let mut tick = tokio::time::interval(Duration::from_secs(1));
   loop {
     tokio::select! {
@@ -448,12 +472,25 @@ where
       }
       chunk = stream.next() => {
         let Some(Ok(bytes)) = chunk else { return "interrupted" };
-        for event in meter.feed(&bytes) {
-          if tx.send(event.into()).await.is_err() { return "disconnected" }
-        }
+        meter.feed(&bytes);
         if meter.failed { return "provider_error" }
+        if let Err(reason) = output.push(&bytes) {
+          guard.event("output", Some(reason), 0);
+          return "review_failed";
+        }
         if meter.done {
-          return if meter.answer && meter.finished { "success" } else { "empty_or_incomplete" };
+          if !meter.answer || !meter.finished { return "empty_or_incomplete"; }
+          // A pilot turn settles as a unit. Never send unreviewed provider events.
+          let body = match output.release(guard, true, true).await {
+            Ok(body) => body,
+            Err(reason) => {
+              guard.event("output", Some(reason), 0);
+              return "review_failed";
+            }
+          };
+          if tx.send(frames(body)).await.is_err() { return "disconnected"; }
+          guard.event("output", None, meter.usage.map_or(0, |u| u.input + u.output));
+          return "success";
         }
       }
     }
@@ -612,6 +649,7 @@ mod tests {
       .unwrap() else {
         panic!()
       };
+      let guard = Guard::new(10, AIModel::DeepSeek, None, false);
       let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
       let mut m = Meter::default();
       let mut s =
@@ -632,15 +670,25 @@ mod tests {
           .await
           .unwrap();
         let wait = futures_util::stream::pending::<std::result::Result<Bytes, ()>>();
-        assert_eq!(pump(&pool, &t, &sender, &mut m, wait).await, "stopped");
+        assert_eq!(
+          pump(&pool, &t, &sender, &mut m, &guard, wait).await,
+          "stopped"
+        );
       } else {
         let chunks = futures_util::stream::iter(
           s.as_bytes()
             .chunks(3)
             .map(|b| Ok::<_, ()>(Bytes::copy_from_slice(b))),
         );
-        assert_eq!(pump(&pool, &t, &sender, &mut m, chunks).await, reason);
-        assert!(String::from_utf8_lossy(&receiver.try_recv().unwrap()).contains("ok"));
+        assert_eq!(
+          pump(&pool, &t, &sender, &mut m, &guard, chunks).await,
+          reason
+        );
+        if reason == "success" {
+          assert!(String::from_utf8_lossy(&receiver.try_recv().unwrap()).contains("ok"));
+        } else {
+          assert!(receiver.try_recv().is_err());
+        }
       }
       let result = t.finish(&pool, &m, reason).await.unwrap();
       let bill = lookup(&pool, 10, t.request).await.unwrap().unwrap();
