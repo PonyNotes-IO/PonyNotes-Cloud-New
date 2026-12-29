@@ -140,6 +140,7 @@ pin-project.workspace = true
 byteorder = "1.5.0"
 sha2 = "0.10.8"
 hmac = "0.12.1"
+hex = "0.4.3"
 aes-gcm = "0.10.3"
 rayon.workspace = true
 mailer.workspace = true
@@ -167,7 +168,6 @@ client-api = { path = "libs/client-api", features = [
   "enable_brotli",
 ] }
 collab-rt-entity = { path = "libs/collab-rt-entity" }
-hex = "0.4.3"
 async-openai.workspace = true
 
 [[bin]]

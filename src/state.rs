@@ -39,7 +39,7 @@ use crate::mailer::AFCloudMailer;
 pub type RedisConnectionManager = redis::aio::ConnectionManager;
 #[derive(Clone)]
 pub struct AppState {
-  pub sub2api: Option<crate::api::agent::Sub2ApiGateway>,
+  pub(crate) automation_signer: Option<crate::api::agent::automation_auth::AutomationSigner>,
   pub pg_pool: PgPool,
   pub config: Arc<Config>,
   pub user_cache: UserCache,

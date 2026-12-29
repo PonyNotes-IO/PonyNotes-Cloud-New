@@ -1,13 +1,11 @@
 //! WeKnora owns the scheduler and the run loop; Cloud scopes every automation
 //! to a workspace and keeps model credentials out of the client.
 use super::conversations::{knowledge_account, unavailable, workspace_member};
-use super::gateway;
 use crate::{biz::authentication::jwt::Authorization, state::AppState};
 use actix_web::{error, web, HttpResponse, Scope};
 use appflowy_ai_client::ModelLimits;
 use ponynotes_weknora::{library, Client};
 use reqwest::Method;
-use secrecy::{ExposeSecret, Secret};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -260,10 +258,10 @@ async fn configure_model(
   check_model(config)?;
   let (base, credential) = if config.is_internal {
     super::builtin_model(state, &config.model_name)?;
-    let token: Secret<String> = gateway(state)?.automation_token(ctx.uid)?;
+    let token = super::automation_auth::signer(state)?.automation_token(ctx.uid);
     (
       format!("{}/workspaces/{}", client.model_base_url(), ctx.workspace),
-      token.expose_secret().to_owned(),
+      token,
     )
   } else {
     (
