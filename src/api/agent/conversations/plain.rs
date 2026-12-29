@@ -151,7 +151,7 @@ pub(super) async fn send(
     return Err(error::ErrorConflict("此对话正在提交问题，请稍后重试"));
   }
 
-  let record = stored_session(&state, owner, workspace, document).await?;
+  let record = stored_session(&mut *tx, owner, workspace, document).await?;
   let key = question.request_id.to_string();
   if let Some(previous) = record["plain_messages"]
     .as_array()

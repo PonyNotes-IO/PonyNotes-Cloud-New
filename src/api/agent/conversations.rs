@@ -23,6 +23,7 @@ use ponynotes_weknora::references::{
   cited_knowledge_ids, restore_reference_input, Catalog, Reference,
 };
 use ponynotes_weknora::{agent, agent_library, conversations, library, Client, SessionAuth};
+use redis::AsyncCommands;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -895,6 +896,20 @@ fn external_auth(
 }
 
 impl Context {
+  fn submission_lock(&self) -> String {
+    format!(
+      "weknora-agent:{}:{}:{}",
+      self.session_uid, self.workspace, self.document
+    )
+  }
+
+  fn cancel_key(&self, turn: Uuid) -> String {
+    format!(
+      "agent:cancel:{}:{}:{}:{turn}",
+      self.uid, self.workspace, self.document
+    )
+  }
+
   fn session_auth(&self) -> SessionAuth<'_> {
     session_auth(
       self.external,
@@ -1101,17 +1116,17 @@ async fn attachment_status(
 }
 
 async fn stored(ctx: &Context, state: &AppState) -> actix_web::Result<Value> {
-  stored_session(state, ctx.session_uid, ctx.workspace, ctx.document).await
+  stored_session(&state.pg_pool, ctx.session_uid, ctx.workspace, ctx.document).await
 }
 
-async fn stored_session(
-  state: &AppState,
+async fn stored_session<'a>(
+  executor: impl sqlx::PgExecutor<'a>,
   owner: i64,
   workspace: Uuid,
   document: Uuid,
 ) -> actix_web::Result<Value> {
   Ok(sqlx::query_scalar("SELECT state FROM af_weknora_agent_sessions WHERE uid=$1 AND workspace_id=$2 AND document_id=$3")
-    .bind(owner).bind(workspace).bind(document).fetch_optional(&state.pg_pool).await.map_err(unavailable)?.unwrap_or(json!({})))
+    .bind(owner).bind(workspace).bind(document).fetch_optional(executor).await.map_err(unavailable)?.unwrap_or(json!({})))
 }
 
 async fn save(
@@ -1394,7 +1409,7 @@ async fn read_history(
       .bind(owner).bind(workspace).bind(document).fetch_one(&state.pg_pool).await.map_err(unavailable)
   };
   let (record, mut artifacts, ()) = tokio::try_join!(
-    stored_session(state, owner, workspace, document),
+    stored_session(&state.pg_pool, owner, workspace, document),
     load_artifacts,
     verify_identity,
   )?;
@@ -1841,6 +1856,7 @@ struct Send {
 struct SendRequest {
   #[serde(flatten)]
   message: Send,
+  turn_id: Option<Uuid>,
   builtin_scope: Option<ConversationVisibility>,
   #[serde(default)]
   dismiss_knowledge: bool,
@@ -2098,6 +2114,7 @@ async fn send(
 ) -> actix_web::Result<HttpResponse> {
   let SendRequest {
     message: mut payload,
+    turn_id,
     builtin_scope,
     dismiss_knowledge,
     dismiss_agent,
@@ -2457,16 +2474,28 @@ async fn send(
   // Closing releases the session lock even if this request is cancelled mid-await.
   connection.close_on_drop();
   let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
-    .bind(format!(
-      "weknora-agent:{}:{}:{}",
-      ctx.session_uid, ctx.workspace, ctx.document
-    ))
+    .bind(ctx.submission_lock())
     .fetch_one(&mut *connection)
     .await
     .map_err(unavailable)?;
   if !locked {
     return Err(error::ErrorConflict("此对话正在提交问题，请稍后重试"));
   }
+  let check_canceled = || async {
+    if let Some(turn) = turn_id {
+      let canceled: bool = state
+        .redis_connection_manager
+        .clone()
+        .exists(ctx.cancel_key(turn))
+        .await
+        .map_err(unavailable)?;
+      if canceled {
+        return Err(error::ErrorConflict("已取消本次提问"));
+      }
+    }
+    Ok(())
+  };
+  check_canceled().await?;
   if ctx.independent {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM af_agent_conversations WHERE uid=$1 AND workspace_id=$2 AND conversation_id=$3)")
       .bind(ctx.session_uid).bind(ctx.workspace).bind(ctx.document).fetch_one(&mut *connection).await.map_err(unavailable)?;
@@ -2919,6 +2948,7 @@ async fn send(
     record["follow_up"] = Value::Null;
   }
   record["mode"] = json!(payload.mode);
+  record["active_turn_id"] = Value::Null;
   save(&ctx, &record, &mut connection).await?;
   let mut attachment_ids = Vec::new();
   for file in &payload.attachments {
@@ -2951,10 +2981,6 @@ async fn send(
       },
     }
   }
-  for (file, id) in payload.attachments.iter().zip(&attachment_ids) {
-    record["attachment_names"][id] = file["file_name"].clone();
-  }
-  save(&ctx, &record, &mut connection).await?;
   // Report the parse state WeKnora actually holds; upload does not mean parsed.
   let parsed = if attachment_ids.is_empty() {
     Vec::new()
@@ -2968,6 +2994,23 @@ async fn send(
   let request = json!({"query":query,"mentioned_items":[],"agent_id":agent_id,"agent_enabled":payload.mode == "smart-reasoning","knowledge_ids":[],
     "agent_source_tenant_id":selection.source_tenant_id,
     "knowledge_base_ids":[],"images":payload.images,"attachment_ids":attachment_ids,"reasoning_effort":if shared_agent {""}else if payload.model.supports_reasoning {payload.reasoning_effort.as_str()}else{"off"},"web_search_enabled":payload.web_search,"channel":"api"});
+  if let Err(err) = check_canceled().await {
+    for id in &attachment_ids {
+      let _ = client
+        .agent_delete_attachment(ctx.session_auth(), &session, id)
+        .await;
+    }
+    if payload.model.is_internal && !shared_agent {
+      super::revoke_conversation_model(&state, ctx.uid, ctx.workspace, ctx.document).await?;
+    }
+    return Err(err);
+  }
+  if !attachment_ids.is_empty() {
+    for (file, id) in payload.attachments.iter().zip(&attachment_ids) {
+      record["attachment_names"][id] = file["file_name"].clone();
+    }
+    save(&ctx, &record, &mut connection).await?;
+  }
   let upstream = client
     .agent_stream(
       ctx.session_auth(),
@@ -2978,6 +3021,10 @@ async fn send(
     )
     .await
     .map_err(unavailable)?;
+  if let Some(turn) = turn_id {
+    record["active_turn_id"] = json!(turn);
+    save(&ctx, &record, &mut connection).await?;
+  }
   if ctx.independent {
     let title: String = payload
       .query
@@ -3041,14 +3088,49 @@ fn stream_response(
   )
 }
 
+#[derive(Deserialize)]
+struct StopQuery {
+  turn_id: Option<Uuid>,
+}
+
+fn matches_turn(record: &Value, uid: i64, turn: Uuid) -> bool {
+  record["active_uid"] == uid && record["active_turn_id"] == turn.to_string()
+}
+
 async fn stop(
   auth: Authorization,
   path: Document,
   state: web::Data<AppState>,
   client: web::Data<Client>,
+  query: web::Query<StopQuery>,
 ) -> actix_web::Result<HttpResponse> {
   let ctx = context(&auth, &path, &state, &client).await?;
-  let record = stored(&ctx, &state).await?;
+  let mut tx = state.pg_pool.begin().await.map_err(unavailable)?;
+  if let Some(turn) = query.turn_id {
+    // Stop may arrive before a session exists, or while agent-chat opens.
+    // Mark first, then wait for send to publish the accepted turn under its lock.
+    let _: () = state
+      .redis_connection_manager
+      .clone()
+      .set_ex(ctx.cancel_key(turn), 1, 600)
+      .await
+      .map_err(unavailable)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind(ctx.submission_lock())
+      .execute(&mut *tx)
+      .await
+      .map_err(unavailable)?;
+  }
+  let record = stored_session(&mut *tx, ctx.session_uid, ctx.workspace, ctx.document).await?;
+  let Ok(session) = session_id(&record) else {
+    return Ok(HttpResponse::NoContent().finish());
+  };
+  if query
+    .turn_id
+    .is_some_and(|turn| !matches_turn(&record, ctx.uid, turn))
+  {
+    return Ok(HttpResponse::NoContent().finish());
+  }
   super::note_tools::cancel(
     &state,
     record["active_uid"].as_i64().unwrap_or(ctx.uid),
@@ -3057,7 +3139,7 @@ async fn stop(
   )
   .await?;
   let messages = client
-    .agent_history(ctx.session_auth(), session_id(&record)?)
+    .agent_history(ctx.session_auth(), session)
     .await
     .map_err(unavailable)?;
   let Some(request) = stop_request(&messages) else {
@@ -3066,7 +3148,7 @@ async fn stop(
   client
     .session_request(
       ctx.session_auth(),
-      &format!("sessions/{}/stop", session_id(&record)?),
+      &format!("sessions/{session}/stop"),
       Method::POST,
       Some(&request),
     )
@@ -3080,10 +3162,11 @@ async fn stop(
   .bind(ctx.workspace)
   .bind(ctx.document)
   .bind(&request["message_id"])
-  .bind(session_id(&record)?)
-  .execute(&state.pg_pool)
+  .bind(session)
+  .execute(&mut *tx)
   .await
   .map_err(unavailable)?;
+  tx.commit().await.map_err(unavailable)?;
   Ok(HttpResponse::NoContent().finish())
 }
 
@@ -3625,6 +3708,26 @@ mod tests {
     assert_eq!(message["prompt_history"][0]["status"], "answered");
     assert_eq!(message["prompt_history"][1]["status"], "canceled");
     assert_eq!(message["is_completed"], true);
+  }
+
+  #[test]
+  fn early_stop_only_targets_its_own_accepted_turn() {
+    let turn = Uuid::new_v4();
+    let request: SendRequest = serde_json::from_value(json!({
+      "turn_id":turn,"client_id":Uuid::new_v4(),"query":"hello",
+      "model":{"model_name":"test","is_internal":true}
+    }))
+    .unwrap();
+    let stop = web::Query::<StopQuery>::from_query(&format!("turn_id={turn}")).unwrap();
+    assert_eq!(request.turn_id, Some(turn));
+    assert_eq!(stop.turn_id, request.turn_id);
+    let legacy = web::Query::<StopQuery>::from_query("").unwrap();
+    assert!(legacy.turn_id.is_none());
+    assert!(!matches_turn(&json!({}), 1, turn));
+    let record = json!({"active_uid":1,"active_turn_id":turn});
+    assert!(matches_turn(&record, 1, turn));
+    assert!(!matches_turn(&record, 2, turn));
+    assert!(!matches_turn(&record, 1, Uuid::new_v4()));
   }
 
   #[test]
