@@ -1,0 +1,1 @@
+ALTER TABLE af_workspace_builtin_agent_settings ADD COLUMN updated_at TIMESTAMPTZ;

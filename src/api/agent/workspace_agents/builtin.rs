@@ -5,6 +5,7 @@ use super::{
 };
 use crate::state::AppState;
 use actix_web::{error, web, HttpResponse};
+use chrono::{DateTime, Utc};
 use ponynotes_weknora::{
   agent_catalog::{merge_workspace_agent_config, metadata, Selection},
   conversations::Visibility,
@@ -29,7 +30,8 @@ impl ScopeQuery {
   }
 }
 
-const OVERRIDES: &str = "SELECT DISTINCT ON (builtin_id) builtin_id, private_uid, settings
+const OVERRIDES: &str =
+  "SELECT DISTINCT ON (builtin_id) builtin_id, private_uid, settings, updated_at
    FROM af_workspace_builtin_agent_settings
    WHERE workspace_id=$1 AND (private_uid=$2 OR ($3 AND private_uid IS NULL))
    AND ($4::text IS NULL OR builtin_id=$4)
@@ -42,7 +44,7 @@ async fn read<'a>(
   fallback_to_shared: bool,
   id: &str,
 ) -> actix_web::Result<Option<(Option<i64>, Map<String, Value>)>> {
-  let row: Option<(String, Option<i64>, Value)> = sqlx::query_as(OVERRIDES)
+  let row: Option<(String, Option<i64>, Value, Option<DateTime<Utc>>)> = sqlx::query_as(OVERRIDES)
     .bind(workspace)
     .bind(private_uid)
     .bind(fallback_to_shared)
@@ -51,7 +53,7 @@ async fn read<'a>(
     .await
     .map_err(unavailable)?;
   row
-    .map(|(_, uid, settings)| match settings {
+    .map(|(_, uid, settings, _)| match settings {
       Value::Object(fields) => Ok((uid, fields)),
       _ => Err(unavailable("invalid builtin settings")),
     })
@@ -124,27 +126,39 @@ pub(in crate::api::agent) async fn apply_catalog(
   private_uid: Option<i64>,
   items: &mut [Value],
 ) -> actix_web::Result<()> {
-  let rows: Vec<(String, Option<i64>, sqlx::types::Json<Map<String, Value>>)> =
-    sqlx::query_as(OVERRIDES)
-      .bind(workspace)
-      .bind(private_uid)
-      .bind(true)
-      .bind(None::<&str>)
-      .fetch_all(&state.pg_pool)
-      .await
-      .map_err(unavailable)?;
+  let rows: Vec<(
+    String,
+    Option<i64>,
+    sqlx::types::Json<Map<String, Value>>,
+    Option<DateTime<Utc>>,
+  )> = sqlx::query_as(OVERRIDES)
+    .bind(workspace)
+    .bind(private_uid)
+    .bind(true)
+    .bind(None::<&str>)
+    .fetch_all(&state.pg_pool)
+    .await
+    .map_err(unavailable)?;
   let overrides: HashMap<_, _> = rows
     .into_iter()
-    .map(|(id, _, patch)| (id, patch.0))
+    .map(|(id, _, patch, updated_at)| (id, (patch.0, updated_at)))
     .collect();
   let mut models = None;
   let mut custom_models = None;
   for item in items.iter_mut().filter(|item| item["group"] == "builtin") {
-    if let Some(patch) = item["id"].as_str().and_then(|id| overrides.get(id)) {
+    if let Some((patch, updated_at)) = item["id"].as_str().and_then(|id| overrides.get(id)) {
       let selection = selection(item["id"].as_str().unwrap().to_owned())?;
       let mut preset = native(client, token, &selection).await?;
       apply(&mut preset, patch.clone())?;
       let mut resolved = profile(&preset, Some(patch), private_uid.is_none())?;
+      if let Some(updated_at) = updated_at {
+        let native_updated_at = resolved["updated_at"]
+          .as_str()
+          .and_then(|value| DateTime::parse_from_rfc3339(value).ok());
+        if native_updated_at.is_none_or(|native| *updated_at > native.with_timezone(&Utc)) {
+          resolved["updated_at"] = json!(updated_at);
+        }
+      }
       if let Some(id) = preset["config"]["model_id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -295,9 +309,9 @@ pub(super) async fn save(
   }
   merge_workspace_agent_config(&mut current, patch.as_object().cloned().unwrap_or_default());
   sqlx::query(
-    "INSERT INTO af_workspace_builtin_agent_settings(workspace_id,builtin_id,private_uid,settings)
-     VALUES ($1,$2,$3,$4) ON CONFLICT (workspace_id,builtin_id,private_uid)
-     DO UPDATE SET settings=EXCLUDED.settings",
+    "INSERT INTO af_workspace_builtin_agent_settings(workspace_id,builtin_id,private_uid,settings,updated_at)
+     VALUES ($1,$2,$3,$4,statement_timestamp()) ON CONFLICT (workspace_id,builtin_id,private_uid)
+     DO UPDATE SET settings=EXCLUDED.settings, updated_at=EXCLUDED.updated_at",
   )
   .bind(workspace)
   .bind(selection.id)

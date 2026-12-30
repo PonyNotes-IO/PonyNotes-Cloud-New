@@ -118,6 +118,7 @@ pub fn metadata(agent: &Value, source: Option<u64>) -> Result<Value> {
   };
   Ok(json!({"id":selection.id,"source_tenant_id":source,
     "name":name,"description":agent["description"].as_str().unwrap_or(""),
+    "updated_at":agent["updated_at"].as_str().filter(|time| *time != "0001-01-01T00:00:00Z"),
     "mode":cfg["agent_mode"],"group":if source.is_some(){"shared"}else if agent["is_builtin"]==true{"builtin"}else{"private"},
     "agent_type":cfg["agent_type"].as_str(),
     "knowledge_scope":cfg["kb_selection_mode"].as_str().unwrap_or("none"),
