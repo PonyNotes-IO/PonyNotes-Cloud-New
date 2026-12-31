@@ -5,6 +5,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 pub const ACTIONS: &[&str] = &[
@@ -382,7 +383,7 @@ pub async fn execute(
       "regenerate_summary" | "edit_document_summary" | "rename_document" => {
         // Coordinate with save_manual, which also updates the document.
         format!("weknora:manual:{id}")
-      }
+      },
       _ => format!(
         "document-tags:{}",
         base_id(payload, &uuid(payload, "workspace_id")?.to_string())?
@@ -458,10 +459,31 @@ pub(crate) fn base_name(payload: &Value) -> Result<&str> {
 }
 
 fn base_icon(payload: &Value) -> Result<Value> {
+  static ICON: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:space_icon_(?:[1-9]|1[0-5])|[a-z_]+/[A-Za-z0-9_-]+)$").unwrap()
+  });
+  // One picker glyph: flags, keycaps, or pictographs joined with ZWJ (including skin tones).
+  static EMOJI: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+      r"^(?:\p{Regional_Indicator}{2}|[#*0-9]\u{FE0F}?\u{20E3}|",
+      r"\u{1F3F4}[\u{E0061}-\u{E007A}]{5}\u{E007F}|",
+      r"\p{Extended_Pictographic}\u{FE0F}?\p{Emoji_Modifier}?",
+      r"(?:\u{200D}\p{Extended_Pictographic}\u{FE0F}?\p{Emoji_Modifier}?)*)$"
+    ))
+    .unwrap()
+  });
+  if payload.get("icon") == Some(&Value::Null) && payload["icon_color"].is_null() {
+    return Ok(Value::Null);
+  }
   let icon = payload["icon"].as_str().unwrap_or_default();
+  require(icon.len() <= 128, 400)?;
+  if payload["icon_color"].is_null() {
+    require(EMOJI.is_match(icon), 400)?;
+    return Ok(json!({"name":icon}));
+  }
   let color = payload["icon_color"].as_str().unwrap_or_default();
   require(
-    (1..=15).any(|number| icon == format!("space_icon_{number}"))
+    ICON.is_match(icon)
       && color.len() == 10
       && color.starts_with("0xFF")
       && color.as_bytes()[4..].iter().all(u8::is_ascii_hexdigit),
@@ -1008,7 +1030,10 @@ pub(crate) fn base_listing(mut bases: Vec<Value>, args: &Value) -> Result<Value>
     require(matches!(filter.as_str(), Some("private" | "shared")), 400)?;
     bases.retain(|base| base["visibility"] == *filter);
   }
-  let private = bases.iter().filter(|b| b["visibility"] == "private").count();
+  let private = bases
+    .iter()
+    .filter(|b| b["visibility"] == "private")
+    .count();
   let shared = bases.iter().filter(|b| b["visibility"] == "shared").count();
   Ok(json!({"total":bases.len(),"private_count":private,"shared_count":shared,"bases":bases}))
 }
@@ -1083,7 +1108,9 @@ pub(crate) async fn read(
     let mut sources = Vec::new();
     let mut budget = 16000;
     for entry in optional_array(&results)? {
-      let Ok(id) = uuid(entry, "knowledge_id") else { continue };
+      let Ok(id) = uuid(entry, "knowledge_id") else {
+        continue;
+      };
       if let Some(content) = crate::faq::content(entry, kb, &id.to_string()) {
         let content = content.chars().take(3500.min(budget)).collect::<String>();
         budget -= content.chars().count();
@@ -1094,7 +1121,9 @@ pub(crate) async fn read(
         }
       }
     }
-    return Ok(json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}));
+    return Ok(
+      json!({"status":if sources.is_empty(){"no_match"}else{"matched"},"sources":sources}),
+    );
   }
   if matches!(action, "wiki_create_folder" | "wiki_create_page") {
     return create_wiki_item(
@@ -1178,8 +1207,17 @@ pub(crate) async fn read(
   if action == "wiki_enable" {
     let backfilled = config["wiki_backfills"][&bid] == true;
     if let Some(store) = crate::wiki_store::scope(client, state, kb)? {
-      enable_wiki_with_store(Some(&store), client, key, kb, &wid, &uid, &visible, backfilled)
-        .await?;
+      enable_wiki_with_store(
+        Some(&store),
+        client,
+        key,
+        kb,
+        &wid,
+        &uid,
+        &visible,
+        backfilled,
+      )
+      .await?;
     } else {
       enable_wiki(client, key, kb, &wid, &uid, &visible, backfilled).await?;
     }
@@ -1241,11 +1279,23 @@ pub(crate) async fn read(
     let backfilled = config["wiki_backfills"][&bid] == true;
     return if let Some(store) = crate::wiki_store::scope(client, state, kb)? {
       wiki_with_store(
-        Some(&store), client, key, kb, &wid, &uid, &visible, backfilled, action, payload,
+        Some(&store),
+        client,
+        key,
+        kb,
+        &wid,
+        &uid,
+        &visible,
+        backfilled,
+        action,
+        payload,
       )
       .await
     } else {
-      wiki(client, key, kb, &wid, &uid, &visible, backfilled, action, payload).await
+      wiki(
+        client, key, kb, &wid, &uid, &visible, backfilled, action, payload,
+      )
+      .await
     };
   }
   if matches!(
@@ -1372,7 +1422,11 @@ pub(crate) async fn read(
       let summary = summary.trim();
       let current = entry["description"].as_str().unwrap_or_default();
       require(entry["parse_status"] == "completed" && !summary_busy, 409)?;
-      let status = if summary.is_empty() { "none" } else { "completed" };
+      let status = if summary.is_empty() {
+        "none"
+      } else {
+        "completed"
+      };
       if current != summary || entry["summary_status"] != status {
         require(current == expected, 409)?;
         let response = client
@@ -1466,16 +1520,21 @@ pub(crate) async fn read(
     source["can_download"] = json!(info["can_write"] == true && downloadable(entry));
     source["status"] = entry["parse_status"].clone();
     if entry["parse_status"] == "failed" {
-      let error = entry["error_message"].as_str().unwrap_or_default().to_ascii_lowercase();
+      let error = entry["error_message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
       let reason = if error.contains("unsupported file type") {
         "unsupported_format"
       } else if error.starts_with("document parsing service is not configured")
-        || error.starts_with("cannot connect to the document parsing service") {
+        || error.starts_with("cannot connect to the document parsing service")
+      {
         "parser_unavailable"
       } else if error.starts_with("document parsing service timed out") {
         "parser_timeout"
       } else if error.starts_with("asr model is not configured")
-        || error.starts_with("failed to get asr model") {
+        || error.starts_with("failed to get asr model")
+      {
         "speech_model_unavailable"
       } else if error.starts_with("audio transcription failed") {
         "transcription_failed"
@@ -1487,9 +1546,8 @@ pub(crate) async fn read(
     source["can_generate_summary"] =
       json!(info["can_write"] == true && entry["parse_status"] == "completed");
     source["can_edit_summary"] = source["can_generate_summary"].clone();
-    source["can_edit"] = json!(
-      info["can_write"] == true && crate::content::editable_document(entry)
-    );
+    source["can_edit"] =
+      json!(info["can_write"] == true && crate::content::editable_document(entry));
     if entry["type"] == "file" && source["can_edit"] == true {
       source["file_revision"] = json!(crate::content::revision(entry));
     }
@@ -1583,7 +1641,8 @@ pub(crate) async fn read(
       source["file_type"] = entry["file_type"].clone();
       source["file_name"] = entry["file_name"].clone();
       source["can_download"] = json!(downloadable(&entry) && info["can_write"] == true);
-      source["can_edit"] = json!(info["can_write"] == true && crate::content::editable_document(&entry));
+      source["can_edit"] =
+        json!(info["can_write"] == true && crate::content::editable_document(&entry));
       add_card_metadata(&mut source, &entry);
       source["summary"] = json!(entry["description"]
         .as_str()
@@ -2017,7 +2076,10 @@ async fn wiki(
   action: &str,
   payload: &Value,
 ) -> Result<Value> {
-  wiki_with_store(None, client, key, kb, wid, uid, visible, backfilled, action, payload).await
+  wiki_with_store(
+    None, client, key, kb, wid, uid, visible, backfilled, action, payload,
+  )
+  .await
 }
 
 async fn wiki_with_store(
@@ -2441,6 +2503,32 @@ async fn wiki_with_store(
 mod tests {
   use super::*;
   use crate::tests::mock_recorded;
+
+  #[test]
+  fn base_icon_accepts_picker_values_and_only_explicit_removal() {
+    for glyph in ["😀", "👩🏽‍💻", "🇨🇳", "1️⃣", "❤️"] {
+      assert_eq!(
+        base_icon(&json!({"icon":glyph})).unwrap(),
+        json!({"name":glyph})
+      );
+    }
+    for icon in ["space_icon_2", "interface_essential/home-3"] {
+      let stored = base_icon(&json!({"icon":icon,"icon_color":"0xFFA34AFD"})).unwrap();
+      assert_eq!(stored, json!({"name":icon,"color":"0xFFA34AFD"}));
+    }
+    assert_eq!(base_icon(&json!({"icon":null})).unwrap(), Value::Null);
+    for invalid in [
+      json!({}),
+      json!({"icon":""}),
+      json!({"icon":"😀😀"}),
+      json!({"icon":"text"}),
+      json!({"icon":"space_icon_16","icon_color":"0xFFA34AFD"}),
+      json!({"icon":"../home-3","icon_color":"0xFFA34AFD"}),
+      json!({"icon":"interface_essential/home-3","icon_color":"invalid"}),
+    ] {
+      assert_eq!(status(&base_icon(&invalid).unwrap_err()), 400);
+    }
+  }
 
   #[tokio::test]
   async fn scoped_bases_return_only_the_requested_workspace() {
